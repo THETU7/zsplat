@@ -20,23 +20,34 @@ set(BUILD_EXAMPLES_DEFAULT OFF)
 add_subdirectory("${ZSPLAT_ZTENSOR_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ztensor"
                  EXCLUDE_FROM_ALL)
 
-add_library(zsplat src/GaussianCloud.cpp)
+add_library(zsplat
+    src/GaussianCloud.cpp
+    src/PinholeCamera.cpp)
 add_library(zsplat::zsplat ALIAS zsplat)
 target_compile_features(zsplat PUBLIC cxx_std_17)
 target_include_directories(zsplat PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
 target_link_libraries(zsplat PUBLIC zt::ztensor)
+# Strict warnings, mirroring ztensor's configuration (build tree only).
+target_link_libraries(zsplat PRIVATE $<BUILD_INTERFACE:zt::warnings>)
 
-option(ZSPLAT_BUILD_EXAMPLES "Build the Gaussian cloud example" ON)
+option(ZSPLAT_BUILD_EXAMPLES "Build zsplat examples" ON)
 if(ZSPLAT_BUILD_EXAMPLES)
     add_executable(zsplat_basic examples/basic.cpp)
+    add_executable(zsplat_pinhole examples/pinhole_camera.cpp)
     target_link_libraries(zsplat_basic PRIVATE zsplat::zsplat)
+    target_link_libraries(zsplat_pinhole PRIVATE zsplat::zsplat)
+    target_link_libraries(zsplat_basic PRIVATE zt::warnings)
+    target_link_libraries(zsplat_pinhole PRIVATE zt::warnings)
 endif()
 
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
-    add_executable(zsplat_tests tests/test_gaussian_cloud.cpp)
+    add_executable(zsplat_tests
+        tests/test_gaussian_cloud.cpp
+        tests/test_pinhole_camera.cpp)
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
+    target_link_libraries(zsplat_tests PRIVATE zt::warnings)
     include(GoogleTest)
     gtest_discover_tests(zsplat_tests)
 endif()
