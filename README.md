@@ -60,3 +60,7 @@ ctest --test-dir build --output-on-failure
 git add third_party/ztensor
 git commit -m "build(deps): update ztensor"
 ```
+
+## 许可证
+
+zsplat 采用 [MIT 许可证](LICENSE)。
