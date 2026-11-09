@@ -1,0 +1,4 @@
+[submodule "third_party/ztensor"]
+	path = third_party/ztensor
+	url = https://github.com/THETU7/ztensor.git
+	branch = main
