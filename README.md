@@ -2,7 +2,8 @@
 
 用 C++17 和 ztensor 学习、实现 3D Gaussian Splatting（3DGS）。当前入口是
 `zsplat::GaussianCloud`，它用一组 `zt::Tensor` 表示场景中的高斯。示例从 CPU
-张量构造点集，测试检查输入契约。后续的相机投影、光栅化和训练可以从这组参数开始。
+张量构造点集，测试检查输入契约。从针孔相机、COLMAP 加载到光栅化和训练的交付范围
+与验收方法见[分阶段实现计划](docs/ROADMAP.md)。
 
 ## 构建与运行
 
