@@ -21,6 +21,7 @@ add_subdirectory("${ZSPLAT_ZTENSOR_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/zte
                  EXCLUDE_FROM_ALL)
 
 add_library(zsplat
+    src/Colmap.cpp
     src/GaussianCloud.cpp
     src/PinholeCamera.cpp)
 add_library(zsplat::zsplat ALIAS zsplat)
@@ -34,16 +35,20 @@ option(ZSPLAT_BUILD_EXAMPLES "Build zsplat examples" ON)
 if(ZSPLAT_BUILD_EXAMPLES)
     add_executable(zsplat_basic examples/basic.cpp)
     add_executable(zsplat_pinhole examples/pinhole_camera.cpp)
+    add_executable(zsplat_colmap_check examples/colmap_check.cpp)
     target_link_libraries(zsplat_basic PRIVATE zsplat::zsplat)
     target_link_libraries(zsplat_pinhole PRIVATE zsplat::zsplat)
+    target_link_libraries(zsplat_colmap_check PRIVATE zsplat::zsplat)
     target_link_libraries(zsplat_basic PRIVATE zt::warnings)
     target_link_libraries(zsplat_pinhole PRIVATE zt::warnings)
+    target_link_libraries(zsplat_colmap_check PRIVATE zt::warnings)
 endif()
 
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)
     add_executable(zsplat_tests
+        tests/test_colmap.cpp
         tests/test_gaussian_cloud.cpp
         tests/test_pinhole_camera.cpp)
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)

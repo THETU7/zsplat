@@ -1,9 +1,11 @@
 # zsplat
 
 用 C++17 和 ztensor 学习、实现 3D Gaussian Splatting（3DGS）。当前入口是
-`zsplat::GaussianCloud`，它用一组 `zt::Tensor` 表示场景中的高斯。示例从 CPU
-张量构造点集，测试检查输入契约。从针孔相机、COLMAP 加载到光栅化和训练的交付范围
-与验收方法见[分阶段实现计划](docs/ROADMAP.md)。
+`zsplat::GaussianCloud`，它用一组 `zt::Tensor` 表示场景中的高斯；示例从 CPU
+张量构造点集，测试检查输入契约。`zsplat::PinholeCamera` 提供遵循 COLMAP 约定的
+针孔投影，`zsplat::load_colmap_sparse` 读取 COLMAP 二进制稀疏重建到与文件格式
+无关的 `zsplat::Scene`。从高斯参数、PLY、光栅化到训练的交付范围与验收方法见
+[分阶段实现计划](docs/ROADMAP.md)。
 
 ## 构建与运行
 
@@ -20,6 +22,19 @@ ctest --test-dir build --output-on-failure
 
 默认使用 CPU。只构建库时，可在配置命令中加上
 `-DBUILD_TESTING=OFF -DZSPLAT_BUILD_EXAMPLES=OFF`。
+
+## 本机数据验收
+
+`zsplat_colmap_check` 是路线图阶段 2 的验收工具：加载本机 Mip-NeRF 360 `360_v2`
+场景，重投影 `IMAGE_ID=1` 观测到的稀疏点并输出中位数误差，再对照 `images_4`
+缩放内参。在仓库根目录执行：
+
+```sh
+./build/zsplat_colmap_check bicycle
+```
+
+数据根目录来自环境变量 `ZSPLAT_DATA_ROOT`，未设置时读取根目录下被 git 忽略的
+`.env.local`（内容形如 `ZSPLAT_DATA_ROOT=/path/to/360_v2`）。
 
 ## 与 ztensor 联调
 
