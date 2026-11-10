@@ -10,12 +10,16 @@ GaussianCloud::GaussianCloud(zt::Tensor means,
                              zt::Tensor log_scales,
                              zt::Tensor rotations,
                              zt::Tensor opacity_logits,
-                             zt::Tensor sh_dc)
+                             zt::Tensor sh_dc,
+                             zt::Tensor sh_rest,
+                             int sh_degree)
     : means_(std::move(means)),
       log_scales_(std::move(log_scales)),
       rotations_(std::move(rotations)),
       opacity_logits_(std::move(opacity_logits)),
-      sh_dc_(std::move(sh_dc)) {
+      sh_dc_(std::move(sh_dc)),
+      sh_rest_(std::move(sh_rest)),
+      sh_degree_(sh_degree) {
     const auto check = [this](const char* name,
                               const zt::Tensor& tensor,
                               int64_t width) {
@@ -47,6 +51,25 @@ GaussianCloud::GaussianCloud(zt::Tensor means,
     check("rotations", rotations_, 4);
     check("opacity_logits", opacity_logits_, 1);
     check("sh_dc", sh_dc_, 3);
+
+    const int64_t rest_width = sh_rest_count(sh_degree_);
+    ZT_CHECK(sh_rest_.defined(), "sh_rest must be defined");
+    ZT_CHECK(sh_rest_.dim() == 3 && sh_rest_.size(0) == means_.size(0) &&
+                 sh_rest_.size(1) == rest_width && sh_rest_.size(2) == 3,
+             "sh_rest must have shape [N, {}, 3] for sh_degree {}, got {}",
+             rest_width,
+             sh_degree_,
+             sh_rest_.string());
+    ZT_CHECK(sh_rest_.scalar_type() == zt::kFloat,
+             "sh_rest must have float32 dtype");
+    const auto& device = sh_rest_.device();
+    const auto& expected = means_.device();
+    const bool same_device =
+        device.type() == expected.type() && device.index() == expected.index();
+    ZT_CHECK(same_device,
+             "sh_rest is on {}, expected {}",
+             device.string(),
+             expected.string());
 }
 
 }  // namespace zsplat
