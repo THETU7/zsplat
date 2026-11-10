@@ -290,6 +290,16 @@ void save_gaussian_ply(const std::string& path, const GaussianCloud& cloud) {
         17 + 3 * rest;  // 3 xyz + 3 normals + 3 dc + 1 opacity + 3 scale +
                         // 4 rot + 3K rest coefficients.
 
+    // Stage the parameters on the host first: .cpu() keeps sharing the
+    // storage of CPU tensors and copies once for other devices. The locals
+    // hold any temporary copy alive through the row loop below.
+    const zt::Tensor means = cloud.means().cpu();
+    const zt::Tensor log_scales = cloud.log_scales().cpu();
+    const zt::Tensor rotations = cloud.rotations().cpu();
+    const zt::Tensor opacity_logits = cloud.opacity_logits().cpu();
+    const zt::Tensor sh_dc = cloud.sh_dc().cpu();
+    const zt::Tensor sh_rest = cloud.sh_rest().cpu();
+
     std::string header = "ply\nformat binary_little_endian 1.0\n";
     header += "element vertex " + std::to_string(count) + "\n";
     auto add = [&header](const std::string& name) {
@@ -324,26 +334,26 @@ void save_gaussian_ply(const std::string& path, const GaussianCloud& cloud) {
     std::vector<float> row(static_cast<size_t>(fields));
     for (int64_t n = 0; n < count; ++n) {
         size_t column = 0;
-        row[column++] = tensor_at(cloud.means(), n, 0);
-        row[column++] = tensor_at(cloud.means(), n, 1);
-        row[column++] = tensor_at(cloud.means(), n, 2);
+        row[column++] = tensor_at(means, n, 0);
+        row[column++] = tensor_at(means, n, 1);
+        row[column++] = tensor_at(means, n, 2);
         row[column++] = 0.0F;  // normals
         row[column++] = 0.0F;
         row[column++] = 0.0F;
-        row[column++] = tensor_at(cloud.sh_dc(), n, 0);
-        row[column++] = tensor_at(cloud.sh_dc(), n, 1);
-        row[column++] = tensor_at(cloud.sh_dc(), n, 2);
+        row[column++] = tensor_at(sh_dc, n, 0);
+        row[column++] = tensor_at(sh_dc, n, 1);
+        row[column++] = tensor_at(sh_dc, n, 2);
         for (int64_t j = 0; j < 3 * rest; ++j) {
-            row[column++] = tensor_at(cloud.sh_rest(), n, j % rest, j / rest);
+            row[column++] = tensor_at(sh_rest, n, j % rest, j / rest);
         }
-        row[column++] = tensor_at(cloud.opacity_logits(), n, 0);
-        row[column++] = tensor_at(cloud.log_scales(), n, 0);
-        row[column++] = tensor_at(cloud.log_scales(), n, 1);
-        row[column++] = tensor_at(cloud.log_scales(), n, 2);
-        row[column++] = tensor_at(cloud.rotations(), n, 0);
-        row[column++] = tensor_at(cloud.rotations(), n, 1);
-        row[column++] = tensor_at(cloud.rotations(), n, 2);
-        row[column++] = tensor_at(cloud.rotations(), n, 3);
+        row[column++] = tensor_at(opacity_logits, n, 0);
+        row[column++] = tensor_at(log_scales, n, 0);
+        row[column++] = tensor_at(log_scales, n, 1);
+        row[column++] = tensor_at(log_scales, n, 2);
+        row[column++] = tensor_at(rotations, n, 0);
+        row[column++] = tensor_at(rotations, n, 1);
+        row[column++] = tensor_at(rotations, n, 2);
+        row[column++] = tensor_at(rotations, n, 3);
         stream.write(reinterpret_cast<const char*>(row.data()),
                      static_cast<std::streamsize>(row.size() * sizeof(float)));
     }

@@ -23,8 +23,9 @@ GaussianCloud load_gaussian_ply(const std::string& path);
 // Writes binary little-endian PLY with the reference implementation's
 // property order: x y z nx ny nz f_dc_0..2 f_rest_0..(3K-1) opacity
 // scale_0..2 rot_0..3, all float32, where K = sh_rest_count(sh_degree).
-// Normals are written as zeros. Values are copied from the cloud's
-// possibly strided tensors without touching them.
+// Normals are written as zeros. Parameters living on another device are
+// copied to the host once; strided views are read through their strides
+// and the input cloud is left untouched.
 void save_gaussian_ply(const std::string& path, const GaussianCloud& cloud);
 
 }  // namespace zsplat
