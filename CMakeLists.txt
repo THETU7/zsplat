@@ -20,14 +20,23 @@ set(BUILD_EXAMPLES_DEFAULT OFF)
 add_subdirectory("${ZSPLAT_ZTENSOR_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ztensor"
                  EXCLUDE_FROM_ALL)
 
+# Vendored PLY parser (MIT); kept out of the strict-warning scope on
+# purpose so upstream sources stay pristine.
+add_library(zsplat_miniply STATIC third_party/miniply/miniply.cpp)
+target_compile_features(zsplat_miniply PUBLIC cxx_std_17)
+
 add_library(zsplat
     src/Colmap.cpp
     src/GaussianCloud.cpp
-    src/PinholeCamera.cpp)
+    src/Init.cpp
+    src/PinholeCamera.cpp
+    src/Ply.cpp)
 add_library(zsplat::zsplat ALIAS zsplat)
 target_compile_features(zsplat PUBLIC cxx_std_17)
 target_include_directories(zsplat PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
+target_include_directories(zsplat PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniply")
 target_link_libraries(zsplat PUBLIC zt::ztensor)
+target_link_libraries(zsplat PRIVATE zsplat_miniply)
 # Strict warnings, mirroring ztensor's configuration (build tree only).
 target_link_libraries(zsplat PRIVATE $<BUILD_INTERFACE:zt::warnings>)
 
@@ -36,12 +45,18 @@ if(ZSPLAT_BUILD_EXAMPLES)
     add_executable(zsplat_basic examples/basic.cpp)
     add_executable(zsplat_pinhole examples/pinhole_camera.cpp)
     add_executable(zsplat_colmap_check examples/colmap_check.cpp)
+    add_executable(zsplat_ply_check examples/ply_check.cpp)
+    add_executable(zsplat_init_check examples/init_check.cpp)
     target_link_libraries(zsplat_basic PRIVATE zsplat::zsplat)
     target_link_libraries(zsplat_pinhole PRIVATE zsplat::zsplat)
     target_link_libraries(zsplat_colmap_check PRIVATE zsplat::zsplat)
+    target_link_libraries(zsplat_ply_check PRIVATE zsplat::zsplat)
+    target_link_libraries(zsplat_init_check PRIVATE zsplat::zsplat)
     target_link_libraries(zsplat_basic PRIVATE zt::warnings)
     target_link_libraries(zsplat_pinhole PRIVATE zt::warnings)
     target_link_libraries(zsplat_colmap_check PRIVATE zt::warnings)
+    target_link_libraries(zsplat_ply_check PRIVATE zt::warnings)
+    target_link_libraries(zsplat_init_check PRIVATE zt::warnings)
 endif()
 
 include(CTest)
@@ -50,7 +65,9 @@ if(BUILD_TESTING)
     add_executable(zsplat_tests
         tests/test_colmap.cpp
         tests/test_gaussian_cloud.cpp
-        tests/test_pinhole_camera.cpp)
+        tests/test_init.cpp
+        tests/test_pinhole_camera.cpp
+        tests/test_ply.cpp)
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
     target_link_libraries(zsplat_tests PRIVATE zt::warnings)
     include(GoogleTest)

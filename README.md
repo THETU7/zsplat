@@ -1,11 +1,13 @@
 # zsplat
 
 用 C++17 和 ztensor 学习、实现 3D Gaussian Splatting（3DGS）。当前入口是
-`zsplat::GaussianCloud`，它用一组 `zt::Tensor` 表示场景中的高斯；示例从 CPU
-张量构造点集，测试检查输入契约。`zsplat::PinholeCamera` 提供遵循 COLMAP 约定的
-针孔投影，`zsplat::load_colmap_sparse` 读取 COLMAP 二进制稀疏重建到与文件格式
-无关的 `zsplat::Scene`。从高斯参数、PLY、光栅化到训练的交付范围与验收方法见
-[分阶段实现计划](docs/ROADMAP.md)。
+`zsplat::GaussianCloud`，它用一组 `zt::Tensor` 表示场景中的高斯（含 0–3 阶球谐
+系数）；示例从 CPU 张量构造点集，测试检查输入契约。`zsplat::PinholeCamera` 提供
+遵循 COLMAP 约定的针孔投影，`zsplat::load_colmap_sparse` 读取 COLMAP 二进制稀疏
+重建到与文件格式无关的 `zsplat::Scene`，`zsplat::init_from_points` 由稀疏点生成
+初始高斯，`zsplat::load_gaussian_ply` / `save_gaussian_ply` 以 Graphdeco 原版
+3DGS PLY 布局交换模型参数（解析基于内嵌的 [miniply](third_party/miniply)）。
+从光栅化到训练的交付范围与验收方法见[分阶段实现计划](docs/ROADMAP.md)。
 
 ## 构建与运行
 
@@ -35,6 +37,21 @@ ctest --test-dir build --output-on-failure
 
 数据根目录来自环境变量 `ZSPLAT_DATA_ROOT`，未设置时读取根目录下被 git 忽略的
 `.env.local`（内容形如 `ZSPLAT_DATA_ROOT=/path/to/360_v2`）。
+
+`zsplat_init_check` 是阶段 3 的初始化验收工具：由场景稀疏点生成初始高斯并核对
+中心、颜色、尺度和 PLY 往返。
+
+```sh
+./build/zsplat_init_check bicycle
+```
+
+`zsplat_ply_check` 是阶段 3 的 PLY 交换验收工具：读入一个 3DGS 模型、用 zsplat
+重写并逐字段核对；当源文件使用参考实现的规范属性布局时，还要求数据段与原文件
+逐字节一致。
+
+```sh
+./build/zsplat_ply_check /path/to/model.ply
+```
 
 ## 与 ztensor 联调
 
