@@ -19,8 +19,9 @@ void check_world_points(const zt::Tensor& world_points) {
              zt::toString(world_points.scalar_type()));
 }
 
-// Row-major rotation matrix of the pose quaternion, normalized first.
-std::array<float, 9> rotation_matrix(const CameraPose& pose) {
+}  // namespace
+
+std::array<float, 9> pose_rotation_matrix(const CameraPose& pose) {
     const std::array<float, 4>& q = pose.rotation_wxyz;
     const float norm =
         std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
@@ -42,8 +43,6 @@ std::array<float, 9> rotation_matrix(const CameraPose& pose) {
     };
 }
 
-}  // namespace
-
 PinholeCamera::PinholeCamera(PinholeIntrinsics intrinsics, CameraPose pose)
     : intrinsics_(intrinsics), pose_(std::move(pose)) {}
 
@@ -53,7 +52,7 @@ zt::Tensor PinholeCamera::world_to_camera(
     // Constants live on the stack; from_blob views them and .to() copies to
     // the input device when it differs. Both views are consumed below, while
     // the arrays are still alive.
-    std::array<float, 9> rotation = rotation_matrix(pose_);
+    std::array<float, 9> rotation = pose_rotation_matrix(pose_);
     std::array<float, 3> translation = pose_.translation;
     zt::Tensor rotation_matrix_t =
         zt::from_blob(rotation.data(), {3, 3}).to(world_points.device());

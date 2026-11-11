@@ -174,6 +174,10 @@ diff-gaussian-rasterization 的环境中，对同一模型与视图逐像素对�
 - **上游算子（ztensor）。** `repeat_interleave`（tile 实例展开的通用化）；
   若 CPU 后端需要通用排序，再上游化稳定 `sort`/`argsort`。按 AGENTS.md
   流程在 ztensor 分支开发，用 zsplat 光栅器验证真实调用场景。
+- **上游修复（ztensor）。** `CudaMemoryPool` 的静态析构经 spdlog 打日志，
+  与共享库 spdlog 自身的析构顺序竞争，进程退出时偶发崩溃（4.1 期间定位）。
+  zsplat 测试暂以收尾时显式 `Tensor::ShutdownMemoryPool()` 规避；上游应
+  消除退出路径上的日志或让池单例有意泄漏。
 - **光栅器特性。** 反深度输出（参考实现 `invdepth` 分支）、抗锯齿
   （`antialiasing` 标志的 `h_convolution_scaling` 语义）、`radii`/可见性
   过滤的公开接口。

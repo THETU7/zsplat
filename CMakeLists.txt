@@ -30,7 +30,8 @@ add_library(zsplat
     src/GaussianCloud.cpp
     src/Init.cpp
     src/PinholeCamera.cpp
-    src/Ply.cpp)
+    src/Ply.cpp
+    src/Raster.cpp)
 add_library(zsplat::zsplat ALIAS zsplat)
 target_compile_features(zsplat PUBLIC cxx_std_17)
 target_include_directories(zsplat PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
@@ -39,6 +40,21 @@ target_link_libraries(zsplat PUBLIC zt::ztensor)
 target_link_libraries(zsplat PRIVATE zsplat_miniply)
 # Strict warnings, mirroring ztensor's configuration (build tree only).
 target_link_libraries(zsplat PRIVATE $<BUILD_INTERFACE:zt::warnings>)
+
+# CUDA rasterizer backend, enabled together with ztensor's CUDA module.
+# CUB ships with the CUDA toolkit and comes along with CUDA::cudart's
+# interface include directories.
+if(BUILD_CUDA_MODULE)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    if(NOT CMAKE_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES native)
+    endif()
+    find_package(CUDAToolkit REQUIRED)
+    target_sources(zsplat PRIVATE src/RasterCUDA.cu)
+    target_link_libraries(zsplat PRIVATE CUDA::cudart)
+endif()
 
 option(ZSPLAT_BUILD_EXAMPLES "Build zsplat examples" ON)
 if(ZSPLAT_BUILD_EXAMPLES)
@@ -68,6 +84,9 @@ if(BUILD_TESTING)
         tests/test_init.cpp
         tests/test_pinhole_camera.cpp
         tests/test_ply.cpp)
+    if(BUILD_CUDA_MODULE)
+        target_sources(zsplat_tests PRIVATE tests/test_raster.cpp)
+    endif()
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
     target_link_libraries(zsplat_tests PRIVATE zt::warnings)
     include(GoogleTest)

@@ -28,6 +28,11 @@ struct CameraPose {
     std::array<float, 3> translation = {0.0F, 0.0F, 0.0F};
 };
 
+// Row-major world-to-camera rotation matrix of the pose quaternion,
+// normalized first. Positive scalar multiples of the quaternion describe the
+// same pose, so the result is scale invariant; a zero quaternion throws.
+std::array<float, 9> pose_rotation_matrix(const CameraPose& pose);
+
 // A posed distortion-free pinhole camera.
 class PinholeCamera {
 public:
