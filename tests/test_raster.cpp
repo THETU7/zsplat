@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -485,6 +486,61 @@ TEST(RasterRender, BinsVisibleGaussiansAndSortsByTileThenDepth) {
     for (int i = 0; i < 12; ++i) {
         EXPECT_EQ(ranges.data_ptr<int>()[i], expected_ranges[i]);
     }
+}
+
+TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
+    CloudSpec spec{};
+    // The two near Gaussians tie. Culled IDs between or ahead of visible
+    // IDs must leave their relative order intact.
+    append_splat(spec, {0.0F, 0.0F, 8.0F}, 1.2F, {1, 0, 0});
+    append_splat(spec, {0.0F, 0.0F, 4.0F}, 0.7F, {0, 1, 0});
+    append_splat(spec, {0.0F, 0.0F, -1.0F}, 1.0F, {0, 0, 1});
+    append_splat(spec, {0.3F, 0.0F, 4.0F}, 0.8F, {0, 0, 1});
+    append_splat(spec, {0.0F, 0.0F, 6.0F}, 0.6F, {1, 0, 1});
+    const auto cloud = make_cloud(spec, {1, 1, 1, 1, -10});
+    const zsplat::RenderOptions two_stage_options;
+    auto packed_options = two_stage_options;
+    packed_options.two_stage_tile_sort = false;
+    const auto compare_indices = [](const zt::Tensor& packed,
+                                    const zt::Tensor& two_stage) {
+        const auto expected = packed.cpu();
+        const auto actual = two_stage.cpu();
+        ASSERT_EQ(expected.numel(), actual.numel());
+        ASSERT_GT(expected.numel(), 0);
+        EXPECT_TRUE(std::equal(expected.data_ptr<int>(),
+                               expected.data_ptr<int>() + expected.numel(),
+                               actual.data_ptr<int>()));
+    };
+
+    // One tile, a 16-bit tile ID grid, and a grid exercising tile IDs
+    // above 65535. The one-pixel-high wide frame keeps memory small.
+    for (const int width : {1, 48, 1048608}) {
+        SCOPED_TRACE(width);
+        const float cx = width == 1 ? 0.5F : static_cast<float>(width) - 28.5F;
+        const zsplat::PinholeCamera camera({width, 1, 128, 64, cx, 0.5F}, {});
+        zsplat::RenderContext packed;
+        zsplat::RenderContext two_stage;
+        zt::Tensor packed_image;
+        zt::Tensor two_stage_image;
+        zsplat::render(cloud, camera, packed_options, packed, packed_image);
+        zsplat::render(
+            cloud, camera, two_stage_options, two_stage, two_stage_image);
+        compare_indices(packed.point_list, two_stage.point_list);
+        compare_indices(packed.tile_ranges, two_stage.tile_ranges);
+        compare_indices(packed.n_contrib, two_stage.n_contrib);
+        EXPECT_EQ((packed_image - two_stage_image).abs().max().item<float>(),
+                  0);
+    }
+
+    zsplat::RenderContext empty;
+    zt::Tensor image;
+    zsplat::render(make_cloud(spec, std::vector<float>(5, -10.0F)),
+                   {{1, 1, 128, 64, 0.5F, 0.5F}, {}},
+                   two_stage_options,
+                   empty,
+                   image);
+    EXPECT_EQ(empty.point_list.numel(), 0);
+    EXPECT_EQ(image.abs().max().item<float>(), 0);
 }
 
 TEST(RasterRender, BlendsInDepthOrderAtPixelCenters) {

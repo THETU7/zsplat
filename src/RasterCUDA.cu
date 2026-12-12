@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "ztensor/zt/cuda/Exception.h"
 #include "ztensor/zt/cuda/Stream.h"
@@ -14,6 +15,8 @@
 #include "RasterCUDA.h"
 
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_select.cuh>
+#include <cuda/iterator>
 
 namespace zsplat {
 namespace raster_cuda {
@@ -541,6 +544,7 @@ __global__ void preprocess_kernel(int num,
                            : tile_count;
 }
 
+template<typename Key>
 __global__ void emit_instances(int count,
                                int grid_x,
                                int grid_y,
@@ -549,52 +553,90 @@ __global__ void emit_instances(int count,
                                const float4* conic_opacity,
                                const float* depths,
                                const int* radii,
+                               const int* depth_order,
                                const int64_t* offsets,
-                               uint64_t* keys,
+                               Key* keys,
                                int* points) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count || radii[idx] == 0) {
+    const int entry = blockIdx.x * blockDim.x + threadIdx.x;
+    if (entry >= count) {
         return;
     }
 
-    int64_t offset = idx == 0 ? 0 : offsets[idx - 1];
-    if (offset == offsets[idx]) {
+    int64_t offset = entry == 0 ? 0 : offsets[entry - 1];
+    if (offset == offsets[entry]) {
         return;
     }
+    const int idx = depth_order == nullptr ? entry : depth_order[entry];
     const float2 center = centers[idx];
     const TileRect rect = tile_rect(center, radii[idx], grid_x, grid_y);
     const TileFootprint footprint =
         tight_tile_culling
             ? tile_footprint(rect, center, conic_opacity[idx])
             : TileFootprint{rect, center, {}, 0.0F, false, false};
-    const uint32_t depth_bits = __float_as_uint(depths[idx]);
+    uint32_t depth_bits = 0;
+    if constexpr (std::is_same_v<Key, uint64_t>) {
+        depth_bits = __float_as_uint(depths[idx]);
+    }
     for (int strip = footprint.bounds.y_begin; strip < footprint.bounds.y_end;
          ++strip) {
         const int2 span = ellipse_span(footprint, strip);
         for (int cross = span.x; cross < span.y; ++cross) {
             const int x = footprint.scan_columns ? strip : cross;
             const int y = footprint.scan_columns ? cross : strip;
-            const uint64_t tile = y * grid_x + x;
-            keys[offset] = (tile << 32) | depth_bits;
+            const int tile = y * grid_x + x;
+            if constexpr (std::is_same_v<Key, uint64_t>) {
+                keys[offset] = (static_cast<uint64_t>(tile) << 32) | depth_bits;
+            } else {
+                keys[offset] = static_cast<Key>(tile);
+            }
             points[offset] = idx;
             ++offset;
         }
     }
 }
 
+template<typename Key>
+__device__ uint32_t tile_from_key(Key key) {
+    if constexpr (std::is_same_v<Key, uint64_t>) {
+        return static_cast<uint32_t>(key >> 32);
+    }
+    return static_cast<uint32_t>(key);
+}
+
+template<typename Key>
 __global__ void identify_tile_ranges(int count,
-                                     const uint64_t* sorted_keys,
+                                     const Key* sorted_keys,
                                      int2* ranges) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) {
         return;
     }
-    const uint64_t tile = sorted_keys[idx] >> 32;
-    if (idx == 0 || (sorted_keys[idx - 1] >> 32) != tile) {
+    const uint32_t tile = tile_from_key(sorted_keys[idx]);
+    if (idx == 0 || tile_from_key(sorted_keys[idx - 1]) != tile) {
         ranges[tile].x = idx;
     }
-    if (idx == count - 1 || (sorted_keys[idx + 1] >> 32) != tile) {
+    if (idx == count - 1 || tile_from_key(sorted_keys[idx + 1]) != tile) {
         ranges[tile].y = idx + 1;
+    }
+}
+
+__global__ void gather_depth_keys(int count,
+                                  const int* ids,
+                                  const float* depths,
+                                  uint32_t* keys) {
+    const int entry = blockIdx.x * blockDim.x + threadIdx.x;
+    if (entry < count) {
+        keys[entry] = __float_as_uint(depths[ids[entry]]);
+    }
+}
+
+__global__ void gather_tile_counts(int count,
+                                   const int* ids,
+                                   const int64_t* tiles_touched,
+                                   int64_t* sorted_counts) {
+    const int entry = blockIdx.x * blockDim.x + threadIdx.x;
+    if (entry < count) {
+        sorted_counts[entry] = tiles_touched[ids[entry]];
     }
 }
 
@@ -1074,20 +1116,140 @@ void launch_preprocess(const zt::Tensor& means,
     ZT_CUDA_GET_LAST_ERROR("zsplat raster_preprocess kernel launch");
 }
 
+template<typename Key>
+void stable_radix_sort(const zt::TensorOptions& options,
+                       const Key* keys,
+                       Key* sorted_keys,
+                       const int* points,
+                       int* sorted_points,
+                       int count,
+                       int end_bit,
+                       cudaStream_t stream) {
+    size_t bytes = 0;
+    ZT_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                  bytes,
+                                                  keys,
+                                                  sorted_keys,
+                                                  points,
+                                                  sorted_points,
+                                                  count,
+                                                  0,
+                                                  end_bit,
+                                                  stream));
+    auto scratch =
+        zt::empty({static_cast<int64_t>(bytes)}, options.dtype(zt::kByte));
+    ZT_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(scratch.data_ptr(),
+                                                  bytes,
+                                                  keys,
+                                                  sorted_keys,
+                                                  points,
+                                                  sorted_points,
+                                                  count,
+                                                  0,
+                                                  end_bit,
+                                                  stream));
+}
+
+template<typename Key>
+void sort_tile_instances(RenderContext& context,
+                         const zt::Tensor& offsets,
+                         const int* depth_order,
+                         int count,
+                         int instances,
+                         int end_bit,
+                         cudaStream_t stream) {
+    const auto options = zt::TensorOptions().device(context.depths.device());
+    constexpr auto key_type = sizeof(Key) == sizeof(uint64_t)   ? zt::kLong
+                              : sizeof(Key) == sizeof(uint32_t) ? zt::kInt
+                                                                : zt::kShort;
+    auto keys = zt::empty({instances}, options.dtype(key_type));
+    auto sorted_keys = zt::empty({instances}, options.dtype(key_type));
+    auto points = zt::empty({instances}, options.dtype(zt::kInt));
+    auto* keys_ptr = static_cast<Key*>(keys.data_ptr());
+    auto* sorted_keys_ptr = static_cast<Key*>(sorted_keys.data_ptr());
+    emit_instances<<<blocks_for(count), kBlockSize, 0, stream>>>(
+        count,
+        static_cast<int>(context.tile_grid_x),
+        static_cast<int>(context.tile_grid_y),
+        context.options.tight_tile_culling,
+        static_cast<const float2*>(context.means2D.data_ptr()),
+        static_cast<const float4*>(context.conic_opacity.data_ptr()),
+        context.depths.data_ptr<float>(),
+        context.radii.data_ptr<int>(),
+        depth_order,
+        offsets.data_ptr<int64_t>(),
+        keys_ptr,
+        points.data_ptr<int>());
+    ZT_CUDA_GET_LAST_ERROR("zsplat emit_instances kernel launch");
+
+    stable_radix_sort(options,
+                      keys_ptr,
+                      sorted_keys_ptr,
+                      points.data_ptr<int>(),
+                      context.point_list.data_ptr<int>(),
+                      instances,
+                      end_bit,
+                      stream);
+    identify_tile_ranges<<<blocks_for(instances), kBlockSize, 0, stream>>>(
+        instances,
+        sorted_keys_ptr,
+        static_cast<int2*>(context.tile_ranges.data_ptr()));
+    ZT_CUDA_GET_LAST_ERROR("zsplat identify_tile_ranges kernel launch");
+}
+
 void bin_and_sort(RenderContext& context) {
     const int count = static_cast<int>(context.size);
     const int64_t tile_count = context.tile_grid_x * context.tile_grid_y;
     const auto options = zt::TensorOptions().device(context.depths.device());
     const auto index_options = options.dtype(zt::kInt);
     const auto long_options = options.dtype(zt::kLong);
-    const auto byte_options = options.dtype(zt::kByte);
-    cudaStream_t stream = zt::cuda::GetStream();
-
+    const auto stream = zt::cuda::GetStream();
+    const bool two_stage = context.options.two_stage_tile_sort;
     context.point_offsets = context.tiles_touched.cumsum(0);
-    const int64_t instances =
-        count == 0
-            ? 0
-            : context.point_offsets.narrow(0, count - 1, 1).item<int64_t>();
+
+    int64_t instances = 0;
+    int visible_count = 0;
+    zt::Tensor visible_ids;
+    if (count > 0 && two_stage) {
+        visible_ids = zt::empty({count}, index_options);
+        auto totals = zt::empty({2}, long_options);
+        auto* totals_ptr = totals.data_ptr<int64_t>();
+        ZT_CUDA_CHECK(cudaMemcpyAsync(
+            totals_ptr,
+            context.point_offsets.data_ptr<int64_t>() + count - 1,
+            sizeof(int64_t),
+            cudaMemcpyDeviceToDevice,
+            stream));
+        // Stable compaction maintains input order for equal-depth Gaussians.
+        const cuda::counting_iterator<int> ids(0);
+        const auto* flags = context.tiles_touched.data_ptr<int64_t>();
+        size_t bytes = 0;
+        ZT_CUDA_CHECK(cub::DeviceSelect::Flagged(nullptr,
+                                                 bytes,
+                                                 ids,
+                                                 flags,
+                                                 visible_ids.data_ptr<int>(),
+                                                 totals_ptr + 1,
+                                                 count,
+                                                 stream));
+        auto scratch =
+            zt::empty({static_cast<int64_t>(bytes)}, options.dtype(zt::kByte));
+        ZT_CUDA_CHECK(cub::DeviceSelect::Flagged(scratch.data_ptr(),
+                                                 bytes,
+                                                 ids,
+                                                 flags,
+                                                 visible_ids.data_ptr<int>(),
+                                                 totals_ptr + 1,
+                                                 count,
+                                                 stream));
+        // Read both counts together at the original allocation sync point.
+        const auto host_totals = totals.cpu();
+        instances = host_totals.data_ptr<int64_t>()[0];
+        visible_count = static_cast<int>(host_totals.data_ptr<int64_t>()[1]);
+    } else if (count > 0) {
+        instances =
+            context.point_offsets.narrow(0, count - 1, 1).item<int64_t>();
+    }
 
     ZT_CHECK(instances <= std::numeric_limits<int>::max(),
              "raster tile instance count exceeds the CUDA index limit: {}",
@@ -1098,60 +1260,71 @@ void bin_and_sort(RenderContext& context) {
         return;
     }
 
-    zt::Tensor keys = zt::empty({instances}, long_options);
-    zt::Tensor sorted_keys = zt::empty({instances}, long_options);
-    zt::Tensor points = zt::empty({instances}, index_options);
-    auto* keys_ptr = static_cast<uint64_t*>(keys.data_ptr());
-    auto* sorted_keys_ptr = static_cast<uint64_t*>(sorted_keys.data_ptr());
-    emit_instances<<<blocks_for(count), kBlockSize, 0, stream>>>(
-        count,
-        static_cast<int>(context.tile_grid_x),
-        static_cast<int>(context.tile_grid_y),
-        context.options.tight_tile_culling,
-        static_cast<const float2*>(context.means2D.data_ptr()),
-        static_cast<const float4*>(context.conic_opacity.data_ptr()),
-        context.depths.data_ptr<float>(),
-        context.radii.data_ptr<int>(),
-        context.point_offsets.data_ptr<int64_t>(),
-        keys_ptr,
-        points.data_ptr<int>());
-    ZT_CUDA_GET_LAST_ERROR("zsplat emit_instances kernel launch");
-
-    int end_bit = 32;
-    for (int64_t max_tile = tile_count - 1; max_tile > 0; max_tile >>= 1) {
-        ++end_bit;
-    }
     const int num_instances = static_cast<int>(instances);
-    size_t sort_bytes = 0;
-    ZT_CUDA_CHECK(
-        cub::DeviceRadixSort::SortPairs(nullptr,
-                                        sort_bytes,
-                                        keys_ptr,
-                                        sorted_keys_ptr,
-                                        points.data_ptr<int>(),
-                                        context.point_list.data_ptr<int>(),
-                                        num_instances,
-                                        0,
-                                        end_bit,
-                                        stream));
-    zt::Tensor scratch =
-        zt::empty({static_cast<int64_t>(sort_bytes)}, byte_options);
-    ZT_CUDA_CHECK(
-        cub::DeviceRadixSort::SortPairs(scratch.data_ptr(),
-                                        sort_bytes,
-                                        keys_ptr,
-                                        sorted_keys_ptr,
-                                        points.data_ptr<int>(),
-                                        context.point_list.data_ptr<int>(),
-                                        num_instances,
-                                        0,
-                                        end_bit,
-                                        stream));
-    identify_tile_ranges<<<blocks_for(num_instances), kBlockSize, 0, stream>>>(
-        num_instances,
-        sorted_keys_ptr,
-        static_cast<int2*>(context.tile_ranges.data_ptr()));
-    ZT_CUDA_GET_LAST_ERROR("zsplat identify_tile_ranges kernel launch");
+    int tile_bits = 0;
+    for (int64_t max_tile = tile_count - 1; max_tile > 0; max_tile >>= 1) {
+        ++tile_bits;
+    }
+    if (!two_stage) {
+        sort_tile_instances<uint64_t>(context,
+                                      context.point_offsets,
+                                      nullptr,
+                                      count,
+                                      num_instances,
+                                      32 + tile_bits,
+                                      stream);
+        return;
+    }
+
+    auto ordered_ids = zt::empty({visible_count}, index_options);
+    auto counts = zt::empty({visible_count}, long_options);
+    {
+        auto depth_keys = zt::empty({visible_count}, index_options);
+        auto sorted_depth = zt::empty({visible_count}, index_options);
+        auto* keys_ptr = static_cast<uint32_t*>(depth_keys.data_ptr());
+        gather_depth_keys<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
+            visible_count,
+            visible_ids.data_ptr<int>(),
+            context.depths.data_ptr<float>(),
+            keys_ptr);
+        ZT_CUDA_GET_LAST_ERROR("zsplat gather_depth_keys kernel launch");
+        stable_radix_sort(options,
+                          keys_ptr,
+                          static_cast<uint32_t*>(sorted_depth.data_ptr()),
+                          visible_ids.data_ptr<int>(),
+                          ordered_ids.data_ptr<int>(),
+                          visible_count,
+                          32,
+                          stream);
+    }
+    const auto* order = ordered_ids.data_ptr<int>();
+    gather_tile_counts<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
+        visible_count,
+        order,
+        context.tiles_touched.data_ptr<int64_t>(),
+        counts.data_ptr<int64_t>());
+    ZT_CUDA_GET_LAST_ERROR("zsplat gather_tile_counts kernel launch");
+    const auto offsets = counts.cumsum(0);
+    // Instances are emitted into depth-ordered ranges. Stability of the
+    // tile-only sort keeps that order within each tile.
+    const int end_bit = tile_bits == 0 ? 1 : tile_bits;
+    if (tile_bits <= 16) {
+        sort_tile_instances<uint16_t>(context,
+                                      offsets,
+                                      order,
+                                      visible_count,
+                                      num_instances,
+                                      end_bit,
+                                      stream);
+    } else {
+        sort_tile_instances<uint32_t>(context,
+                                      offsets,
+                                      order,
+                                      visible_count,
+                                      num_instances,
+                                      end_bit,
+                                      stream);
+    }
 }
 
 void launch_composite(RenderContext& context, zt::Tensor& image) {

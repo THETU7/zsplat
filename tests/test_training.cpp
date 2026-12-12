@@ -80,23 +80,34 @@ TEST_F(TrainingTest, PhotometricGradientMatchesFiniteDifferences) {
 TEST_F(TrainingTest, CheckpointRestoresInitialCloudAndRejectsTruncation) {
     const zt::Device cpu(zt::kCPU);
     zsplat::TrainingOptions options;
-    options.render.tight_tile_culling = false;
+    options.render.two_stage_tile_sort = false;
     options.sh_interval = 0;
     options.seed = 43;
     const auto initial = test_cloud(cpu, 2);
-    const zsplat::Trainer trainer(initial, options);
-    trainer.save_checkpoint(path_.string());
-    trainer.save_checkpoint(path_.string());
-    const auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
-    EXPECT_FALSE(restored.options().render.tight_tile_culling);
-    EXPECT_EQ(restored.iteration(), 0U);
-    EXPECT_EQ(restored.active_sh_degree(), 2);
-    EXPECT_EQ(restored.sample_view(27), trainer.sample_view(27));
-    EXPECT_EQ(restored.cloud().size(), initial.size());
-    EXPECT_EQ(
-        (restored.cloud().means() - initial.means()).abs().max().item<float>(),
-        0.0F);
-    EXPECT_NE(restored.cloud().means().data_ptr(), initial.means().data_ptr());
+    // V1 stores rectangle binning and V2 stores tight binning. Both
+    // predate two-stage sorting and must restore packed-key ordering.
+    for (const bool tight_tiles : {false, true}) {
+        SCOPED_TRACE(tight_tiles);
+        options.render.tight_tile_culling = tight_tiles;
+        const zsplat::Trainer trainer(initial, options);
+        trainer.save_checkpoint(path_.string());
+        trainer.save_checkpoint(path_.string());
+        const auto restored =
+            zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        EXPECT_EQ(restored.options().render.tight_tile_culling, tight_tiles);
+        EXPECT_FALSE(restored.options().render.two_stage_tile_sort);
+        EXPECT_EQ(restored.iteration(), 0U);
+        EXPECT_EQ(restored.active_sh_degree(), 2);
+        EXPECT_EQ(restored.sample_view(27), trainer.sample_view(27));
+        EXPECT_EQ(restored.cloud().size(), initial.size());
+        EXPECT_EQ((restored.cloud().means() - initial.means())
+                      .abs()
+                      .max()
+                      .item<float>(),
+                  0.0F);
+        EXPECT_NE(restored.cloud().means().data_ptr(),
+                  initial.means().data_ptr());
+    }
 
     std::filesystem::resize_file(path_, std::filesystem::file_size(path_) - 1);
     EXPECT_THROW(zsplat::Trainer::load_checkpoint(path_.string(), cpu),
@@ -170,6 +181,7 @@ TEST_F(TrainingTest, ResumeMatchesContinuousTrainingAfterDensityChanges) {
     trainer.save_checkpoint(path_.string());
     auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
     EXPECT_TRUE(restored.options().render.tight_tile_culling);
+    EXPECT_TRUE(restored.options().render.two_stage_tile_sort);
     EXPECT_EQ(restored.active_sh_degree(), trainer.active_sh_degree());
     EXPECT_EQ(restored.sample_view(19), trainer.sample_view(19));
     const auto continuous = trainer.step(camera, target);

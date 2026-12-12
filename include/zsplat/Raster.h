@@ -10,7 +10,7 @@
 
 namespace zsplat {
 
-// Per-render options. Tile coverage defaults to tight culling.
+// Per-render options. Defaults use tight culling and two-stage sorting.
 struct RenderOptions {
     // Multiplies exp(log_scales) before the covariance is built.
     float scale_modifier = 1.0F;
@@ -19,6 +19,9 @@ struct RenderOptions {
     // Cull tiles below the blend alpha threshold within the reference
     // rectangle. Visibility radii and depth ordering stay the same.
     bool tight_tile_culling = true;
+    // Sort visible Gaussians by depth before emitting instances, then sort
+    // the instances by tile only. Both modes preserve equal-depth order.
+    bool two_stage_tile_sort = true;
 };
 
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the

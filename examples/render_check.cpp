@@ -49,15 +49,21 @@ std::string scene_path(const std::string& scene) {
     throw std::runtime_error("pass a scene path or set ZSPLAT_DATA_ROOT");
 }
 
-void compare_tile_binning(const zsplat::GaussianCloud& cloud,
-                          const zsplat::PinholeCamera& camera) {
+enum class Comparison { None, TileCoverage, TileSort };
+
+void compare_tiles(const zsplat::GaussianCloud& cloud,
+                   const zsplat::PinholeCamera& camera,
+                   Comparison comparison) {
     constexpr int warmups = 3;
     constexpr int trials = 11;
     std::array<std::array<double, trials>, 2> timings{};
     std::array<zsplat::RenderContext, 2> contexts;
     std::array<zt::Tensor, 2> images;
     std::array<zsplat::RenderOptions, 2> options;
-    options[0].tight_tile_culling = false;
+    const bool compare_sort = comparison == Comparison::TileSort;
+    options[0].tight_tile_culling = compare_sort;
+    options[0].two_stage_tile_sort = false;
+    options[1].two_stage_tile_sort = compare_sort;
     const auto stream = zt::cuda::GetStream();
     ZT_CUDA_CHECK(cudaStreamSynchronize(stream));
     for (int trial = 0; trial < warmups + trials; ++trial) {
@@ -77,12 +83,29 @@ void compare_tile_binning(const zsplat::GaussianCloud& cloud,
     for (auto& samples : timings) {
         std::sort(samples.begin(), samples.end());
     }
+    if (compare_sort) {
+        const auto expected = contexts[0].point_list.cpu();
+        const auto actual = contexts[1].point_list.cpu();
+        const auto expected_ranges = contexts[0].tile_ranges.cpu();
+        const auto actual_ranges = contexts[1].tile_ranges.cpu();
+        if (expected.numel() != actual.numel() ||
+            (expected.numel() > 0 &&
+             !std::equal(expected.data_ptr<int>(),
+                         expected.data_ptr<int>() + expected.numel(),
+                         actual.data_ptr<int>())) ||
+            !std::equal(
+                expected_ranges.data_ptr<int>(),
+                expected_ranges.data_ptr<int>() + expected_ranges.numel(),
+                actual_ranges.data_ptr<int>())) {
+            throw std::runtime_error("tile ranges or Gaussian order differ");
+        }
+    }
     const auto reference = images[0].cpu();
-    const auto tight = images[1].cpu();
+    const auto candidate = images[1].cpu();
     float max_error = 0.0F;
     for (int64_t i = 0; i < reference.numel(); ++i) {
         const float error = std::abs(reference.data_ptr<float>()[i] -
-                                     tight.data_ptr<float>()[i]);
+                                     candidate.data_ptr<float>()[i]);
         if (!std::isfinite(error)) {
             throw std::runtime_error(
                 "render comparison produced non-finite pixels");
@@ -98,10 +121,11 @@ void compare_tile_binning(const zsplat::GaussianCloud& cloud,
               << cloud.size() << " Gaussians, median of " << trials
               << " synchronized forward passes per mode (no RGB readback)\n"
               << std::fixed << std::setprecision(3)
-              << "reference: " << reference_tiles << " tile instances, "
-              << reference_ms << " ms\n"
-              << "tight:     " << tight_tiles << " tile instances, " << tight_ms
+              << (compare_sort ? "packed:    " : "reference: ")
+              << reference_tiles << " tile instances, " << reference_ms
               << " ms\n"
+              << (compare_sort ? "two-stage: " : "tight:     ") << tight_tiles
+              << " tile instances, " << tight_ms << " ms\n"
               << "max RGB difference: " << std::defaultfloat << max_error
               << '\n';
 }
@@ -109,7 +133,7 @@ void compare_tile_binning(const zsplat::GaussianCloud& cloud,
 void render_scene(const std::string& scene_dir,
                   const char* image_arg,
                   const char* ply_path,
-                  bool compare_tiles) {
+                  Comparison comparison) {
     const zsplat::Scene scene =
         zsplat::load_colmap_sparse({scene_dir + "/sparse/0", ""});
     if (scene.images.empty()) {
@@ -146,9 +170,9 @@ void render_scene(const std::string& scene_dir,
                                       host.sh_dc().to(cuda),
                                       host.sh_rest().to(cuda),
                                       host.sh_degree());
-    if (compare_tiles) {
+    if (comparison != Comparison::None) {
         std::cout << "COLMAP image " << view->id << '\n';
-        compare_tile_binning(cloud, camera);
+        compare_tiles(cloud, camera, comparison);
         return;
     }
     zsplat::RenderContext context;
@@ -171,17 +195,20 @@ void render_scene(const std::string& scene_dir,
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: zsplat_render_check <scene> [image_id]"
-                     " [--compare-tiles] [--ply path]\n";
+                     " [--compare-tiles | --compare-sort] [--ply path]\n";
         return 1;
     }
     try {
         const char* image_arg = nullptr;
         const char* ply_path = nullptr;
-        bool compare_tiles = false;
+        auto comparison = Comparison::None;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
-            if (arg == "--compare-tiles" && !compare_tiles) {
-                compare_tiles = true;
+            if (arg == "--compare-tiles" && comparison == Comparison::None) {
+                comparison = Comparison::TileCoverage;
+            } else if (arg == "--compare-sort" &&
+                       comparison == Comparison::None) {
+                comparison = Comparison::TileSort;
             } else if (arg == "--ply" && ply_path == nullptr && i + 1 < argc) {
                 ply_path = argv[++i];
             } else if (image_arg == nullptr && arg.substr(0, 2) != "--") {
@@ -191,7 +218,7 @@ int main(int argc, char** argv) {
                                          std::string(arg));
             }
         }
-        render_scene(scene_path(argv[1]), image_arg, ply_path, compare_tiles);
+        render_scene(scene_path(argv[1]), image_arg, ply_path, comparison);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;
