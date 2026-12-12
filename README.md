@@ -85,6 +85,8 @@ export ZSPLAT_DATA_ROOT=/path/to/360_v2
 
 ## 库接口
 
+Qt/Vulkan 查看器的架构和分阶段验收条件见 [训练与模型查看器方案](docs/VIEWER.md)。
+
 - [PinholeCamera.h](include/zsplat/PinholeCamera.h) 定义针孔投影与相机坐标约定。
 - [Colmap.h](include/zsplat/Colmap.h) 加载稀疏重建，[Init.h](include/zsplat/Init.h) 初始化高斯。
 - [GaussianCloud.h](include/zsplat/GaussianCloud.h) 定义原始参数约定，[Ply.h](include/zsplat/Ply.h) 定义 PLY 交换格式。

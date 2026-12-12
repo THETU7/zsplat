@@ -1,0 +1,63 @@
+# 训练与模型查看器方案
+
+新增可选的 `zsplat_viewer`。Qt 6 Widgets 负责主窗口、视口容器、按钮和训练
+面板。中央原生 3D 视口由 zsplat 管理 Vulkan 设备、队列、交换链、相机和帧
+提交。高斯投影、排序、合成和显示都在 GPU 上完成。
+
+三维实现参考 LichtFeld-Studio 的 Vulkan 视口、VkSplat 和 CUDA/Vulkan 交接
+机制。zsplat 独立实现查看器代码与着色器，沿用仓库的 [MIT 许可证](../LICENSE)。
+建议提供默认关闭的 `ZSPLAT_BUILD_VIEWER` 构建选项，启用后才查找 Qt 和
+Vulkan。静态浏览使用 Vulkan。实时训练接入还需要 zsplat 的 CUDA 后端。
+
+## 视口与渲染
+
+- 使用同一视口浏览训练中的模型、训练刚结束的模型和从磁盘打开的 Graphdeco
+  `model.ply`。支持轨道旋转、平移、缩放和模型居中。提供 COLMAP 数据时，
+  显示相机视锥并支持跳转到数据集相机。相机操作和窗口尺寸变化可以独立触发重绘。
+- Vulkan 计算管线按当前视口相机完成投影、裁剪、分桶、深度排序和透明合成。
+  最后的图形阶段呈现高斯结果并绘制坐标轴和相机视锥。
+- 沿用 [GaussianCloud](../include/zsplat/GaussianCloud.h) 的原始参数布局和
+  [PinholeCamera](../include/zsplat/PinholeCamera.h) 的 COLMAP 坐标约定。
+  按有效渲染尺寸缩放数据集相机的 `fx/fy/cx/cy`，保持原始主点。使用同一模型、
+  相机和背景与 [CUDA 前向](RASTER.md) 做容差对比，覆盖偏心主点、球谐颜色、
+  等深排序和透明合成。
+
+## 训练与模型交接
+
+训练线程拥有 [Trainer](../include/zsplat/Training.h)，在一次训练迭代完整提交后
+读取 `active_cloud()`。这些张量共享训练存储，因此首版由训练流按发布频率把
+参数复制到视口拥有的 Vulkan 共享缓冲区。每个已发布版本携带迭代数、高斯数量和
+有效球谐阶数。视口可用最近一版完整模型连续渲染，训练面板分别显示训练迭代和
+当前画面对应的模型迭代。
+
+用设备 UUID 匹配 CUDA 与 Vulkan。Vulkan 分配可导出内存和外部时间线信号量，
+CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该版本可供 Vulkan 使用。
+视口切换到新版本后，旧版本由 Vulkan 在最后一次 GPU 读取完成时归还。发布端只
+复用已经归还的缓冲区。所有缓冲区都在用时可跳过中间版本。增密需要扩容时先准备
+新缓冲区，再等旧缓冲区的在途访问完成后回收。
+
+训练正常结束时保证最后一次模型交接，保留当前视角并继续浏览。复用
+[`zsplat_train`](../examples/train.cpp) 的数据加载、取样、训练与保存流程，
+产出 `model.ply` 和用于续训的 `training.ckpt`，保存成功后再在界面标记产物
+可用。训练窗口使用训练当时的有效球谐阶数，PLY 保存完整系数，重新打开完整 PLY
+时画面可能因球谐阶数不同而有差异。
+
+## 实现与验收
+
+| 阶段 | 交付和验收 |
+| --- | --- |
+| 1. 静态 3D 浏览 | Qt 窗口内打开 PLY，完成 Vulkan 高斯渲染、自由浏览、窗口缩放和 COLMAP 相机跳转。用固定相机对照 CUDA 渲染结果。 |
+| 2. CUDA/Vulkan 模型交接 | 在目标 NVIDIA GPU 上用最小示例验证同设备匹配、双向同步、繁忙时跳过更新、缓冲区扩容和关闭时的资源回收。 |
+| 3. 实时训练与结果浏览 | 从训练迭代边界发布模型和指标，验证拖动相机和增密时持续显示，训练结束后保留视角并显示最终模型，重启后可打开导出的 PLY。 |
+
+用同一 COLMAP 场景和训练配置比较启用预览前后的训练步速，记录视口帧率、模型
+发布到可见的延迟以及峰值显存。根据实测决定是否进一步采用训练张量直接借用。
+
+## 参考实现
+
+参考 LichtFeld-Studio 提交 `405ef3e4b` 的
+[Vulkan 视口设计](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/docs/development/vulkan-viewer-migration.md)、
+[VkSplat 渲染器](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/visualizer/rendering/vksplat_viewport_renderer.cpp)、
+[模型输入布局](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/visualizer/rendering/vksplat_input_packer.hpp)
+和
+[训练端读写同步](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/trainer.cpp#L3691)。
