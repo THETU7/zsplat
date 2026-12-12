@@ -574,6 +574,13 @@ TEST(RasterRender, PreservesEqualDepthOrderAcrossSharedMemoryBatches) {
     expect_near(elem_f(context.final_T, 0), 0.995 * remaining);
     EXPECT_EQ(elem_i(context.n_contrib, 0), count);
     EXPECT_EQ(elem_i(context.point_list, count - 1), count - 1);
+
+    zsplat::RenderGradients grads;
+    zsplat::raster_backward(context, to_cuda({1, 1, 0}, {3, 1, 1}), grads);
+    const auto dc = grads.sh_dc.cpu();
+    expect_near(dc.data_ptr<float>()[0], 0.005 * kShC0);
+    expect_near(dc.data_ptr<float>()[3 * (count - 1) + 1],
+                0.005 * remaining * kShC0);
 }
 
 TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
@@ -602,6 +609,311 @@ TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
             for (int ch = 0; ch < 3; ++ch) {
                 EXPECT_FLOAT_EQ(host_image.data_ptr<float>()[ch * plane + i],
                                 options.background[ch]);
+            }
+        }
+    }
+}
+
+TEST(RasterBackward, ReplaysOcclusionAndBackgroundAcrossSkippedInstances) {
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
+    zsplat::RenderOptions options;
+    options.background = {0.2F, 0.4F, 0.8F};
+    CloudSpec spec{};
+    append_splat(spec, {0, 0, 1}, 0.125F, {1, -0.5F, 0});
+    append_splat(spec, {0, 0, 2}, 0.125F, {0, 0, 1});
+    append_splat(spec, {0, 0, 3}, 0.125F, {-0.5F, 1, 0});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(make_cloud(spec, {0.0F, -10.0F, 0.0F}),
+                   camera,
+                   options,
+                   context,
+                   image);
+    ASSERT_EQ(elem_i(context.n_contrib, 0), 3);
+
+    zsplat::RenderGradients grads;
+    zsplat::raster_backward(context, to_cuda({1, 0, 0}, {3, 1, 1}), grads);
+    // The red suffix seen by the front splat is 0.5 * background red.
+    // The green splat attenuates that background and has clamped red.
+    const auto opacity = grads.opacity_logits.cpu();
+    EXPECT_NEAR(opacity.data_ptr<float>()[0], 0.225, 1e-6);
+    EXPECT_FLOAT_EQ(opacity.data_ptr<float>()[1], 0.0F);
+    EXPECT_NEAR(opacity.data_ptr<float>()[2], -0.025, 1e-6);
+    const auto dc = grads.sh_dc.cpu();
+    EXPECT_NEAR(dc.data_ptr<float>()[0], 0.5 * kShC0, 1e-6);
+    EXPECT_FLOAT_EQ(dc.data_ptr<float>()[3], 0.0F);
+    EXPECT_FLOAT_EQ(dc.data_ptr<float>()[6], 0.0F);
+}
+
+TEST(RasterBackward, UsesRecordedCutoffAndReferenceGradientAtAlphaCap) {
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
+    CloudSpec spec{};
+    append_splat(spec, {0, 0, 1}, 0.125F, {1, 0, 0});
+    append_splat(spec, {0, 0, 2}, 0.125F, {0, 1, 0});
+    append_splat(spec, {0, 0, 3}, 0.125F, {0, 0, 1});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    const float front_logit = std::log(199.0F);
+    zsplat::render(
+        make_cloud(spec, {front_logit, std::log(49.0F), front_logit}),
+        camera,
+        {},
+        context,
+        image);
+    ASSERT_EQ(elem_i(context.n_contrib, 0), 2);
+    zsplat::RenderGradients grads;
+    zsplat::raster_backward(context, to_cuda({1, 1, 1}, {3, 1, 1}), grads);
+    const auto opacity = grads.opacity_logits.cpu();
+    EXPECT_NEAR(opacity.data_ptr<float>()[0], 0.02 * 0.995 * 0.005, 1e-8);
+    EXPECT_NEAR(opacity.data_ptr<float>()[1], 0.01 * 0.98 * 0.02, 1e-8);
+    EXPECT_FLOAT_EQ(opacity.data_ptr<float>()[2], 0.0F);
+    EXPECT_FLOAT_EQ(elem_f(grads.sh_dc, 8), 0.0F);
+}
+
+TEST(RasterBackward, ReturnsScreenCenterDerivativeInPixelUnits) {
+    constexpr int64_t width = 17;
+    constexpr int64_t height = 19;
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{width, height, 16.0F, 16.0F, 7.5F, 7.5F}, {});
+    CloudSpec spec{};
+    append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(make_cloud(spec), camera, {}, context, image);
+    std::vector<float> weights(3 * width * height, 0.0F);
+    weights[8 * height + 7] = 1.0F;
+    const auto grad = to_cuda(weights, {3, width, height}).transpose(1, 2);
+    ASSERT_FALSE(grad.is_contiguous());
+    zsplat::RenderGradients grads;
+    zsplat::raster_backward(context, grad, grads);
+    const double variance = 1.3;
+    const double expected = 0.5 * std::exp(-0.5 / variance) / variance;
+    EXPECT_NEAR(elem_f(grads.means2D, 0), expected, 1e-6);
+    EXPECT_FLOAT_EQ(elem_f(grads.means2D, 1), 0.0F);
+    EXPECT_NEAR(elem_f(grads.means, 0), 8.0 * expected, 1e-5);
+}
+
+TEST(RasterBackward, MatchesFiniteDifferencesForAllRawParameters) {
+    constexpr int64_t width = 16;
+    constexpr int64_t height = 16;
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{width, height, 11.0F, 12.0F, 7.4F, 8.6F},
+        zsplat::CameraPose{{0.99F, 0.06F, -0.09F, 0.03F},
+                           {0.13F, -0.17F, 0.22F}});
+    zsplat::RenderOptions options;
+    options.background = {0.13F, 0.28F, 0.07F};
+    options.scale_modifier = 1.15F;
+
+    CloudSpec spec{};
+    spec.sh_degree = 3;
+    spec.means = {-0.26F, 0.13F, 2.1F, 0.3F, 0.33F, 2.7F, 0.2F, -0.38F, 3.2F};
+    spec.log_scales = {
+        0.32F, 0.09F, 0.46F, 0.41F, 0.21F, 0.05F, 0.26F, 0.42F, 0.12F};
+    spec.rotations = {1.5F,
+                      -0.29F,
+                      0.43F,
+                      0.21F,
+                      0.9F,
+                      0.34F,
+                      -0.42F,
+                      0.54F,
+                      1.2F,
+                      -0.34F,
+                      -0.26F,
+                      0.22F};
+    spec.sh_dc = {0.7F, 0.19F, -0.31F, -0.2F, 0.43F, 0.3F, 0.2F, -0.7F, 0.1F};
+    spec.sh_rest.resize(3 * 15 * 3);
+    for (size_t i = 0; i < spec.sh_rest.size(); ++i) {
+        spec.sh_rest[i] = 0.15F * std::sin(0.73F * static_cast<float>(i + 1));
+    }
+    const auto cloud = make_cloud(spec, {0.12F, -0.26F, 0.43F});
+    std::vector<float> weights(3 * width * height);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = 0.03F * (0.8F + std::cos(0.07F * static_cast<float>(i)));
+    }
+
+    zsplat::RenderContext forward;
+    zt::Tensor image;
+    zsplat::render(cloud, camera, options, forward, image);
+    const auto baseline_radii = forward.radii.cpu();
+    const auto baseline_last = forward.n_contrib.cpu();
+    const auto baseline_points = forward.point_list.cpu();
+    ASSERT_EQ(baseline_points.numel(), 3);
+    zsplat::RenderGradients grads;
+    zsplat::raster_backward(
+        forward, to_cuda(weights, {3, height, width}), grads);
+
+    const auto loss = [&]() {
+        zsplat::RenderContext replay;
+        zsplat::render(cloud, camera, options, replay, image);
+        const auto radii = replay.radii.cpu();
+        const auto last = replay.n_contrib.cpu();
+        const auto points = replay.point_list.cpu();
+        EXPECT_EQ(points.numel(), baseline_points.numel());
+        for (int i = 0; i < 3; ++i) {
+            EXPECT_EQ(radii.data_ptr<int>()[i],
+                      baseline_radii.data_ptr<int>()[i]);
+            if (points.numel() == 3) {
+                EXPECT_EQ(points.data_ptr<int>()[i],
+                          baseline_points.data_ptr<int>()[i]);
+            }
+        }
+        for (int i = 0; i < width * height; ++i) {
+            EXPECT_EQ(last.data_ptr<int>()[i],
+                      baseline_last.data_ptr<int>()[i]);
+        }
+        const auto host_image = image.cpu();
+        const auto* rgb = host_image.data_ptr<float>();
+        double result = 0.0;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            result += static_cast<double>(rgb[i]) * weights[i];
+        }
+        return result;
+    };
+
+    const auto check = [&](const char* name,
+                           const zt::Tensor& parameter,
+                           const zt::Tensor& gradient) {
+        ASSERT_EQ(parameter.sizes(), gradient.sizes());
+        EXPECT_EQ(parameter.device(), gradient.device());
+        EXPECT_EQ(gradient.scalar_type(), zt::kFloat);
+        const auto baseline = parameter.cpu();
+        const auto analytic = gradient.cpu();
+        const auto flat = parameter.view({parameter.numel()});
+        constexpr float epsilon = 0.004F;
+        for (int64_t i = 0; i < flat.numel(); ++i) {
+            SCOPED_TRACE(::testing::Message() << name << "[" << i << "]");
+            const float original = baseline.data_ptr<float>()[i];
+            const float plus = original + epsilon;
+            const float minus = original - epsilon;
+            auto element = flat.narrow(0, i, 1);
+            element.fill_(plus);
+            const double upper = loss();
+            element.fill_(minus);
+            const double lower = loss();
+            element.fill_(original);
+            const double numeric = (upper - lower) / (plus - minus);
+            EXPECT_NEAR(analytic.data_ptr<float>()[i],
+                        numeric,
+                        0.01 * std::max(std::abs(numeric), 0.002));
+        }
+    };
+    check("means", cloud.means(), grads.means);
+    check("log_scales", cloud.log_scales(), grads.log_scales);
+    check("rotations", cloud.rotations(), grads.rotations);
+    check("opacity_logits", cloud.opacity_logits(), grads.opacity_logits);
+    check("sh_dc", cloud.sh_dc(), grads.sh_dc);
+    check("sh_rest", cloud.sh_rest(), grads.sh_rest);
+}
+
+TEST(RasterBackward, DifferentiatesDepthWithClampedEwaCoordinates) {
+    // X/Z and Y/Z exceed the covariance FOV limits. The off-center
+    // projection still reaches the pixel and keeps its lateral derivatives.
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{1, 1, 2.0F, 3.0F, -0.7F, 2.1F}, {});
+    const auto cloud = make_cloud(single_gaussian(
+        {1.4F, -1.2F, 2.0F}, {0.0F, -0.4F, 0.3F}, {1, 0.2F, 0.3F, 0}, 0));
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(cloud, camera, {}, context, image);
+    ASSERT_EQ(elem_i(context.n_contrib, 0), 1);
+    zsplat::RenderGradients grads;
+    zsplat::raster_backward(context, to_cuda({1, 0, 0}, {3, 1, 1}), grads);
+    EXPECT_NEAR(elem_f(grads.means, 0), elem_f(grads.means2D, 0), 1e-6);
+    EXPECT_NEAR(elem_f(grads.means, 1), 1.5F * elem_f(grads.means2D, 1), 1e-6);
+    auto depth = cloud.means().narrow(1, 2, 1);
+    constexpr float epsilon = 0.004F;
+    depth.fill_(2.0F + epsilon);
+    zsplat::render(cloud, camera, {}, context, image);
+    const float upper = elem_f(image, 0);
+    depth.fill_(2.0F - epsilon);
+    zsplat::render(cloud, camera, {}, context, image);
+    const float lower = elem_f(image, 0);
+    EXPECT_NEAR(elem_f(grads.means, 2), (upper - lower) / (2 * epsilon), 1e-5);
+}
+
+TEST(RasterBackward, HoldsForwardParametersAfterCloudIsUpdated) {
+    CloudSpec spec = single_gaussian(
+        {0.0F, 0.0F, 2.0F}, {-2.1F, -1.7F, -1.9F}, {1, 0, 1, 0}, 1);
+    spec.sh_rest[1] = 0.4F;
+    const auto cloud = make_cloud(spec);
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{2, 2, 8.0F, 10.0F, 0.8F, 0.9F}, {});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(cloud, camera, {}, context, image);
+    const auto upstream = zt::ones(image.sizes(), image.options());
+    zsplat::RenderGradients before;
+    zsplat::raster_backward(context, upstream, before);
+
+    auto means = cloud.means();
+    auto scales = cloud.log_scales();
+    auto rotations = cloud.rotations();
+    auto sh = cloud.sh_rest();
+    means.fill_(0.0F);
+    scales.fill_(0.0F);
+    rotations.fill_(0.0F);
+    sh.fill_(0.0F);
+    zsplat::RenderGradients after;
+    zsplat::raster_backward(context, upstream, after);
+    for (auto field : {&zsplat::RenderGradients::means,
+                       &zsplat::RenderGradients::log_scales,
+                       &zsplat::RenderGradients::rotations,
+                       &zsplat::RenderGradients::sh_rest}) {
+        const auto original = (before.*field).cpu();
+        const auto updated = (after.*field).cpu();
+        for (int64_t i = 0; i < original.numel(); ++i) {
+            EXPECT_NEAR(original.data_ptr<float>()[i],
+                        updated.data_ptr<float>()[i],
+                        1e-6);
+        }
+    }
+}
+
+TEST(RasterBackward, HandlesEmptyAndCulledCloudsAndValidatesUpstream) {
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
+    CloudSpec spec{};
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    const auto upstream = to_cuda({1, 2, 3}, {3, 1, 1});
+    zsplat::RenderGradients grads;
+    EXPECT_THROW(zsplat::raster_backward(context, upstream, grads),
+                 std::runtime_error);
+    zsplat::raster_preprocess(make_cloud(spec), camera, {}, context);
+    EXPECT_THROW(zsplat::raster_backward(context, upstream, grads),
+                 std::runtime_error);
+    for (int count : {0, 1}) {
+        if (count != 0) {
+            append_splat(spec, {0, 0, -1}, 0.125F, {0, 1, 0});
+        }
+        zsplat::render(make_cloud(spec), camera, {}, context, image);
+        ASSERT_EQ(context.point_list.numel(), 0);
+        EXPECT_THROW(zsplat::raster_backward(context, upstream.cpu(), grads),
+                     std::runtime_error);
+        EXPECT_THROW(
+            zsplat::raster_backward(context, upstream.view({3}), grads),
+            std::runtime_error);
+        EXPECT_THROW(zsplat::raster_backward(
+                         context,
+                         zt::zeros({3, 1, 1}, image.options().dtype(zt::kInt)),
+                         grads),
+                     std::runtime_error);
+        zsplat::raster_backward(context, upstream, grads);
+        EXPECT_EQ(grads.sh_rest.size(1), 0);
+        for (const auto& gradient : {grads.means,
+                                     grads.log_scales,
+                                     grads.rotations,
+                                     grads.opacity_logits,
+                                     grads.sh_dc,
+                                     grads.sh_rest,
+                                     grads.means2D}) {
+            ASSERT_EQ(gradient.size(0), count);
+            const auto host = gradient.cpu();
+            for (int64_t i = 0; i < host.numel(); ++i) {
+                EXPECT_FLOAT_EQ(host.data_ptr<float>()[i], 0.0F);
             }
         }
     }

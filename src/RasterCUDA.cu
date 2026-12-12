@@ -76,11 +76,120 @@ struct CameraArgs {
     int grid_y;
 };
 
+CameraArgs camera_args(const RenderContext& context) {
+    const RenderCamera& camera = context.camera;
+    CameraArgs cam;
+    cam.fx = camera.fx;
+    cam.fy = camera.fy;
+    cam.cx = camera.cx;
+    cam.cy = camera.cy;
+    cam.tan_fovx = camera.tan_fovx;
+    cam.tan_fovy = camera.tan_fovy;
+    for (int i = 0; i < 9; ++i) {
+        cam.view[i] = camera.world_to_camera[i];
+    }
+    for (int i = 0; i < 3; ++i) {
+        cam.tvec[i] = camera.translation[i];
+        cam.campos[i] = camera.center[i];
+    }
+    cam.grid_x = static_cast<int>(context.tile_grid_x);
+    cam.grid_y = static_cast<int>(context.tile_grid_y);
+    return cam;
+}
+
+__device__ float3 camera_point(const CameraArgs& cam,
+                               float x,
+                               float y,
+                               float z) {
+    return make_float3(
+        cam.view[0] * x + cam.view[1] * y + cam.view[2] * z + cam.tvec[0],
+        cam.view[3] * x + cam.view[4] * y + cam.view[5] * z + cam.tvec[1],
+        cam.view[6] * x + cam.view[7] * y + cam.view[8] * z + cam.tvec[2]);
+}
+
+__device__ void squared_scales(const float* log_scales,
+                               float scale_modifier,
+                               float (&s2)[3]) {
+    for (int k = 0; k < 3; ++k) {
+        const float s = scale_modifier * expf(log_scales[k]);
+        s2[k] = s * s;
+    }
+}
+
+__device__ float normalize_quaternion(const float* raw, float (&q)[4]) {
+    const float norm = sqrtf(raw[0] * raw[0] + raw[1] * raw[1] +
+                             raw[2] * raw[2] + raw[3] * raw[3]);
+    if (norm != 0.0F) {
+        for (int i = 0; i < 4; ++i) {
+            q[i] = raw[i] / norm;
+        }
+    }
+    return norm;
+}
+
+__device__ void quaternion_matrix(const float (&q)[4], float (&rot)[3][3]) {
+    const float w = q[0];
+    const float qx = q[1];
+    const float qy = q[2];
+    const float qz = q[3];
+    const float matrix[3][3] = {{1.0F - 2.0F * (qy * qy + qz * qz),
+                                 2.0F * (qx * qy - w * qz),
+                                 2.0F * (qx * qz + w * qy)},
+                                {2.0F * (qx * qy + w * qz),
+                                 1.0F - 2.0F * (qx * qx + qz * qz),
+                                 2.0F * (qy * qz - w * qx)},
+                                {2.0F * (qx * qz - w * qy),
+                                 2.0F * (qy * qz + w * qx),
+                                 1.0F - 2.0F * (qx * qx + qy * qy)}};
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            rot[i][j] = matrix[i][j];
+        }
+    }
+}
+
+struct ScreenJacobian {
+    float x;
+    float xz;
+    float y;
+    float yz;
+    bool clamped_x;
+    bool clamped_y;
+};
+
+__device__ ScreenJacobian screen_jacobian(const CameraArgs& cam, float3 t) {
+    const float limx = kFovClamp * cam.tan_fovx;
+    const float limy = kFovClamp * cam.tan_fovy;
+    const float x = t.x / t.z;
+    const float y = t.y / t.z;
+    const float cx = fminf(limx, fmaxf(-limx, x)) * t.z;
+    const float cy = fminf(limy, fmaxf(-limy, y)) * t.z;
+    return {cam.fx / t.z,
+            -cam.fx * cx / (t.z * t.z),
+            cam.fy / t.z,
+            -cam.fy * cy / (t.z * t.z),
+            fabsf(x) > limx,
+            fabsf(y) > limy};
+}
+
+__device__ float view_direction(
+    const CameraArgs& cam, float x, float y, float z, float3& direction) {
+    const float dx = x - cam.campos[0];
+    const float dy = y - cam.campos[1];
+    const float dz = z - cam.campos[2];
+    const float length = sqrtf(dx * dx + dy * dy + dz * dz);
+    direction = length > 0.0F
+                    ? make_float3(dx / length, dy / length, dz / length)
+                    : make_float3(0.0F, 0.0F, 0.0F);
+    return length;
+}
+
 // Real SH basis for a unit direction, one value per coefficient slot in the
 // PLY exchange order (degree-major, 16 slots for degree 3). The degree-2/3
 // constant arrays are function-local constexpr: nvcc cannot address
 // namespace-scope constexpr arrays from device code.
-__device__ void sh_basis(float x, float y, float z, float* basis) {
+__device__ void sh_basis(
+    float x, float y, float z, float* basis, float3* grad = nullptr) {
     constexpr float c2[5] = {1.0925484305920792F,
                              -1.0925484305920792F,
                              0.31539156525252005F,
@@ -115,6 +224,27 @@ __device__ void sh_basis(float x, float y, float z, float* basis) {
     basis[13] = c3[4] * x * (4.0F * zz - xx - yy);
     basis[14] = c3[5] * z * (xx - yy);
     basis[15] = c3[6] * x * (xx - 3.0F * yy);
+    if (grad == nullptr) {
+        return;
+    }
+    grad[1] = make_float3(0, -kShC1, 0);
+    grad[2] = make_float3(0, 0, kShC1);
+    grad[3] = make_float3(-kShC1, 0, 0);
+    grad[4] = make_float3(c2[0] * y, c2[0] * x, 0);
+    grad[5] = make_float3(0, c2[1] * z, c2[1] * y);
+    grad[6] = make_float3(-2 * c2[2] * x, -2 * c2[2] * y, 4 * c2[2] * z);
+    grad[7] = make_float3(c2[3] * z, 0, c2[3] * x);
+    grad[8] = make_float3(2 * c2[4] * x, -2 * c2[4] * y, 0);
+    grad[9] = make_float3(6 * c3[0] * xy, 3 * c3[0] * (xx - yy), 0);
+    grad[10] = make_float3(c3[1] * yz, c3[1] * xz, c3[1] * xy);
+    grad[11] = make_float3(
+        -2 * c3[2] * xy, c3[2] * (4 * zz - xx - 3 * yy), 8 * c3[2] * yz);
+    grad[12] = make_float3(
+        -6 * c3[3] * xz, -6 * c3[3] * yz, 3 * c3[3] * (2 * zz - xx - yy));
+    grad[13] = make_float3(
+        c3[4] * (4 * zz - 3 * xx - yy), -2 * c3[4] * xy, 8 * c3[4] * xz);
+    grad[14] = make_float3(2 * c3[5] * xz, -2 * c3[5] * yz, c3[5] * (xx - yy));
+    grad[15] = make_float3(3 * c3[6] * (xx - yy), -6 * c3[6] * xy, 0);
 }
 
 __global__ void preprocess_kernel(int num,
@@ -161,13 +291,10 @@ __global__ void preprocess_kernel(int num,
     const float py = means[3 * idx + 1];
     const float pz = means[3 * idx + 2];
 
-    // World to camera, Xc = R * Xw + t (R row-major), then near-plane cull.
-    const float tx =
-        cam.view[0] * px + cam.view[1] * py + cam.view[2] * pz + cam.tvec[0];
-    const float ty =
-        cam.view[3] * px + cam.view[4] * py + cam.view[5] * pz + cam.tvec[1];
-    const float tz =
-        cam.view[6] * px + cam.view[7] * py + cam.view[8] * pz + cam.tvec[2];
+    const float3 t = camera_point(cam, px, py, pz);
+    const float tx = t.x;
+    const float ty = t.y;
+    const float tz = t.z;
     if (!(tz > kNearPlane) || !isfinite(tz)) {
         return;
     }
@@ -182,32 +309,13 @@ __global__ void preprocess_kernel(int num,
     // World covariance Sigma = R * diag(s^2) * R^T from the raw activations;
     // the quaternion is normalized before use.
     float s2[3];
-    for (int k = 0; k < 3; ++k) {
-        const float s = scale_modifier * expf(log_scales[3 * idx + k]);
-        s2[k] = s * s;
-    }
-    float q[4] = {rotations[4 * idx],
-                  rotations[4 * idx + 1],
-                  rotations[4 * idx + 2],
-                  rotations[4 * idx + 3]};
-    const float qnorm =
-        sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (qnorm == 0.0F) {
+    squared_scales(log_scales + 3 * idx, scale_modifier, s2);
+    float q[4];
+    if (normalize_quaternion(rotations + 4 * idx, q) == 0.0F) {
         return;
     }
-    const float w = q[0] / qnorm;
-    const float qx = q[1] / qnorm;
-    const float qy = q[2] / qnorm;
-    const float qz = q[3] / qnorm;
-    const float rot[3][3] = {{1.0F - 2.0F * (qy * qy + qz * qz),
-                              2.0F * (qx * qy - w * qz),
-                              2.0F * (qx * qz + w * qy)},
-                             {2.0F * (qx * qy + w * qz),
-                              1.0F - 2.0F * (qx * qx + qz * qz),
-                              2.0F * (qy * qz - w * qx)},
-                             {2.0F * (qx * qz - w * qy),
-                              2.0F * (qy * qz + w * qx),
-                              1.0F - 2.0F * (qx * qx + qy * qy)}};
+    float rot[3][3];
+    quaternion_matrix(q, rot);
     float sigma[3][3];
     for (int i = 0; i < 3; ++i) {
         for (int j = i; j < 3; ++j) {
@@ -223,14 +331,11 @@ __global__ void preprocess_kernel(int num,
     // EWA screen covariance. The Jacobian uses the camera-space center
     // clamped to +-1.3 * tan(fov/2) around the viewing axis; the projected
     // center itself stays unclamped.
-    const float limx = kFovClamp * cam.tan_fovx;
-    const float limy = kFovClamp * cam.tan_fovy;
-    const float cjx = fminf(limx, fmaxf(-limx, tx / tz)) * tz;
-    const float cjy = fminf(limy, fmaxf(-limy, ty / tz)) * tz;
-    const float jx = cam.fx / tz;
-    const float jxz = -cam.fx * cjx / (tz * tz);
-    const float jy = cam.fy / tz;
-    const float jyz = -cam.fy * cjy / (tz * tz);
+    const ScreenJacobian jacobian = screen_jacobian(cam, t);
+    const float jx = jacobian.x;
+    const float jxz = jacobian.xz;
+    const float jy = jacobian.y;
+    const float jyz = jacobian.yz;
 
     // Camera-space covariance Sigma_c = W * Sigma * W^T with W = view.
     float sc[3][3];
@@ -285,21 +390,10 @@ __global__ void preprocess_kernel(int num,
     // View-dependent SH color: direction from the camera center to the
     // Gaussian, basis in PLY order, +0.5 offset, clamped at 0 with the clamp
     // flags recorded for the backward.
-    float dx = px - cam.campos[0];
-    float dy = py - cam.campos[1];
-    float dz = pz - cam.campos[2];
-    const float dlen = sqrtf(dx * dx + dy * dy + dz * dz);
-    if (dlen > 0.0F) {
-        dx /= dlen;
-        dy /= dlen;
-        dz /= dlen;
-    } else {
-        dx = 0.0F;
-        dy = 0.0F;
-        dz = 0.0F;
-    }
+    float3 direction;
+    view_direction(cam, px, py, pz, direction);
     float basis[16];
-    sh_basis(dx, dy, dz, basis);
+    sh_basis(direction.x, direction.y, direction.z, basis);
     const int num_coeffs = (degree + 1) * (degree + 1);
     for (int c = 0; c < 3; ++c) {
         float color = basis[0] * sh_dc[3 * idx + c];
@@ -379,6 +473,27 @@ struct Splat {
     float3 color;
 };
 
+__device__ Splat load_splat(int64_t id,
+                            const float2* centers,
+                            const float4* conic_opacity,
+                            const float* rgb) {
+    return {centers[id],
+            conic_opacity[id],
+            make_float3(rgb[3 * id], rgb[3 * id + 1], rgb[3 * id + 2])};
+}
+
+__device__ float gaussian_weight(float2 delta, float4 conic) {
+    const float dx = delta.x;
+    const float dy = delta.y;
+    const float power =
+        -0.5F * (conic.x * dx * dx + conic.z * dy * dy) - conic.y * dx * dy;
+    return power > 0.0F ? 0.0F : expf(power);
+}
+
+__device__ float dot(float3 a, float3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
 __global__ void composite(int width,
                           int height,
                           int grid_x,
@@ -411,26 +526,18 @@ __global__ void composite(int width,
         }
         const int length = min(kBlockSize, range.y - start);
         if (lane < length) {
-            const int64_t id = points[start + lane];
-            batch[lane] = {
-                centers[id],
-                conic_opacity[id],
-                make_float3(rgb[3 * id], rgb[3 * id + 1], rgb[3 * id + 2])};
+            batch[lane] =
+                load_splat(points[start + lane], centers, conic_opacity, rgb);
         }
         __syncthreads();
 
         for (int i = 0; !done && i < length; ++i) {
             const Splat splat = batch[i];
-            const float dx = (static_cast<float>(x) + 0.5F) - splat.center.x;
-            const float dy = (static_cast<float>(y) + 0.5F) - splat.center.y;
-            const float4 conic = splat.conic_opacity;
-            const float power =
-                -0.5F * (conic.x * dx * dx + conic.z * dy * dy) -
-                conic.y * dx * dy;
-            if (power > 0.0F) {
-                continue;
-            }
-            const float opacity = conic.w * expf(power);
+            const float2 delta =
+                make_float2(static_cast<float>(x) + 0.5F - splat.center.x,
+                            static_cast<float>(y) + 0.5F - splat.center.y);
+            const float opacity = splat.conic_opacity.w *
+                                  gaussian_weight(delta, splat.conic_opacity);
             if (!(opacity >= kMinAlpha)) {
                 continue;
             }
@@ -461,6 +568,337 @@ __global__ void composite(int width,
     }
 }
 
+struct CompositeGradients {
+    float2* means2d;
+    float4* conic_opacity;  // derivatives of the packed (a, b, c, opacity)
+    float* rgb;
+};
+
+__global__ void composite_backward(int width,
+                                   int height,
+                                   int grid_x,
+                                   float3 background,
+                                   const int2* ranges,
+                                   const int* points,
+                                   const float2* centers,
+                                   const float4* conic_opacity,
+                                   const float* rgb,
+                                   const float* final_T,
+                                   const int* n_contrib,
+                                   const float* image_grad,
+                                   CompositeGradients grads) {
+    __shared__ Splat batch[kBlockSize];
+    __shared__ int ids[kBlockSize];
+    const int x = (blockIdx.x % grid_x) * kTileSize + threadIdx.x;
+    const int y = (blockIdx.x / grid_x) * kTileSize + threadIdx.y;
+    const int lane = threadIdx.y * kTileSize + threadIdx.x;
+    const int2 range = ranges[blockIdx.x];
+    int last = 0;
+    float transmittance = 1.0F;
+    float3 pixel_grad = make_float3(0, 0, 0);
+    if (x < width && y < height) {
+        const int64_t plane = static_cast<int64_t>(width) * height;
+        const int64_t pixel = static_cast<int64_t>(y) * width + x;
+        last = n_contrib[pixel];
+        transmittance = final_T[pixel];
+        pixel_grad = make_float3(image_grad[pixel],
+                                 image_grad[pixel + plane],
+                                 image_grad[pixel + 2 * plane]);
+    }
+
+    // Suffix color contracted with the pixel gradient. Starting it at the
+    // background accounts for the dependence of final_T on each alpha.
+    float suffix = dot(background, pixel_grad);
+    for (int end = range.y - range.x; end > 0;) {
+        const int length = min(kBlockSize, end);
+        const int start = end - length;
+        // Synchronize before replacing the previous batch. Pixels beyond
+        // the image and positions beyond the last blend still help load.
+        if (__syncthreads_or(last > start)) {
+            if (lane < length) {
+                const int id = points[range.x + start + lane];
+                ids[lane] = id;
+                batch[lane] = load_splat(id, centers, conic_opacity, rgb);
+            }
+            __syncthreads();
+
+            for (int position = min(last, end) - 1; position >= start;
+                 --position) {
+                const int lane_index = position - start;
+                const int64_t id = ids[lane_index];
+                const Splat splat = batch[lane_index];
+                const float4 conic = splat.conic_opacity;
+                const float2 delta =
+                    make_float2(static_cast<float>(x) + 0.5F - splat.center.x,
+                                static_cast<float>(y) + 0.5F - splat.center.y);
+                const float g = gaussian_weight(delta, conic);
+                const float opacity = conic.w * g;
+                if (!(opacity >= kMinAlpha)) {
+                    continue;
+                }
+                const float alpha = fminf(kMaxAlpha, opacity);
+                transmittance /= 1.0F - alpha;
+                const float weight = transmittance * alpha;
+                const float color = dot(splat.color, pixel_grad);
+                const float d_alpha = transmittance * (color - suffix);
+                suffix = alpha * color + (1.0F - alpha) * suffix;
+
+                atomicAdd(grads.rgb + 3 * id, weight * pixel_grad.x);
+                atomicAdd(grads.rgb + 3 * id + 1, weight * pixel_grad.y);
+                atomicAdd(grads.rgb + 3 * id + 2, weight * pixel_grad.z);
+
+                // Match the reference's straight-through gradient at the
+                // alpha cap. The same capped alpha controls the replay.
+                const float d_power = opacity * d_alpha;
+                const float dx = delta.x;
+                const float dy = delta.y;
+                atomicAdd(&grads.means2d[id].x,
+                          d_power * (conic.x * dx + conic.y * dy));
+                atomicAdd(&grads.means2d[id].y,
+                          d_power * (conic.y * dx + conic.z * dy));
+                atomicAdd(&grads.conic_opacity[id].x,
+                          -0.5F * dx * dx * d_power);
+                atomicAdd(&grads.conic_opacity[id].y, -dx * dy * d_power);
+                atomicAdd(&grads.conic_opacity[id].z,
+                          -0.5F * dy * dy * d_power);
+                atomicAdd(&grads.conic_opacity[id].w, g * d_alpha);
+            }
+        }
+        end = start;
+    }
+}
+
+__device__ float3 screen_covariance_backward(const CameraArgs& cam,
+                                             float3 t,
+                                             const ScreenJacobian& jacobian,
+                                             const float* cov3d,
+                                             float4 conic,
+                                             float4 conic_grad,
+                                             float (&cov3d_grad)[3][3]) {
+    const float sigma[3][3] = {{cov3d[0], cov3d[1], cov3d[2]},
+                               {cov3d[1], cov3d[3], cov3d[4]},
+                               {cov3d[2], cov3d[4], cov3d[5]}};
+    // For Q = C^-1, dC = -Q * dQ * Q. Split the packed xy derivative
+    // evenly between the two off-diagonal entries in the matrix gradient.
+    const float b = 0.5F * conic_grad.y;
+    const float qg00 = conic.x * conic_grad.x + conic.y * b;
+    const float qg01 = conic.x * b + conic.y * conic_grad.z;
+    const float qg10 = conic.y * conic_grad.x + conic.z * b;
+    const float qg11 = conic.y * b + conic.z * conic_grad.z;
+    const float g00 = -(qg00 * conic.x + qg01 * conic.y);
+    const float g01 = -(qg00 * conic.y + qg01 * conic.z);
+    const float g11 = -(qg10 * conic.y + qg11 * conic.z);
+
+    // With A = J * W, C = A * Sigma * A^T + 0.3 I.
+    // dSigma = A^T * dC * A, dA = 2 * dC * A * Sigma, dJ = dA * W^T.
+    float a[2][3];
+    for (int k = 0; k < 3; ++k) {
+        a[0][k] = jacobian.x * cam.view[k] + jacobian.xz * cam.view[6 + k];
+        a[1][k] = jacobian.y * cam.view[3 + k] + jacobian.yz * cam.view[6 + k];
+    }
+    float da[2][3];
+    for (int k = 0; k < 3; ++k) {
+        const float ga0 = g00 * a[0][k] + g01 * a[1][k];
+        const float ga1 = g01 * a[0][k] + g11 * a[1][k];
+        for (int l = 0; l < 3; ++l) {
+            cov3d_grad[k][l] = ga0 * a[0][l] + ga1 * a[1][l];
+        }
+
+        float as0 = 0.0F;
+        float as1 = 0.0F;
+        for (int l = 0; l < 3; ++l) {
+            as0 += a[0][l] * sigma[l][k];
+            as1 += a[1][l] * sigma[l][k];
+        }
+        da[0][k] = 2.0F * (g00 * as0 + g01 * as1);
+        da[1][k] = 2.0F * (g01 * as0 + g11 * as1);
+    }
+    float jx_grad = 0.0F;
+    float jxz_grad = 0.0F;
+    float jy_grad = 0.0F;
+    float jyz_grad = 0.0F;
+    for (int k = 0; k < 3; ++k) {
+        jx_grad += da[0][k] * cam.view[k];
+        jxz_grad += da[0][k] * cam.view[6 + k];
+        jy_grad += da[1][k] * cam.view[3 + k];
+        jyz_grad += da[1][k] * cam.view[6 + k];
+    }
+
+    // Inside the FOV limits J_xz varies as x/z^2. Beyond the limits
+    // it varies as 1/z, so only the lateral derivative vanishes.
+    const float dx = jacobian.clamped_x ? 0.0F : -jacobian.x * jxz_grad / t.z;
+    const float dy = jacobian.clamped_y ? 0.0F : -jacobian.y * jyz_grad / t.z;
+    const float dz =
+        -(jacobian.x * jx_grad + jacobian.y * jy_grad +
+          (jacobian.clamped_x ? 1.0F : 2.0F) * jacobian.xz * jxz_grad +
+          (jacobian.clamped_y ? 1.0F : 2.0F) * jacobian.yz * jyz_grad) /
+        t.z;
+    return make_float3(dx, dy, dz);
+}
+
+__device__ void world_covariance_backward(const float (&sigma_grad)[3][3],
+                                          float scale_modifier,
+                                          const float* log_scales,
+                                          const float* rotations,
+                                          float* log_scales_grad,
+                                          float* rotations_grad) {
+    float s2[3];
+    squared_scales(log_scales, scale_modifier, s2);
+    float q[4];
+    const float norm = normalize_quaternion(rotations, q);
+    float rot[3][3];
+    quaternion_matrix(q, rot);
+
+    // Sigma = R * diag(s^2) * R^T. Its gradient is symmetric.
+    float dr[3][3];
+    for (int k = 0; k < 3; ++k) {
+        float d_s2 = 0.0F;
+        for (int i = 0; i < 3; ++i) {
+            float gr = 0.0F;
+            for (int j = 0; j < 3; ++j) {
+                gr += sigma_grad[i][j] * rot[j][k];
+            }
+            dr[i][k] = 2.0F * s2[k] * gr;
+            d_s2 += rot[i][k] * gr;
+        }
+        log_scales_grad[k] = 2.0F * s2[k] * d_s2;
+    }
+
+    const float w = q[0];
+    const float x = q[1];
+    const float y = q[2];
+    const float z = q[3];
+    const float xy = dr[0][1] + dr[1][0];
+    const float xz = dr[0][2] + dr[2][0];
+    const float yz = dr[1][2] + dr[2][1];
+    const float wx = dr[2][1] - dr[1][2];
+    const float wy = dr[0][2] - dr[2][0];
+    const float wz = dr[1][0] - dr[0][1];
+    const float dq[4] = {
+        2.0F * (x * wx + y * wy + z * wz),
+        2.0F * (w * wx + y * xy + z * xz - 2.0F * x * (dr[1][1] + dr[2][2])),
+        2.0F * (w * wy + x * xy + z * yz - 2.0F * y * (dr[0][0] + dr[2][2])),
+        2.0F * (w * wz + x * xz + y * yz - 2.0F * z * (dr[0][0] + dr[1][1])),
+    };
+    // Apply the quaternion normalization Jacobian (I - q*q^T)/norm.
+    const float radial =
+        q[0] * dq[0] + q[1] * dq[1] + q[2] * dq[2] + q[3] * dq[3];
+    for (int k = 0; k < 4; ++k) {
+        rotations_grad[k] = (dq[k] - q[k] * radial) / norm;
+    }
+}
+
+__device__ float3 sh_backward(int rest_width,
+                              float3 direction,
+                              float length,
+                              const bool* clamped,
+                              const float* rgb_grad,
+                              const float* sh_rest,
+                              float* sh_dc_grad,
+                              float* sh_rest_grad) {
+    float basis[16];
+    float3 basis_grad[16];
+    sh_basis(direction.x, direction.y, direction.z, basis, basis_grad);
+    const float dcolor[3] = {clamped[0] ? 0.0F : rgb_grad[0],
+                             clamped[1] ? 0.0F : rgb_grad[1],
+                             clamped[2] ? 0.0F : rgb_grad[2]};
+    for (int c = 0; c < 3; ++c) {
+        sh_dc_grad[c] = basis[0] * dcolor[c];
+    }
+
+    float3 dir_grad = make_float3(0, 0, 0);
+    for (int k = 0; k < rest_width; ++k) {
+        float d_basis = 0.0F;
+        for (int c = 0; c < 3; ++c) {
+            d_basis += sh_rest[3 * k + c] * dcolor[c];
+            sh_rest_grad[3 * k + c] = basis[k + 1] * dcolor[c];
+        }
+        dir_grad.x += d_basis * basis_grad[k + 1].x;
+        dir_grad.y += d_basis * basis_grad[k + 1].y;
+        dir_grad.z += d_basis * basis_grad[k + 1].z;
+    }
+    if (!(length > 0.0F)) {
+        return make_float3(0, 0, 0);
+    }
+    const float radial = dot(direction, dir_grad);
+    return make_float3((dir_grad.x - direction.x * radial) / length,
+                       (dir_grad.y - direction.y * radial) / length,
+                       (dir_grad.z - direction.z * radial) / length);
+}
+
+struct ParameterGradients {
+    float* means;
+    float* log_scales;
+    float* rotations;
+    float* opacity_logits;
+    float* sh_dc;
+    float* sh_rest;
+};
+
+__global__ void preprocess_backward(int count,
+                                    int rest_width,
+                                    float scale_modifier,
+                                    CameraArgs cam,
+                                    const float* means,
+                                    const float* log_scales,
+                                    const float* rotations,
+                                    const float* sh_rest,
+                                    const int* radii,
+                                    const float* cov3d,
+                                    const float4* conic_opacity,
+                                    const bool* clamped,
+                                    CompositeGradients screen_grads,
+                                    ParameterGradients grads) {
+    const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count || radii[idx] == 0) {
+        return;
+    }
+    const float4 conic = conic_opacity[idx];
+    const float4 conic_grad = screen_grads.conic_opacity[idx];
+    grads.opacity_logits[idx] = conic_grad.w * conic.w * (1.0F - conic.w);
+
+    const float* mean = means + 3 * idx;
+    const float3 t = camera_point(cam, mean[0], mean[1], mean[2]);
+    const ScreenJacobian jacobian = screen_jacobian(cam, t);
+    float sigma_grad[3][3];
+    float3 dt = screen_covariance_backward(
+        cam, t, jacobian, cov3d + 6 * idx, conic, conic_grad, sigma_grad);
+    world_covariance_backward(sigma_grad,
+                              scale_modifier,
+                              log_scales + 3 * idx,
+                              rotations + 4 * idx,
+                              grads.log_scales + 3 * idx,
+                              grads.rotations + 4 * idx);
+
+    // Projected centers use the unclamped pinhole projection in pixel units.
+    const float2 d_center = screen_grads.means2d[idx];
+    const float dx = jacobian.x * d_center.x;
+    const float dy = jacobian.y * d_center.y;
+    dt.x += dx;
+    dt.y += dy;
+    dt.z -= (dx * t.x + dy * t.y) / t.z;
+
+    float3 direction;
+    const float length =
+        view_direction(cam, mean[0], mean[1], mean[2], direction);
+    const int64_t sh_offset = 3 * idx * rest_width;
+    const float3 sh_mean_grad =
+        sh_backward(rest_width,
+                    direction,
+                    length,
+                    clamped + 3 * idx,
+                    screen_grads.rgb + 3 * idx,
+                    rest_width == 0 ? nullptr : sh_rest + sh_offset,
+                    grads.sh_dc + 3 * idx,
+                    rest_width == 0 ? nullptr : grads.sh_rest + sh_offset);
+    grads.means[3 * idx] = cam.view[0] * dt.x + cam.view[3] * dt.y +
+                           cam.view[6] * dt.z + sh_mean_grad.x;
+    grads.means[3 * idx + 1] = cam.view[1] * dt.x + cam.view[4] * dt.y +
+                               cam.view[7] * dt.z + sh_mean_grad.y;
+    grads.means[3 * idx + 2] = cam.view[2] * dt.x + cam.view[5] * dt.y +
+                               cam.view[8] * dt.z + sh_mean_grad.z;
+}
+
 }  // namespace
 
 void launch_preprocess(const zt::Tensor& means,
@@ -475,23 +913,7 @@ void launch_preprocess(const zt::Tensor& means,
         return;
     }
 
-    const RenderCamera& camera = context.camera;
-    CameraArgs cam;
-    cam.fx = camera.fx;
-    cam.fy = camera.fy;
-    cam.cx = camera.cx;
-    cam.cy = camera.cy;
-    cam.tan_fovx = camera.tan_fovx;
-    cam.tan_fovy = camera.tan_fovy;
-    for (int i = 0; i < 9; ++i) {
-        cam.view[i] = camera.world_to_camera[i];
-    }
-    for (int i = 0; i < 3; ++i) {
-        cam.tvec[i] = camera.translation[i];
-        cam.campos[i] = camera.center[i];
-    }
-    cam.grid_x = static_cast<int>(context.tile_grid_x);
-    cam.grid_y = static_cast<int>(context.tile_grid_y);
+    const CameraArgs cam = camera_args(context);
 
     cudaStream_t stream = zt::cuda::GetStream();
     preprocess_kernel<<<blocks_for(num), kBlockSize, 0, stream>>>(
@@ -618,6 +1040,69 @@ void launch_composite(RenderContext& context, zt::Tensor& image) {
         context.final_T.data_ptr<float>(),
         context.n_contrib.data_ptr<int>());
     ZT_CUDA_GET_LAST_ERROR("zsplat composite kernel launch");
+}
+
+void launch_backward(const RenderContext& context,
+                     const zt::Tensor& image_grad,
+                     const zt::Tensor& means,
+                     const zt::Tensor& log_scales,
+                     const zt::Tensor& rotations,
+                     const zt::Tensor& sh_rest,
+                     RenderGradients& grads) {
+    const auto options =
+        zt::TensorOptions().dtype(zt::kFloat).device(means.device());
+    zt::Tensor conic_grad = zt::zeros({context.size, 4}, options);
+    zt::Tensor rgb_grad = zt::zeros({context.size, 3}, options);
+    const CompositeGradients screen_grads{
+        static_cast<float2*>(grads.means2D.data_ptr()),
+        static_cast<float4*>(conic_grad.data_ptr()),
+        rgb_grad.data_ptr<float>()};
+    const auto& background = context.options.background;
+    const auto tiles =
+        static_cast<unsigned>(context.tile_grid_x * context.tile_grid_y);
+    const dim3 block(kTileSize, kTileSize);
+    const auto stream = zt::cuda::GetStream();
+    composite_backward<<<tiles, block, 0, stream>>>(
+        static_cast<int>(context.camera.width),
+        static_cast<int>(context.camera.height),
+        static_cast<int>(context.tile_grid_x),
+        make_float3(background[0], background[1], background[2]),
+        static_cast<const int2*>(context.tile_ranges.data_ptr()),
+        context.point_list.data_ptr<int>(),
+        static_cast<const float2*>(context.means2D.data_ptr()),
+        static_cast<const float4*>(context.conic_opacity.data_ptr()),
+        context.rgb.data_ptr<float>(),
+        context.final_T.data_ptr<float>(),
+        context.n_contrib.data_ptr<int>(),
+        image_grad.data_ptr<float>(),
+        screen_grads);
+    ZT_CUDA_GET_LAST_ERROR("zsplat composite_backward kernel launch");
+
+    const auto count = static_cast<int>(context.size);
+    const auto rest_width = static_cast<int>(sh_rest.size(1));
+    const ParameterGradients param_grads{
+        grads.means.data_ptr<float>(),
+        grads.log_scales.data_ptr<float>(),
+        grads.rotations.data_ptr<float>(),
+        grads.opacity_logits.data_ptr<float>(),
+        grads.sh_dc.data_ptr<float>(),
+        rest_width == 0 ? nullptr : grads.sh_rest.data_ptr<float>()};
+    preprocess_backward<<<blocks_for(count), kBlockSize, 0, stream>>>(
+        count,
+        rest_width,
+        context.options.scale_modifier,
+        camera_args(context),
+        means.data_ptr<float>(),
+        log_scales.data_ptr<float>(),
+        rotations.data_ptr<float>(),
+        rest_width == 0 ? nullptr : sh_rest.data_ptr<float>(),
+        context.radii.data_ptr<int>(),
+        context.cov3D.data_ptr<float>(),
+        static_cast<const float4*>(context.conic_opacity.data_ptr()),
+        context.clamped.data_ptr<bool>(),
+        screen_grads,
+        param_grads);
+    ZT_CUDA_GET_LAST_ERROR("zsplat preprocess_backward kernel launch");
 }
 
 }  // namespace raster_cuda

@@ -24,6 +24,13 @@ void launch_preprocess(const zt::Tensor& means,
 
 void bin_and_sort(RenderContext& context);
 void launch_composite(RenderContext& context, zt::Tensor& image);
+void launch_backward(const RenderContext& context,
+                     const zt::Tensor& image_grad,
+                     const zt::Tensor& means,
+                     const zt::Tensor& log_scales,
+                     const zt::Tensor& rotations,
+                     const zt::Tensor& sh_rest,
+                     RenderGradients& grads);
 
 }  // namespace raster_cuda
 }  // namespace zsplat

@@ -131,12 +131,65 @@ void render(const GaussianCloud& cloud,
     next.final_T = zt::empty({height, width}, float_options);
     next.n_contrib = zt::empty({height, width}, device_options.dtype(zt::kInt));
     zt::Tensor image = zt::empty({3, height, width}, float_options);
+    next.raw_means_ = cloud.means().clone();
+    next.raw_log_scales_ = cloud.log_scales().clone();
+    next.raw_rotations_ = cloud.rotations().clone();
+    next.raw_sh_rest_ = cloud.sh_rest().clone();
     raster_cuda::launch_composite(next, image);
     context = std::move(next);
     out_image = std::move(image);
 #else
     (void)context;
     (void)out_image;
+#endif
+}
+
+void raster_backward(const RenderContext& context,
+                     const zt::Tensor& dL_dimage,
+                     RenderGradients& out_grads) {
+    ZT_CHECK(context.raw_means_.defined(),
+             "raster_backward requires a context from render");
+    ZT_CHECK(dL_dimage.defined() && dL_dimage.scalar_type() == zt::kFloat &&
+                 dL_dimage.dim() == 3 && dL_dimage.size(0) == 3 &&
+                 dL_dimage.size(1) == context.camera.height &&
+                 dL_dimage.size(2) == context.camera.width,
+             "raster_backward requires a float32 image gradient of shape "
+             "[3, {}, {}]",
+             context.camera.height,
+             context.camera.width);
+    const auto device = context.raw_means_.device();
+    ZT_CHECK(device.is_cuda() && dL_dimage.device() == device,
+             "raster_backward requires the image gradient on {}, got {}",
+             device.string(),
+             dL_dimage.device().string());
+
+#ifdef BUILD_CUDA_MODULE
+    const zt::CUDAScopedDevice scoped(device);
+    const auto options = zt::TensorOptions().dtype(zt::kFloat).device(device);
+    const int64_t n = context.size;
+    RenderGradients next;
+    next.means = zt::zeros(context.raw_means_.sizes(), options);
+    next.log_scales = zt::zeros(context.raw_log_scales_.sizes(), options);
+    next.rotations = zt::zeros(context.raw_rotations_.sizes(), options);
+    next.opacity_logits = zt::zeros({n, 1}, options);
+    next.sh_dc = zt::zeros({n, 3}, options);
+    next.sh_rest = zt::zeros(context.raw_sh_rest_.sizes(), options);
+    next.means2D = zt::zeros({n, 2}, options);
+    if (context.point_list.numel() != 0) {
+        raster_cuda::launch_backward(context,
+                                     dL_dimage.contiguous(),
+                                     context.raw_means_,
+                                     context.raw_log_scales_,
+                                     context.raw_rotations_,
+                                     context.raw_sh_rest_,
+                                     next);
+    }
+    out_grads = std::move(next);
+#else
+    (void)out_grads;
+    ZT_CHECK(false,
+             "zsplat was built without the CUDA module; rebuild with "
+             "-DBUILD_CUDA_MODULE=ON");
 #endif
 }
 

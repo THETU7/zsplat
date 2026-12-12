@@ -38,6 +38,18 @@ struct RenderCamera {
     std::array<float, 3> center = {0.0F, 0.0F, 0.0F};
 };
 
+// Gradients of the raw GaussianCloud parameters, with matching shapes and
+// layout, plus the projected-center gradient [N, 2] in pixel units.
+struct RenderGradients {
+    zt::Tensor means;
+    zt::Tensor log_scales;
+    zt::Tensor rotations;
+    zt::Tensor opacity_logits;
+    zt::Tensor sh_dc;
+    zt::Tensor sh_rest;
+    zt::Tensor means2D;
+};
+
 // Intermediates of one forward pass, kept for the explicit backward.
 // raster_preprocess fills only the camera/options and per-Gaussian state.
 // Readers should treat the tensors as immutable.
@@ -75,6 +87,23 @@ struct RenderContext {
     // [H, W] Int32 one-based position of the last blended instance in its
     // tile's range (including skipped entries), or zero if none blended.
     zt::Tensor n_contrib;
+
+private:
+    // Device snapshots used for the parameter Jacobians. The caller may
+    // release or update the cloud after render returns.
+    zt::Tensor raw_means_;
+    zt::Tensor raw_log_scales_;
+    zt::Tensor raw_rotations_;
+    zt::Tensor raw_sh_rest_;
+
+    friend void render(const GaussianCloud&,
+                       const PinholeCamera&,
+                       const RenderOptions&,
+                       RenderContext&,
+                       zt::Tensor&);
+    friend void raster_backward(const RenderContext&,
+                                const zt::Tensor&,
+                                RenderGradients&);
 };
 
 // Runs the per-Gaussian preprocessing stage of the rasterizer on the cloud's
@@ -104,5 +133,17 @@ void render(const GaussianCloud& cloud,
             const RenderOptions& options,
             RenderContext& context,
             zt::Tensor& out_image);
+
+// Backpropagates a float32 [3, H, W] image gradient on the device of a
+// completed render. Non-contiguous image gradients are copied. Replaces
+// out_grads with fresh contiguous tensors on that device. Culling, sorting,
+// tile coverage and blend acceptance are held fixed. Like the reference,
+// backward passes the alpha gradient through the 0.99 cap.
+// Runs asynchronously on the caller's current zt CUDA stream. When crossing
+// streams, synchronize producers with consumers and keep the inputs alive
+// until backward completes on the consuming stream.
+void raster_backward(const RenderContext& context,
+                     const zt::Tensor& dL_dimage,
+                     RenderGradients& out_grads);
 
 }  // namespace zsplat
