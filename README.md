@@ -145,6 +145,8 @@ SCENE=/path/to/360_v2/bonsai
 ## 库接口
 
 Qt/Vulkan 查看器的架构和分阶段验收条件见 [训练与模型查看器方案](docs/VIEWER.md)。
+查看器的 MCP 接入规划及用户操作覆盖要求见
+[原生 AI Agent 操作](docs/VIEWER.md#原生-ai-agent-操作)。
 
 - [PinholeCamera.h](include/zsplat/PinholeCamera.h) 定义针孔投影与相机坐标约定。
 - [Colmap.h](include/zsplat/Colmap.h) 加载稀疏重建，[Init.h](include/zsplat/Init.h) 初始化高斯。

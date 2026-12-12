@@ -44,6 +44,48 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 可用。训练窗口使用训练当时的有效球谐阶数，PLY 保存完整系数，重新打开完整 PLY
 时画面可能因球谐阶数不同而有差异。
 
+## 原生 AI Agent 操作
+
+查看器计划内嵌 MCP 服务，让 Agent 操作用户正在看的 Qt 窗口和 Vulkan 视口。
+后续新增或实质修改的用户操作原则上都必须同步提供原生 Agent 入口。覆盖场景与
+文件操作、相机和视口、训练与续训、保存与导出，以及后续新增的编辑工具、面板和
+对话框。轨道旋转、平移和缩放提供语义化的相机命令。已有用户操作按工作流逐步补齐。
+确实需要人工参与或由系统接管的步骤按 [仓库开发约定](../AGENTS.md#原生-ai-agent-支持)
+记录例外，并向 Agent 返回可识别的等待状态。
+
+### 接入方式
+
+- GUI 和 MCP 共用命令入口及参数校验。文件选择框负责收集路径，MCP 工具通过
+  参数传入路径。工具和场景对象使用稳定 ID，数据集相机使用 COLMAP 图像 ID。
+  工具描述公开参数、结果和可用条件，操作结果提供结构化状态和失败原因。
+- 请求通过 `QMetaObject::invokeMethod` 排队到 Qt 主线程，再调用现有窗口和
+  视口命令。训练继续由训练线程执行。长任务返回任务 ID，支持查询进度、结果和
+  取消状态。训练状态分别报告已完成的训练迭代、已呈现的模型迭代，以及保存成功的
+  产物路径。
+- 第一版通过 `--mcp-port` 显式启动内嵌 HTTP MCP 服务，只监听本机。
+  客户端可以连接当前实例。根据客户端接入需要，再增加 stdio 桥接和按需启动。
+- `viewport.capture` 从 Vulkan 呈现路径抓取带坐标轴和相机视锥的视口 PNG。
+  捕获在目标操作所触发的帧完成后返回，并附上帧标识与对应的模型迭代。后续可扩展
+  到包含工具栏、面板和对话框的应用窗口捕获。
+
+### 首批工具与验收
+
+| 能力 | 计划工具 |
+| --- | --- |
+| 场景 | `scene.open_ply`、`scene.open_colmap` |
+| 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`viewer.get_state`、`viewport.capture` |
+| 训练与续训 | `training.start`、`training.stop`、`training.get_status` |
+
+使用 MCP 客户端连接运行中的查看器，发现工具，在同一窗口打开 PLY、加载 COLMAP、
+跳转相机并抓取新帧，核对相机 ID、画面和帧标识。通过 MCP 启动训练后，在 GUI 中
+拖动相机并从 Agent 侧读取进度，验证两端共用视角和状态。训练结束后核对最终模型
+迭代及保存产物，并验证取消、无效参数和窗口关闭时的结果。
+后续用稳定 ID 注册菜单动作、面板和模态操作，新功能按同样的方式验收。
+
+参考 LichtFeld-Studio 的 [内嵌 MCP 服务与客户端连接](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/docs/docs/development/mcp/connecting-clients.md)、
+[GUI 操作注册](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/app/mcp_ui_registry_tools.cpp)
+和 [查看器线程调度](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/app/include/app/mcp_app_utils.hpp)。
+
 ## 实现与验收
 
 | 阶段 | 交付和验收 |
@@ -51,6 +93,7 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | 1. 静态 3D 浏览 | Qt 窗口内打开 PLY，完成 Vulkan 高斯渲染、自由浏览、窗口缩放和 COLMAP 相机跳转。用固定相机对照 CUDA 渲染结果。 |
 | 2. CUDA/Vulkan 模型交接 | 在目标 NVIDIA GPU 上用最小示例验证同设备匹配、双向同步、繁忙时跳过更新、缓冲区扩容和关闭时的资源回收。 |
 | 3. 实时训练与结果浏览 | 从训练迭代边界发布模型和指标，验证拖动相机和增密时持续显示，训练结束后保留视角并显示最终模型，重启后可打开导出的 PLY。 |
+| 4. 原生 AI Agent 操作（计划） | 在同一窗口通过 MCP 完成模型加载、相机操作、帧捕获和训练控制，验证 GUI 与 Agent 共用命令和状态。 |
 
 静态查看器的构建与操作见 [README](../README.md#静态模型查看器)。
 第一阶段使用 16×16 tile。投影工作组按透明度确定椭圆覆盖范围，沿 tile 条带
