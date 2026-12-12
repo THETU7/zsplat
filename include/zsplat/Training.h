@@ -1,0 +1,108 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "zsplat/Raster.h"
+
+namespace zsplat {
+
+struct TrainingOptions {
+    RenderOptions render;
+    float means_lr = 0.00016F;
+    float log_scales_lr = 0.005F;
+    float rotations_lr = 0.001F;
+    float opacity_lr = 0.05F;
+    float sh_dc_lr = 0.0025F;
+    float sh_rest_lr = 0.000125F;
+    float dssim_weight = 0.2F;
+
+    uint64_t seed = 0;
+    // Zero activates all available SH coefficients immediately.
+    uint64_t sh_interval = 1000;
+    uint64_t densify_from = 500;
+    uint64_t densify_until = 15000;          // exclusive
+    uint64_t densify_interval = 100;         // zero disables density control
+    uint64_t opacity_reset_interval = 3000;  // zero disables resets
+    float densify_grad_threshold = 0.0002F;  // mean NDC gradient norm
+    float scene_extent = 1.0F;               // world units
+    float clone_scale_fraction = 0.01F;      // relative to scene_extent
+    float min_opacity = 0.005F;
+    float reset_opacity = 0.01F;
+    int64_t max_screen_radius = 0;    // zero disables screen-size pruning
+    int64_t max_gaussians = 1000000;  // upper bound for growth
+};
+
+struct TrainingStep {
+    uint64_t iteration;
+    float loss;
+    int64_t gaussians;
+    int64_t cloned;
+    int64_t split;  // replaced parents (two children each)
+    int64_t pruned;
+};
+
+// Mean (1-weight)*L1 + weight*(1-SSIM)/2, with a zero-padded 11x11
+// Gaussian SSIM window (sigma 1.5). Both inputs are float32 [3,H,W] on the
+// same device; RGB targets are in [0,1]. Returns a scalar tensor and replaces
+// image_gradient with the derivative with respect to prediction.
+zt::Tensor photometric_loss(const zt::Tensor& prediction,
+                            const zt::Tensor& target,
+                            float dssim_weight,
+                            zt::Tensor& image_gradient);
+
+class Trainer {
+public:
+    // Copies the initial parameters to independently owned contiguous storage.
+    // CPU state can be read and saved. Training steps require CUDA.
+    explicit Trainer(const GaussianCloud& initial,
+                     TrainingOptions options = {});
+
+    // Snapshots share storage with the trainer. Treat their tensors as
+    // read-only. cloud() retains all coefficients for PLY export.
+    GaussianCloud cloud() const;
+    GaussianCloud active_cloud() const;
+    const TrainingOptions& options() const { return options_; }
+    uint64_t iteration() const { return state_.iteration; }
+    int active_sh_degree() const { return state_.active_sh_degree; }
+
+    // Samples uniformly using seed and completed iteration count. Preserve
+    // the ordering of views across a resume to repeat the same sequence.
+    std::size_t sample_view(std::size_t view_count) const;
+
+    // Target is float32 RGB [3,H,W] on the cloud's device. Same trainer
+    // operations must be serialized on the caller's current zt CUDA stream.
+    TrainingStep step(const PinholeCamera& camera, const zt::Tensor& target);
+
+    // Versioned binary snapshot (native byte order), including the options,
+    // iteration, SH degree, parameters, Adam moments and density statistics.
+    // Save replaces the destination after the complete snapshot is written.
+    void save_checkpoint(const std::string& path) const;
+    static Trainer load_checkpoint(const std::string& path,
+                                   const zt::Device& device);
+
+private:
+    using Parameters = std::array<zt::Tensor, 6>;
+    struct State {
+        Parameters parameters;
+        Parameters first;
+        Parameters second;
+        zt::Tensor gradient_sum;
+        zt::Tensor observations;
+        zt::Tensor max_radius;
+        uint64_t iteration = 0;
+        int active_sh_degree = 0;
+    };
+
+    Trainer(TrainingOptions options, int max_sh_degree, State state);
+    GaussianCloud cloud_for(const State& state, int degree) const;
+    void update_density(State& next, TrainingStep& result) const;
+
+    TrainingOptions options_;
+    int max_sh_degree_;
+    State state_;
+};
+
+}  // namespace zsplat

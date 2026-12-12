@@ -31,7 +31,10 @@ add_library(zsplat
     src/Init.cpp
     src/PinholeCamera.cpp
     src/Ply.cpp
-    src/Raster.cpp)
+    src/Raster.cpp
+    src/Training.cpp
+    src/TrainingCheckpoint.cpp
+    src/TrainingLoss.cpp)
 add_library(zsplat::zsplat ALIAS zsplat)
 target_compile_features(zsplat PUBLIC cxx_std_17)
 target_include_directories(zsplat PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
@@ -76,6 +79,11 @@ if(ZSPLAT_BUILD_EXAMPLES)
     if(BUILD_CUDA_MODULE)
         add_executable(zsplat_render_check examples/render_check.cpp)
         target_link_libraries(zsplat_render_check PRIVATE zsplat::zsplat zt::warnings)
+        if(TARGET CUDA::nvjpeg)
+            add_executable(zsplat_train examples/train.cpp)
+            target_link_libraries(zsplat_train PRIVATE zsplat::zsplat zt::warnings
+                                  CUDA::nvjpeg CUDA::cudart)
+        endif()
     endif()
 endif()
 
@@ -87,7 +95,8 @@ if(BUILD_TESTING)
         tests/test_gaussian_cloud.cpp
         tests/test_init.cpp
         tests/test_pinhole_camera.cpp
-        tests/test_ply.cpp)
+        tests/test_ply.cpp
+        tests/test_training.cpp)
     if(BUILD_CUDA_MODULE)
         target_sources(zsplat_tests PRIVATE tests/test_raster.cpp)
     endif()

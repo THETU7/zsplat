@@ -1,13 +1,12 @@
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
+#include "Ppm.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Init.h"
 #include "zsplat/Raster.h"
@@ -40,31 +39,6 @@ std::string scene_path(const std::string& scene) {
         }
     }
     throw std::runtime_error("pass a scene path or set ZSPLAT_DATA_ROOT");
-}
-
-void write_ppm(const zt::Tensor& image, const std::string& path) {
-    const int64_t height = image.size(1);
-    const int64_t width = image.size(2);
-    const int64_t plane = width * height;
-    const float* rgb = image.data_ptr<float>();
-    std::ofstream output(path, std::ios::binary);
-    output << "P6\n" << width << ' ' << height << "\n255\n";
-    std::vector<unsigned char> row(static_cast<size_t>(3 * width));
-    for (int64_t y = 0; y < height; ++y) {
-        for (int64_t x = 0; x < width; ++x) {
-            for (int c = 0; c < 3; ++c) {
-                const float value = rgb[c * plane + y * width + x];
-                row[3 * x + c] = static_cast<unsigned char>(std::lround(
-                    255.0F * std::fmin(1.0F, std::fmax(0.0F, value))));
-            }
-        }
-        output.write(reinterpret_cast<const char*>(row.data()),
-                     static_cast<std::streamsize>(row.size()));
-    }
-    output.close();
-    if (!output) {
-        throw std::runtime_error("could not write " + path);
-    }
 }
 
 void render_scene(const std::string& scene_dir, const char* image_arg) {
@@ -110,7 +84,7 @@ void render_scene(const std::string& scene_dir, const char* image_arg) {
     const auto elapsed = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start);
     const std::string path = "render_" + std::to_string(view->id) + ".ppm";
-    write_ppm(host_image, path);
+    zsplat_example::write_ppm(host_image, path);
     std::cout << path << " (" << context.camera.width << 'x'
               << context.camera.height << "), " << context.point_list.numel()
               << " tile instances, " << elapsed.count()

@@ -64,6 +64,37 @@ ctest --test-dir build-cuda --output-on-failure
 ./build-cuda/zsplat_render_check bicycle 1
 ```
 
+## 训练与断点恢复
+
+CUDA 构建在工具包提供 nvJPEG 开发库时会生成 `zsplat_train`。可以先运行固定
+高斯数量的单视图实验，示例只优化球谐 DC 颜色，打印训练前后的 L1。
+
+```sh
+./build-cuda/zsplat_train synthetic 40
+```
+
+COLMAP 模式使用 nvJPEG 读取目标图像。传入场景目录和 JPEG 目录，程序按图像 ID
+排序，留出 ID 最小的图像，并从其余图像采样训练。支持 `images_8` 等缩小后的
+JPEG 目录，内参根据实际图像尺寸缩放。
+
+```sh
+SCENE=/path/to/360_v2/bicycle
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/bicycle 600
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/bicycle 200 \
+    build-cuda/bicycle/training.ckpt
+```
+
+步数表示本次运行新增的迭代数。输出目录保存完整模型 `model.ply`、留出视图
+`holdout.ppm` 和断点 `training.ckpt`，终端打印留出视图 PSNR。程序每 1000 步
+及本次运行结束时写入断点。恢复时使用同一场景和图像目录。
+
+库调用入口是 [`zsplat::Trainer`](include/zsplat/Training.h)。默认使用
+`0.8 × L1 + 0.2 × (1 − SSIM) / 2` 和按参数组设置学习率的 Adam，逐步启用更高阶
+球谐。增密根据可见高斯的平均屏幕空间梯度选择克隆或分裂，分裂沿最长主轴生成
+两个较小的子高斯。裁剪移除低不透明度高斯，可选按屏幕半径裁剪。保留行沿用
+Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
+阶数、全部模型参数、Adam 动量和增密统计。
+
 ## 与 ztensor 联调
 
 默认构建使用父仓库锁定的 `third_party/ztensor` 提交。要立即测试相邻工作区中的

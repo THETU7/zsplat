@@ -1,0 +1,185 @@
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#include "ztensor/zt/TensorFactories.h"
+
+#include "zsplat/Training.h"
+
+namespace zsplat {
+namespace {
+
+constexpr std::array<char, 8> kMagic{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '1'};
+
+template<typename T>
+void write_value(std::ostream& stream, const T& value) {
+    stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+template<typename T>
+void read_value(std::istream& stream, T& value) {
+    stream.read(reinterpret_cast<char*>(&value), sizeof(value));
+    ZT_CHECK(stream.good(), "truncated training checkpoint");
+}
+
+template<typename Options, typename Visit>
+void visit_options(Options& options, const Visit& visit) {
+    visit(options.render.scale_modifier);
+    for (auto& channel : options.render.background) {
+        visit(channel);
+    }
+    visit(options.means_lr);
+    visit(options.log_scales_lr);
+    visit(options.rotations_lr);
+    visit(options.opacity_lr);
+    visit(options.sh_dc_lr);
+    visit(options.sh_rest_lr);
+    visit(options.dssim_weight);
+    visit(options.seed);
+    visit(options.sh_interval);
+    visit(options.densify_from);
+    visit(options.densify_until);
+    visit(options.densify_interval);
+    visit(options.opacity_reset_interval);
+    visit(options.densify_grad_threshold);
+    visit(options.scene_extent);
+    visit(options.clone_scale_fraction);
+    visit(options.min_opacity);
+    visit(options.reset_opacity);
+    visit(options.max_screen_radius);
+    visit(options.max_gaussians);
+}
+
+void write_tensor(std::ostream& stream, const zt::Tensor& tensor) {
+    if (tensor.numel() != 0) {
+        const auto host = tensor.cpu().contiguous();
+        stream.write(static_cast<const char*>(host.data_ptr()),
+                     host.numel() * static_cast<int64_t>(sizeof(float)));
+    }
+}
+
+zt::Tensor read_tensor(std::istream& stream,
+                       zt::IntArrayRef shape,
+                       const zt::Device& device) {
+    auto host = zt::empty(shape, zt::TensorOptions().dtype(zt::kFloat));
+    if (host.numel() != 0) {
+        stream.read(static_cast<char*>(host.data_ptr()),
+                    host.numel() * static_cast<int64_t>(sizeof(float)));
+        ZT_CHECK(stream.good(), "truncated training checkpoint");
+    }
+    return host.to(device);
+}
+
+class CheckpointStaging {
+public:
+    explicit CheckpointStaging(const std::filesystem::path& destination) {
+        const auto stamp =
+            std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto base =
+            destination.string() + ".tmp-" + std::to_string(stamp);
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            dir_ = base + "-" + std::to_string(attempt);
+            if (std::filesystem::create_directory(dir_)) {
+                return;
+            }
+        }
+        ZT_CHECK(false, "could not stage checkpoint {}", destination.string());
+    }
+
+    ~CheckpointStaging() {
+        std::error_code error;
+        std::filesystem::remove_all(dir_, error);
+    }
+
+    std::filesystem::path path() const { return dir_ / "checkpoint"; }
+
+private:
+    std::filesystem::path dir_;
+};
+
+}  // namespace
+
+void Trainer::save_checkpoint(const std::string& path) const {
+    const CheckpointStaging staging(path);
+    std::ofstream stream(staging.path(), std::ios::binary);
+    ZT_CHECK(stream.good(), "could not open checkpoint {} for writing", path);
+    write_value(stream, kMagic);
+    write_value(stream, state_.iteration);
+    write_value(stream, static_cast<int32_t>(max_sh_degree_));
+    write_value(stream, static_cast<int32_t>(state_.active_sh_degree));
+    write_value(stream, state_.parameters[0].size(0));
+    visit_options(options_,
+                  [&](const auto& value) { write_value(stream, value); });
+    for (const auto* group :
+         {&state_.parameters, &state_.first, &state_.second}) {
+        for (const auto& tensor : *group) {
+            write_tensor(stream, tensor);
+        }
+    }
+    for (const auto* stats :
+         {&state_.gradient_sum, &state_.observations, &state_.max_radius}) {
+        write_tensor(stream, *stats);
+    }
+    stream.close();
+    ZT_CHECK(stream.good(), "could not write checkpoint {}", path);
+    std::filesystem::rename(staging.path(), path);
+}
+
+Trainer Trainer::load_checkpoint(const std::string& path,
+                                 const zt::Device& device) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    ZT_CHECK(stream.good(), "could not open checkpoint {}", path);
+    const auto file_length = stream.tellg();
+    stream.seekg(0);
+
+    std::array<char, kMagic.size()> magic{};
+    read_value(stream, magic);
+    ZT_CHECK(magic == kMagic, "unsupported training checkpoint format");
+    State state;
+    int32_t max_degree = 0;
+    int32_t active_degree = 0;
+    int64_t rows = 0;
+    read_value(stream, state.iteration);
+    read_value(stream, max_degree);
+    read_value(stream, active_degree);
+    read_value(stream, rows);
+    ZT_CHECK(rows >= 0 && rows <= std::numeric_limits<int>::max() &&
+                 max_degree >= 0 && max_degree <= 3 && active_degree >= 0 &&
+                 active_degree <= max_degree,
+             "invalid dimensions in training checkpoint");
+    state.active_sh_degree = active_degree;
+
+    TrainingOptions options;
+    visit_options(options, [&](auto& value) { read_value(stream, value); });
+
+    const auto higher = sh_rest_count(max_degree);
+    const std::array<std::vector<int64_t>, 6> shapes{{{rows, 3},
+                                                      {rows, 3},
+                                                      {rows, 4},
+                                                      {rows, 1},
+                                                      {rows, 3},
+                                                      {rows, higher, 3}}};
+    const auto scalars = rows * (3 * (14 + 3 * higher) + 3);
+    const auto bytes = scalars * static_cast<int64_t>(sizeof(float));
+    ZT_CHECK(file_length - stream.tellg() == bytes,
+             "invalid training checkpoint payload length");
+
+    Trainer trainer(options, max_degree, std::move(state));
+    auto& restored = trainer.state_;
+    for (auto* group :
+         {&restored.parameters, &restored.first, &restored.second}) {
+        for (std::size_t i = 0; i < group->size(); ++i) {
+            (*group)[i] = read_tensor(stream, shapes[i], device);
+        }
+    }
+    restored.gradient_sum = read_tensor(stream, {rows}, device);
+    restored.observations = read_tensor(stream, {rows}, device);
+    restored.max_radius = read_tensor(stream, {rows}, device);
+    return trainer;
+}
+
+}  // namespace zsplat
