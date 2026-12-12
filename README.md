@@ -83,6 +83,33 @@ export ZSPLAT_DATA_ROOT=/path/to/360_v2
 ./build/zsplat_ply_check /path/to/model.ply
 ```
 
+## 静态模型查看器
+
+查看器默认关闭。构建需要 Qt 6 Widgets、Vulkan 开发库和 `glslc`，
+运行需要支持 Vulkan 的图形设备。可以打开 Graphdeco 二进制 PLY，选择
+COLMAP 稀疏目录后可显示相机视锥，并从工具栏跳转到数据集相机。
+
+```sh
+cmake -S . -B build-viewer -DCMAKE_CXX_COMPILER=clang++ \
+    -DCMAKE_BUILD_TYPE=Release -DZSPLAT_BUILD_VIEWER=ON
+cmake --build build-viewer --parallel 4
+./build-viewer/zsplat_viewer /path/to/model.ply --colmap /path/to/scene/sparse/0
+./build-viewer/zsplat_viewer_check
+```
+
+视口内左键拖动旋转，右键、中键或 Shift 加左键拖动平移，滚轮缩放，
+`F` 将模型居中。也可以从窗口工具栏打开 PLY 和 COLMAP 目录。
+COLMAP 沿用现有的 `PINHOLE` 二进制模型加载器。
+
+同一构建启用 `BUILD_CUDA_MODULE=ON` 后，可在 NVIDIA GPU 上比较固定相机的
+Vulkan 和 CUDA RGB。传入模型、稀疏目录和图像 ID 时，校验以最长边不超过
+1024 像素的渲染尺寸同比缩放焦距和主点。
+
+```sh
+./build-viewer/zsplat_viewer_check --cuda
+./build-viewer/zsplat_viewer_check --cuda /path/to/model.ply /path/to/scene/sparse/0 1
+```
+
 ## 库接口
 
 Qt/Vulkan 查看器的架构和分阶段验收条件见 [训练与模型查看器方案](docs/VIEWER.md)。

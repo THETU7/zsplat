@@ -1,0 +1,55 @@
+layout(set = 0, binding = 0, std140) uniform Camera {
+    vec4 row0;
+    vec4 row1;
+    vec4 row2;
+    vec4 eye;
+    vec4 intrinsics;
+    uvec4 dimensions; // width, height, tiles x, tiles y
+    vec4 background; // RGB and Gaussian scale modifier
+} camera;
+
+vec3 camera_point(vec3 world) {
+    vec4 point = vec4(world, 1);
+    return vec3(dot(camera.row0, point), dot(camera.row1, point),
+                dot(camera.row2, point));
+}
+
+const uint tile_size = 16;
+const float min_alpha = 1.0 / 255.0;
+
+struct Splat {
+    vec2 center;
+    vec2 support;
+    vec4 conic_opacity;
+    vec4 color;
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer Model { float raw[]; };
+layout(set = 0, binding = 2, std430) buffer Projected { Splat splats[]; };
+// Entries are ordered lexicographically by (tile, positive depth bits, ID).
+layout(set = 0, binding = 3, std430) buffer Bins { uvec4 entries[]; };
+layout(set = 0, binding = 4, std430) buffer Counter { uint count; };
+#ifdef ZSPLAT_READ_IMAGE
+layout(set = 0, binding = 5, std430) readonly buffer Image { vec4 pixels[]; };
+#else
+layout(set = 0, binding = 5, std430) writeonly buffer Image { vec4 pixels[]; };
+#endif
+
+layout(set = 0, binding = 6, std430) buffer MergeBins { uvec4 merge_entries[]; };
+
+bool entry_less(uvec4 a, uvec4 b) {
+    return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.z < b.z;
+}
+
+layout(push_constant) uniform Work {
+    uint size;
+    uint width;
+    uint step;
+    uint capacity;
+} work;
+
+#ifdef ZSPLAT_LINEAR_DISPATCH
+uint linear_group() {
+    return gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+}
+#endif

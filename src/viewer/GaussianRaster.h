@@ -1,0 +1,70 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "VulkanContext.h"
+#include "zsplat/Raster.h"
+
+namespace zsplat::viewer {
+
+struct GuideVertex {
+    std::array<float, 3> position;
+    std::array<float, 3> color;
+};
+
+class GaussianRaster {
+public:
+    explicit GaussianRaster(VulkanContext& context);
+
+    // Copies raw CPU tensors into viewer-owned device memory.
+    void set_cloud(const GaussianCloud& cloud);
+    void set_guides(const std::vector<GuideVertex>& vertices);
+    void prepare(const PinholeCamera& camera, const RenderOptions& options);
+    void record_composite(VkCommandBuffer cmd) const;
+    std::vector<float> read_rgb();
+
+    void create_display(VkRenderPass pass, bool srgb);
+    void release_display();
+    void record_display(VkCommandBuffer cmd) const;
+
+private:
+    struct Work {
+        uint32_t size;
+        uint32_t width;
+        uint32_t step;
+        uint32_t capacity;
+    };
+
+    Buffer upload(const void* source,
+                  VkDeviceSize bytes,
+                  VkBufferUsageFlags usage);
+    Buffer storage(VkDeviceSize bytes, VkBufferUsageFlags extra_usage = 0);
+    void descriptor(uint32_t binding, const Buffer& buffer);
+    void reserve_bins(uint32_t capacity);
+    void compute(VkCommandBuffer cmd,
+                 VkPipeline pipeline,
+                 const Work& work) const;
+    void dispatch_linear(VkCommandBuffer cmd, uint32_t groups) const;
+    uint32_t record_radix_sort(VkCommandBuffer cmd) const;
+
+    VulkanContext& context_;
+    Buffer camera_, model_, projected_, bins_, merge_bins_, counter_,
+        counter_readback_;
+    Buffer image_, guides_, radix_scratch_;
+    DeviceObject<VkDescriptorSetLayout, vkDestroyDescriptorSetLayout>
+        descriptors_;
+    DeviceObject<VkDescriptorPool, vkDestroyDescriptorPool> pool_;
+    DeviceObject<VkPipelineLayout, vkDestroyPipelineLayout> layout_;
+    DeviceObject<VkPipeline, vkDestroyPipeline> project_, sort_, merge_,
+        composite_, screen_, lines_;
+    DeviceObject<VkPipeline, vkDestroyPipeline> radix_count_, radix_scan_,
+        radix_scatter_;
+    VkDescriptorSet set_ = VK_NULL_HANDLE;
+    uint32_t count_ = 0, coefficients_ = 1, guide_count_ = 0;
+    uint32_t capacity_ = 0, instances_ = 0;
+    VkExtent2D extent_{}, grid_{};
+};
+
+}  // namespace zsplat::viewer

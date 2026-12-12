@@ -1,0 +1,79 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Each wave owns its own count for a digit. Sort locally before writing
+// globally so neighbouring lanes tend to write neighbouring addresses.
+shared uint local_histogram[digits * waves];
+shared uint scan_totals[digits * waves / wave];
+shared uvec4 ordered[partition_size];
+
+void main() {
+    uint partition_id = linear_group();
+    if (partition_id >= work.capacity) return;
+    uint lane = radix_index();
+    uint wave_id = gl_SubgroupID;
+    uint wave_lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < digits * waves; i += lanes) local_histogram[i] = 0;
+    barrier();
+
+    uvec4 keys[keys_per_lane];
+    uint ranks[keys_per_lane];
+    uint representatives[keys_per_lane];
+    uint offsets[keys_per_lane];
+    uint base = partition_id * partition_size + wave_id * keys_per_lane * wave;
+    for (uint i = 0; i < keys_per_lane; ++i) {
+        keys[i] = load_entry(base + i * wave + wave_lane);
+        uint digit = digit_of(keys[i]);
+        offsets[i] = digit * waves + wave_id;
+        uvec4 matches = subgroupBallot(true);
+        for (uint bit = 0; bit < 8; ++bit) {
+            bool set = (digit & (1u << bit)) != 0;
+            uvec4 ones = subgroupBallot(set);
+            matches &= set ? ones : ~ones;
+        }
+        ranks[i] = subgroupBallotExclusiveBitCount(matches);
+        uint peers = subgroupBallotBitCount(matches);
+        representatives[i] = ranks[i] == 0 ? peers : 0;
+        if (ranks[i] == 0) atomicAdd(local_histogram[offsets[i]], peers);
+    }
+    barrier();
+
+    for (uint i = lane; i < digits * waves; i += lanes) {
+        uint value = local_histogram[i];
+        uint total = subgroupAdd(value);
+        local_histogram[i] = subgroupExclusiveAdd(value);
+        if (wave_lane == 0) scan_totals[i / wave] = total;
+    }
+    barrier();
+    const uint scan_size = digits * waves / wave;
+    uint total;
+    uint prefix = workgroup_exclusive(lane < scan_size ? scan_totals[lane] : 0, total);
+    if (lane < scan_size) scan_totals[lane] = prefix;
+    barrier();
+    for (uint i = lane; i < digits * waves; i += lanes)
+        local_histogram[i] += scan_totals[i / wave];
+    barrier();
+
+    for (uint i = 0; i < keys_per_lane; ++i) {
+        ranks[i] += local_histogram[offsets[i]];
+        barrier();
+        if (representatives[i] != 0)
+            atomicAdd(local_histogram[offsets[i]], representatives[i]);
+        barrier();
+    }
+
+    for (uint i = 0; i < keys_per_lane; ++i) ordered[ranks[i]] = keys[i];
+    barrier();
+    for (uint i = lane; i < partition_size; i += lanes) {
+        uvec4 key = ordered[i];
+        uint digit = digit_of(key);
+        uint local_start = digit == 0 ? 0 : local_histogram[digit * waves - 1];
+        uint out_index = histogram[digit] + histogram[partition_histogram(digit, partition_id)] +
+                         i - local_start;
+        if (out_index < work.size) {
+            if (work.step == 0) merge_entries[out_index] = key;
+            else entries[out_index] = key;
+        }
+    }
+}

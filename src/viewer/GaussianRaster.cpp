@@ -1,0 +1,648 @@
+#include "GaussianRaster.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+namespace zsplat::viewer {
+namespace {
+
+#include "composite_comp.h"
+#include "lines_frag.h"
+#include "lines_vert.h"
+#include "merge_comp.h"
+#include "project_comp.h"
+#include "radix_count_comp.h"
+#include "radix_scan_comp.h"
+#include "radix_scatter_comp.h"
+#include "screen_frag.h"
+#include "screen_vert.h"
+#include "sort_comp.h"
+
+constexpr uint32_t kTileSize = 16, kSortBlock = 256, kLinearBlock = 128;
+constexpr uint32_t kRadixDigits = 256, kRadixPartition = 2048;
+constexpr uint32_t kRadixMinInstances = 16384;
+constexpr VkDeviceSize kSplatBytes = 48, kEntryBytes = 16, kPixelBytes = 16;
+constexpr VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
+struct CameraData {
+    std::array<std::array<float, 4>, 3> rows;
+    std::array<float, 4> eye;
+    std::array<float, 4> intrinsics;
+    std::array<uint32_t, 4> dimensions;
+    std::array<float, 4> background;
+};
+static_assert(sizeof(CameraData) == 112);
+
+CameraData camera_data(const PinholeCamera& camera,
+                       const RenderOptions& options,
+                       VkExtent2D extent,
+                       VkExtent2D grid) {
+    CameraData data{};
+    const auto rotation = pose_rotation_matrix(camera.pose());
+    for (size_t row = 0; row < 3; ++row) {
+        const float t = camera.pose().translation[row];
+        data.rows[row] = {
+            rotation[3 * row], rotation[3 * row + 1], rotation[3 * row + 2], t};
+        for (size_t axis = 0; axis < 3; ++axis)
+            data.eye[axis] -= rotation[3 * row + axis] * t;
+    }
+    const auto& intrinsics = camera.intrinsics();
+    data.intrinsics = {
+        intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy};
+    data.dimensions = {extent.width, extent.height, grid.width, grid.height};
+    std::copy(options.background.begin(),
+              options.background.end(),
+              data.background.begin());
+    data.background[3] = options.scale_modifier;
+    return data;
+}
+
+uint32_t groups_for(uint32_t size, uint32_t group) {
+    return size / group + (size % group != 0);
+}
+
+template<size_t N>
+auto shader(VkDevice device, const uint32_t (&words)[N]) {
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = sizeof(words);
+    info.pCode = words;
+    VkShaderModule result = VK_NULL_HANDLE;
+    check_vk(vkCreateShaderModule(device, &info, nullptr, &result),
+             "Create viewer shader");
+    return DeviceObject<VkShaderModule, vkDestroyShaderModule>(device, result);
+}
+
+VkPipelineShaderStageCreateInfo stage(VkShaderStageFlagBits flags,
+                                      VkShaderModule shader) {
+    VkPipelineShaderStageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    info.stage = flags;
+    info.module = shader;
+    info.pName = "main";
+    return info;
+}
+
+template<size_t N>
+auto compute_pipeline(VkDevice device,
+                      VkPipelineLayout layout,
+                      const uint32_t (&words)[N]) {
+    const auto module = shader(device, words);
+    VkComputePipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    info.stage = stage(VK_SHADER_STAGE_COMPUTE_BIT, module.get());
+    info.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    check_vk(vkCreateComputePipelines(
+                 device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
+             "Create viewer compute pipeline");
+    return DeviceObject<VkPipeline, vkDestroyPipeline>(device, pipeline);
+}
+
+auto display_pipeline(VkDevice device,
+                      VkPipelineLayout layout,
+                      VkRenderPass pass,
+                      VkShaderModule vertex,
+                      VkShaderModule fragment,
+                      bool guides,
+                      bool srgb) {
+    VkPipelineShaderStageCreateInfo stages[] = {
+        stage(VK_SHADER_STAGE_VERTEX_BIT, vertex),
+        stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment)};
+    const VkBool32 encode = srgb ? VK_TRUE : VK_FALSE;
+    const VkSpecializationMapEntry entry{0, 0, sizeof(encode)};
+    const VkSpecializationInfo specialization{
+        1, &entry, sizeof(encode), &encode};
+    if (!guides) stages[1].pSpecializationInfo = &specialization;
+
+    VkPipelineVertexInputStateCreateInfo input{};
+    input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    const VkVertexInputBindingDescription binding{
+        0, sizeof(GuideVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attributes[] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GuideVertex, position)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GuideVertex, color)}};
+    if (guides) {
+        input.vertexBindingDescriptionCount = 1;
+        input.pVertexBindingDescriptions = &binding;
+        input.vertexAttributeDescriptionCount = 2;
+        input.pVertexAttributeDescriptions = attributes;
+    }
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = guides ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                               : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = 1;
+    viewport.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.lineWidth = 1;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    VkPipelineMultisampleStateCreateInfo samples{};
+    samples.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    samples.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState attachment{};
+    attachment.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &attachment;
+
+    const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT,
+                                     VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = 2;
+    dynamic.pDynamicStates = states;
+
+    VkGraphicsPipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &input;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &samples;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = layout;
+    info.renderPass = pass;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    check_vk(vkCreateGraphicsPipelines(
+                 device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline),
+             "Create viewer display pipeline");
+    return DeviceObject<VkPipeline, vkDestroyPipeline>(device, pipeline);
+}
+
+}  // namespace
+
+GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
+    const auto device = context_.device();
+    std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
+    const uint32_t binding_count = context.supports_radix_sort() ? 8 : 7;
+    for (uint32_t i = 0; i < binding_count; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorCount = 1;
+        bindings[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                            : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    bindings[0].stageFlags |=
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[5].stageFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo descriptors{};
+    descriptors.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    descriptors.bindingCount = binding_count;
+    descriptors.pBindings = bindings.data();
+    VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorSetLayout(
+                 device, &descriptors, nullptr, &descriptor_layout),
+             "Create viewer descriptor layout");
+    descriptors_ = {device, descriptor_layout};
+
+    const VkPushConstantRange push{
+        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Work)};
+    VkPipelineLayoutCreateInfo layout{};
+    layout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layout.setLayoutCount = 1;
+    layout.pSetLayouts = &descriptor_layout;
+    layout.pushConstantRangeCount = 1;
+    layout.pPushConstantRanges = &push;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    check_vk(vkCreatePipelineLayout(device, &layout, nullptr, &pipeline_layout),
+             "Create viewer pipeline layout");
+    layout_ = {device, pipeline_layout};
+
+    const VkDescriptorPoolSize sizes[] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding_count - 1}};
+    VkDescriptorPoolCreateInfo pool{};
+    pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool.maxSets = 1;
+    pool.poolSizeCount = 2;
+    pool.pPoolSizes = sizes;
+    VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorPool(device, &pool, nullptr, &descriptor_pool),
+             "Create viewer descriptor pool");
+    pool_ = {device, descriptor_pool};
+    VkDescriptorSetAllocateInfo set{};
+    set.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    set.descriptorPool = descriptor_pool;
+    set.descriptorSetCount = 1;
+    set.pSetLayouts = &descriptor_layout;
+    check_vk(vkAllocateDescriptorSets(device, &set, &set_),
+             "Allocate viewer descriptors");
+
+    camera_ = Buffer(
+        context_, sizeof(CameraData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
+    counter_ = storage(
+        sizeof(uint32_t),
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    counter_readback_ = Buffer(
+        context_, sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    descriptor(0, camera_);
+    descriptor(4, counter_);
+    project_ = compute_pipeline(device, layout_.get(), project_comp);
+    sort_ = compute_pipeline(device, layout_.get(), sort_comp);
+    merge_ = compute_pipeline(device, layout_.get(), merge_comp);
+    if (context.supports_radix_sort()) {
+        radix_count_ =
+            compute_pipeline(device, layout_.get(), radix_count_comp);
+        radix_scan_ = compute_pipeline(device, layout_.get(), radix_scan_comp);
+        radix_scatter_ =
+            compute_pipeline(device, layout_.get(), radix_scatter_comp);
+    }
+    composite_ = compute_pipeline(device, layout_.get(), composite_comp);
+}
+
+Buffer GaussianRaster::upload(const void* source,
+                              VkDeviceSize bytes,
+                              VkBufferUsageFlags usage) {
+    Buffer destination(
+        context_, bytes, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Buffer staging(context_, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    staging.write(source, bytes);
+    VkCommandBuffer cmd = context_.begin();
+    const VkBufferCopy region{0, 0, bytes};
+    vkCmdCopyBuffer(cmd, staging.get(), destination.get(), 1, &region);
+    memory_barrier(
+        cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        kCompute | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+    context_.submit();
+    return destination;
+}
+
+Buffer GaussianRaster::storage(VkDeviceSize bytes,
+                               VkBufferUsageFlags extra_usage) {
+    ZT_CHECK(bytes <= context_.limits().maxStorageBufferRange,
+             "Viewer storage buffer needs {} bytes, device limit is {}",
+             bytes,
+             context_.limits().maxStorageBufferRange);
+    return Buffer(
+        context_, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extra_usage);
+}
+
+void GaussianRaster::descriptor(uint32_t binding, const Buffer& buffer) {
+    const VkDescriptorBufferInfo info{buffer.get(), 0, buffer.size()};
+    VkWriteDescriptorSet write{};
+    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    write.dstSet = set_;
+    write.dstBinding = binding;
+    write.descriptorCount = 1;
+    write.descriptorType = binding == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                        : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(context_.device(), 1, &write, 0, nullptr);
+}
+
+void GaussianRaster::set_cloud(const GaussianCloud& cloud) {
+    ZT_CHECK(cloud.means().device().is_cpu(),
+             "Viewer model upload requires CPU tensors");
+    const auto coefficient_count =
+        static_cast<uint32_t>(1 + sh_rest_count(cloud.sh_degree()));
+    const uint32_t stride = 11 + 3 * coefficient_count;
+    const auto size = static_cast<uint64_t>(cloud.size());
+    const VkDeviceSize floats = std::max<uint64_t>(1, size) * stride;
+    ZT_CHECK(floats <= context_.limits().maxStorageBufferRange / sizeof(float),
+             "Viewer model is too large for this Vulkan device ({} Gaussians)",
+             size);
+
+    auto projected = storage(std::max<uint64_t>(1, size) * kSplatBytes);
+    std::vector<float> raw(floats);
+    if (size) {
+        const auto means = cloud.means().contiguous();
+        const auto scales = cloud.log_scales().contiguous();
+        const auto rotations = cloud.rotations().contiguous();
+        const auto opacity = cloud.opacity_logits().contiguous();
+        const auto dc = cloud.sh_dc().contiguous();
+        const auto rest = cloud.sh_rest().contiguous();
+        const auto rest_stride = 3 * (coefficient_count - 1);
+        const float* xyz = means.data_ptr<float>();
+        const float* log_scales = scales.data_ptr<float>();
+        const float* quaternions = rotations.data_ptr<float>();
+        const float* logits = opacity.data_ptr<float>();
+        const float* sh_dc = dc.data_ptr<float>();
+        const float* sh_rest = rest_stride ? rest.data_ptr<float>() : nullptr;
+        for (uint64_t i = 0; i < size; ++i) {
+            float* row = raw.data() + stride * i;
+            std::copy_n(xyz + 3 * i, 3, row);
+            std::copy_n(log_scales + 3 * i, 3, row + 3);
+            std::copy_n(quaternions + 4 * i, 4, row + 6);
+            row[10] = logits[i];
+            std::copy_n(sh_dc + 3 * i, 3, row + 11);
+            if (rest_stride)
+                std::copy_n(sh_rest + rest_stride * i, rest_stride, row + 14);
+        }
+    }
+    model_ = upload(
+        raw.data(), floats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    projected_ = std::move(projected);
+    descriptor(1, model_);
+    descriptor(2, projected_);
+    count_ = static_cast<uint32_t>(size);
+    coefficients_ = coefficient_count;
+}
+
+void GaussianRaster::set_guides(const std::vector<GuideVertex>& vertices) {
+    if (!vertices.empty()) {
+        guides_ = upload(vertices.data(),
+                         vertices.size() * sizeof(GuideVertex),
+                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    }
+    guide_count_ = static_cast<uint32_t>(vertices.size());
+}
+
+void GaussianRaster::reserve_bins(uint32_t capacity) {
+    auto bins = storage(kEntryBytes * capacity);
+    auto merge_bins = storage(kEntryBytes * capacity);
+    if (context_.supports_radix_sort()) {
+        const VkDeviceSize words =
+            kRadixDigits * (1 + groups_for(capacity, kRadixPartition));
+        radix_scratch_ =
+            storage(words * sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        descriptor(7, radix_scratch_);
+    }
+    bins_ = std::move(bins);
+    merge_bins_ = std::move(merge_bins);
+    descriptor(3, bins_);
+    descriptor(6, merge_bins_);
+    capacity_ = capacity;
+}
+
+void GaussianRaster::compute(VkCommandBuffer cmd,
+                             VkPipeline pipeline,
+                             const Work& work) const {
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd,
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            layout_.get(),
+                            0,
+                            1,
+                            &set_,
+                            0,
+                            nullptr);
+    vkCmdPushConstants(cmd,
+                       layout_.get(),
+                       VK_SHADER_STAGE_COMPUTE_BIT,
+                       0,
+                       sizeof(work),
+                       &work);
+}
+
+void GaussianRaster::dispatch_linear(VkCommandBuffer cmd,
+                                     uint32_t groups) const {
+    const uint32_t x =
+        std::min(groups, context_.limits().maxComputeWorkGroupCount[0]);
+    const uint32_t y = groups_for(groups, x);
+    ZT_CHECK(y <= context_.limits().maxComputeWorkGroupCount[1],
+             "Viewer compute dispatch exceeds device limits");
+    vkCmdDispatch(cmd, x, y, 1);
+}
+
+void GaussianRaster::prepare(const PinholeCamera& camera,
+                             const RenderOptions& options) {
+    const auto& intrinsics = camera.intrinsics();
+    ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0 &&
+                 intrinsics.width <= std::numeric_limits<int32_t>::max() &&
+                 intrinsics.height <= std::numeric_limits<int32_t>::max() &&
+                 intrinsics.fx > 0 && intrinsics.fy > 0 &&
+                 std::isfinite(options.scale_modifier),
+             "Invalid viewer camera or scale modifier");
+    const VkExtent2D next{static_cast<uint32_t>(intrinsics.width),
+                          static_cast<uint32_t>(intrinsics.height)};
+    if (next.width != extent_.width || next.height != extent_.height) {
+        const VkExtent2D grid{groups_for(next.width, kTileSize),
+                              groups_for(next.height, kTileSize)};
+        ZT_CHECK(
+            grid.width <= context_.limits().maxComputeWorkGroupCount[0] &&
+                grid.height <= context_.limits().maxComputeWorkGroupCount[1],
+            "Viewer image exceeds Vulkan dispatch limits");
+        const VkDeviceSize pixels = VkDeviceSize{next.width} * next.height;
+        ZT_CHECK(
+            pixels <= context_.limits().maxStorageBufferRange / kPixelBytes,
+            "Viewer image exceeds Vulkan storage limit");
+        image_ =
+            storage(kPixelBytes * pixels, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        descriptor(5, image_);
+        extent_ = next;
+        grid_ = grid;
+    }
+
+    const auto data = camera_data(camera, options, extent_, grid_);
+    camera_.write(&data, sizeof(data));
+    if (!model_.get()) {
+        model_ = storage(sizeof(float));
+        projected_ = storage(kSplatBytes);
+        descriptor(1, model_);
+        descriptor(2, projected_);
+    }
+    if (capacity_ == 0) {
+        uint32_t initial = kSortBlock;
+        const auto limit =
+            context_.limits().maxStorageBufferRange / kEntryBytes;
+        while (initial < count_ && initial <= limit / 2) initial *= 2;
+        reserve_bins(initial);
+    }
+
+    instances_ = 0;
+    if (count_ == 0) return;
+    for (;;) {
+        VkCommandBuffer cmd = context_.begin();
+        vkCmdFillBuffer(cmd, counter_.get(), 0, VK_WHOLE_SIZE, 0);
+        memory_barrier(cmd,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT,
+                       kCompute,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        compute(cmd, project_.get(), {count_, coefficients_, 0, capacity_});
+        dispatch_linear(cmd, groups_for(count_, kLinearBlock));
+        memory_barrier(cmd,
+                       kCompute,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_TRANSFER_READ_BIT);
+        const VkBufferCopy copy{0, 0, sizeof(uint32_t)};
+        vkCmdCopyBuffer(cmd, counter_.get(), counter_readback_.get(), 1, &copy);
+        memory_barrier(cmd,
+                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_HOST_READ_BIT);
+        context_.submit();
+        counter_readback_.read(&instances_, sizeof(instances_));
+        if (instances_ <= capacity_) break;
+        reserve_bins(capacity_ * 2);
+    }
+}
+
+uint32_t GaussianRaster::record_radix_sort(VkCommandBuffer cmd) const {
+    const uint32_t groups = groups_for(instances_, kRadixPartition);
+    const std::array<uint32_t, 3> maxima{
+        count_ - 1, UINT32_MAX, grid_.width * grid_.height - 1};
+    constexpr VkAccessFlags read_write =
+        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    uint32_t source = 0;
+    for (uint32_t word = 0; word < maxima.size(); ++word) {
+        for (uint32_t byte = 0, top = maxima[word]; top != 0;
+             ++byte, top >>= 8) {
+            const Work work{instances_, 4 * word + byte, source, groups};
+            memory_barrier(cmd,
+                           kCompute,
+                           VK_ACCESS_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT);
+            vkCmdFillBuffer(cmd,
+                            radix_scratch_.get(),
+                            0,
+                            kRadixDigits * sizeof(uint32_t),
+                            0);
+            memory_barrier(
+                cmd,
+                kCompute | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                kCompute,
+                read_write);
+            compute(cmd, radix_count_.get(), work);
+            dispatch_linear(cmd, groups);
+            memory_barrier(cmd,
+                           kCompute,
+                           VK_ACCESS_SHADER_WRITE_BIT,
+                           kCompute,
+                           read_write);
+            compute(cmd, radix_scan_.get(), work);
+            vkCmdDispatch(cmd, kRadixDigits, 1, 1);
+            memory_barrier(cmd,
+                           kCompute,
+                           VK_ACCESS_SHADER_WRITE_BIT,
+                           kCompute,
+                           read_write);
+            compute(cmd, radix_scatter_.get(), work);
+            dispatch_linear(cmd, groups);
+            source ^= 1;
+        }
+    }
+    return source;
+}
+
+void GaussianRaster::record_composite(VkCommandBuffer cmd) const {
+    uint32_t source = 0;
+    if (radix_count_.get() && instances_ >= kRadixMinInstances) {
+        source = record_radix_sort(cmd);
+    } else if (instances_ > 1) {
+        const uint32_t groups = groups_for(instances_, kSortBlock);
+        constexpr VkAccessFlags next_pass =
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        memory_barrier(
+            cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, next_pass);
+        compute(cmd, sort_.get(), {instances_, 0, 0, 0});
+        dispatch_linear(cmd, groups);
+        for (uint32_t width = kSortBlock; width < instances_; width *= 2) {
+            memory_barrier(
+                cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, next_pass);
+            compute(cmd, merge_.get(), {instances_, width, source, 0});
+            dispatch_linear(cmd, groups);
+            source ^= 1;
+        }
+    }
+    memory_barrier(cmd,
+                   kCompute,
+                   VK_ACCESS_SHADER_WRITE_BIT,
+                   kCompute,
+                   VK_ACCESS_SHADER_READ_BIT);
+    compute(cmd, composite_.get(), {instances_, 0, source, 0});
+    vkCmdDispatch(cmd, grid_.width, grid_.height, 1);
+}
+
+std::vector<float> GaussianRaster::read_rgb() {
+    Buffer host(
+        context_, image_.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    VkCommandBuffer cmd = context_.begin();
+    record_composite(cmd);
+    memory_barrier(cmd,
+                   kCompute,
+                   VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_TRANSFER_READ_BIT);
+    const VkBufferCopy copy{0, 0, image_.size()};
+    vkCmdCopyBuffer(cmd, image_.get(), host.get(), 1, &copy);
+    memory_barrier(cmd,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_HOST_BIT,
+                   VK_ACCESS_HOST_READ_BIT);
+    context_.submit();
+    std::vector<float> rgba(image_.size() / sizeof(float));
+    host.read(rgba.data(), image_.size());
+    const size_t size = static_cast<size_t>(extent_.width) * extent_.height;
+    std::vector<float> rgb(3 * size);
+    for (size_t channel = 0; channel < 3; ++channel)
+        for (size_t i = 0; i < size; ++i)
+            rgb[channel * size + i] = rgba[4 * i + channel];
+    return rgb;
+}
+
+void GaussianRaster::create_display(VkRenderPass pass, bool srgb) {
+    const auto device = context_.device();
+    const auto vertex = shader(device, screen_vert);
+    const auto fragment = shader(device, screen_frag);
+    const auto line_vertex = shader(device, lines_vert);
+    const auto line_fragment = shader(device, lines_frag);
+    screen_ = display_pipeline(
+        device, layout_.get(), pass, vertex.get(), fragment.get(), false, srgb);
+    lines_ = display_pipeline(device,
+                              layout_.get(),
+                              pass,
+                              line_vertex.get(),
+                              line_fragment.get(),
+                              true,
+                              srgb);
+}
+
+void GaussianRaster::release_display() {
+    lines_.reset();
+    screen_.reset();
+}
+
+void GaussianRaster::record_display(VkCommandBuffer cmd) const {
+    const VkViewport viewport{0,
+                              0,
+                              static_cast<float>(extent_.width),
+                              static_cast<float>(extent_.height),
+                              0,
+                              1};
+    const VkRect2D scissor{{0, 0}, extent_};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdBindDescriptorSets(cmd,
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            layout_.get(),
+                            0,
+                            1,
+                            &set_,
+                            0,
+                            nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, screen_.get());
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    if (guide_count_) {
+        const VkBuffer vertices = guides_.get();
+        const VkDeviceSize offset = 0;
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lines_.get());
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &offset);
+        vkCmdDraw(cmd, guide_count_, 1, 0, 0);
+    }
+}
+
+}  // namespace zsplat::viewer

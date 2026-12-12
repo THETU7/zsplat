@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ZSPLAT_LINEAR_DISPATCH
+#include "bindings.glsl"
+
+layout(local_size_x = 128) in;
+shared uvec4 block[256];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = linear_group() * 256;
+    if (base >= work.size) return;
+    uint first = base + lane;
+    uint second = first + 128;
+    block[lane] = first < work.size ? entries[first] : uvec4(0xffffffff);
+    block[lane + 128] = second < work.size ? entries[second] : uvec4(0xffffffff);
+    barrier();
+    for (uint width = 2; width <= 256; width *= 2) {
+        for (uint step = width / 2; step > 0; step /= 2) {
+            uint a = (lane / step) * (2 * step) + lane % step;
+            uint b = a + step;
+            uvec4 left = block[a], right = block[b];
+            if ((a & width) == 0 ? entry_less(right, left) : entry_less(left, right)) {
+                block[a] = right;
+                block[b] = left;
+            }
+            barrier();
+        }
+    }
+    if (first < work.size) entries[first] = block[lane];
+    if (second < work.size) entries[second] = block[lane + 128];
+}

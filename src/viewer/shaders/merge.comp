@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ZSPLAT_LINEAR_DISPATCH
+#include "bindings.glsl"
+
+layout(local_size_x = 128) in;
+const uint block_size = 256;
+const uint items_per_lane = 2;
+
+shared uint a_begin, a_end;
+shared uvec4 window[block_size];
+
+uvec4 input_entry(uint index) {
+    return work.step == 0 ? entries[index] : merge_entries[index];
+}
+
+// Locate the split of the two input runs at an output diagonal.
+uint global_partition(uint base, uint diagonal, uint a_size, uint b_size) {
+    uint lo = diagonal > b_size ? diagonal - b_size : 0;
+    uint hi = min(diagonal, a_size);
+    while (lo < hi) {
+        uint a = lo + (hi - lo) / 2;
+        uint b = diagonal - a;
+        if (b > 0 && !entry_less(input_entry(base + a_size + b - 1),
+                                 input_entry(base + a)))
+            lo = a + 1;
+        else
+            hi = a;
+    }
+    return lo;
+}
+
+uint local_partition(uint diagonal, uint a_size, uint b_size) {
+    uint lo = diagonal > b_size ? diagonal - b_size : 0;
+    uint hi = min(diagonal, a_size);
+    while (lo < hi) {
+        uint a = lo + (hi - lo) / 2;
+        uint b = diagonal - a;
+        if (b > 0 && !entry_less(window[a_size + b - 1], window[a]))
+            lo = a + 1;
+        else
+            hi = a;
+    }
+    return lo;
+}
+
+void main() {
+    uint out_begin = linear_group() * block_size;
+    if (out_begin >= work.size) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint run = work.width;
+    uint pair_base = (out_begin / (2 * run)) * (2 * run);
+    uint diagonal = out_begin - pair_base;
+    uint block_count = min(block_size, work.size - out_begin);
+    uint a_size = min(run, work.size - pair_base);
+    uint b_size = min(run, work.size - pair_base - a_size);
+
+    if (lane == 0) {
+        a_begin = global_partition(pair_base, diagonal, a_size, b_size);
+        a_end = global_partition(pair_base, diagonal + block_count, a_size, b_size);
+    }
+    barrier();
+
+    uint a_length = a_end - a_begin;
+    uint b_length = block_count - a_length;
+    uint b_begin = diagonal - a_begin;
+    for (uint i = lane; i < block_count; i += gl_WorkGroupSize.x) {
+        uint index = i < a_length ? pair_base + a_begin + i
+                                  : pair_base + a_size + b_begin + (i - a_length);
+        window[i] = input_entry(index);
+    }
+    barrier();
+
+    uint local_diagonal = lane * items_per_lane;
+    if (local_diagonal >= block_count) return;
+    uint a = local_partition(local_diagonal, a_length, b_length);
+    uint b = local_diagonal - a;
+    for (uint i = local_diagonal; i < min(local_diagonal + items_per_lane, block_count); ++i) {
+        bool take_a = b == b_length ||
+                      (a < a_length && !entry_less(window[a_length + b], window[a]));
+        uvec4 entry = take_a ? window[a++] : window[a_length + b++];
+        if (work.step == 0) merge_entries[out_begin + i] = entry;
+        else entries[out_begin + i] = entry;
+    }
+}

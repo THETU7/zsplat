@@ -105,3 +105,8 @@ if(BUILD_TESTING)
     include(GoogleTest)
     gtest_discover_tests(zsplat_tests)
 endif()
+
+option(ZSPLAT_BUILD_VIEWER "Build the Qt/Vulkan Gaussian viewer" OFF)
+if(ZSPLAT_BUILD_VIEWER)
+    add_subdirectory(src/viewer)
+endif()

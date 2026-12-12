@@ -1,0 +1,22 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+shared uint local_histogram[digits];
+
+void main() {
+    uint partition_id = linear_group();
+    if (partition_id >= work.capacity) return;
+    uint lane = radix_index();
+    local_histogram[lane] = 0;
+    barrier();
+    uint base = partition_id * partition_size;
+    for (uint i = lane; i < partition_size; i += lanes) {
+        uint digit = digit_of(load_entry(base + i));
+        atomicAdd(local_histogram[digit], 1);
+    }
+    barrier();
+    uint total = local_histogram[lane];
+    histogram[partition_histogram(lane, partition_id)] = total;
+    if (total != 0) atomicAdd(histogram[lane], total);
+}

@@ -1,0 +1,86 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "bindings.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+shared uvec2 range;
+shared uint active_pixels;
+shared Splat batch[256];
+shared uint coverage[256];
+
+uvec4 sorted_entry(uint index) {
+    return work.step == 0 ? entries[index] : merge_entries[index];
+}
+
+uint lower_bound(uint tile) {
+    uint first = 0, end = work.size;
+    while (first < end) {
+        uint middle = first + (end - first) / 2;
+        if (sorted_entry(middle).x < tile) first = middle + 1;
+        else end = middle;
+    }
+    return first;
+}
+
+// A 16-bit mask over the tile's 4x4 subtiles. An axis-aligned support bound
+// is conservative even for a rotated ellipse and can be tested once per splat.
+uint subtile_mask(Splat splat, vec2 origin) {
+    vec2 center = splat.center - origin;
+    uvec2 first = uvec2(clamp(floor((center - splat.support) / 4), vec2(0), vec2(3)));
+    uvec2 last = uvec2(clamp(floor((center + splat.support) / 4), vec2(0), vec2(3)));
+    uint columns = ((2u << last.x) - (1u << first.x)) * 0x1111u;
+    uint rows = (1u << (4u * (last.y + 1u))) - (1u << (4u * first.y));
+    return columns & rows;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uvec2 tile_origin = gl_WorkGroupID.xy * tile_size;
+    if (lane == 0) {
+        uint tile = gl_WorkGroupID.y * camera.dimensions.z + gl_WorkGroupID.x;
+        range = uvec2(lower_bound(tile), lower_bound(tile + 1));
+        uvec2 valid = min(uvec2(tile_size), camera.dimensions.xy - tile_origin);
+        active_pixels = valid.x * valid.y;
+    }
+    barrier();
+
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    bool inside = all(lessThan(pixel, camera.dimensions.xy));
+    bool active_pixel = inside;
+    uvec2 subtile = gl_LocalInvocationID.xy / 4;
+    uint pixel_mask = 1u << (subtile.y * 4 + subtile.x);
+    vec3 rgb = vec3(0);
+    float transmittance = 1;
+    for (uint first = range.x; first < range.y; first += 256) {
+        uint length = min(256, range.y - first);
+        if (lane < length) {
+            Splat splat = splats[sorted_entry(first + lane).z];
+            batch[lane] = splat;
+            coverage[lane] = subtile_mask(splat, vec2(tile_origin));
+        }
+        barrier();
+        for (uint i = 0; i < length && active_pixel; ++i) {
+            if ((coverage[i] & pixel_mask) == 0) continue;
+            vec2 d = batch[i].center - (vec2(pixel) + 0.5);
+            vec4 conic = batch[i].conic_opacity;
+            float power = -0.5 * (conic.x*d.x*d.x + conic.z*d.y*d.y) - conic.y*d.x*d.y;
+            if (!(power <= 0)) continue;
+            float opacity = conic.w * exp(power);
+            if (!(opacity >= min_alpha)) continue;
+            float alpha = min(0.99, opacity);
+            float remaining = transmittance * (1-alpha);
+            if (remaining < 0.0001) {
+                active_pixel = false;
+                atomicAdd(active_pixels, 0xffffffffu);
+                break;
+            }
+            rgb += batch[i].color.rgb * (alpha * transmittance);
+            transmittance = remaining;
+        }
+        barrier();
+        if (active_pixels == 0) break;
+    }
+    if (inside)
+        pixels[pixel.y * camera.dimensions.x + pixel.x] =
+            vec4(rgb + transmittance * camera.background.rgb, 1);
+}

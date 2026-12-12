@@ -1,0 +1,41 @@
+find_package(Vulkan REQUIRED)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+find_program(ZSPLAT_GLSLC glslc REQUIRED)
+
+set(shader_headers)
+foreach(shader project.comp sort.comp merge.comp composite.comp screen.vert screen.frag
+               lines.vert lines.frag radix/count.comp radix/scan.comp radix/scatter.comp)
+    string(REPLACE "." "_" name "${shader}")
+    string(REPLACE "/" "_" name "${name}")
+    set(shader_environment vulkan1.0)
+    if(shader MATCHES "^radix/")
+        set(shader_environment vulkan1.1)
+    endif()
+    set(input "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}")
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/${name}.h")
+    add_custom_command(OUTPUT "${output}"
+        COMMAND "${ZSPLAT_GLSLC}" --target-env=${shader_environment} -O
+                "${input}" -o "${output}.spv"
+        COMMAND "${CMAKE_COMMAND}" -DINPUT=${output}.spv -DOUTPUT=${output}
+                -DNAME=${name} -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedShader.cmake"
+        DEPENDS "${input}" shaders/bindings.glsl shaders/radix/common.glsl EmbedShader.cmake
+        VERBATIM)
+    list(APPEND shader_headers "${output}")
+endforeach()
+
+add_library(zsplat_viewer_vulkan STATIC VulkanContext.cpp GaussianRaster.cpp
+            ${shader_headers})
+target_include_directories(zsplat_viewer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
+                      PRIVATE zt::warnings)
+
+add_executable(zsplat_viewer Main.cpp Viewport.cpp)
+target_link_libraries(zsplat_viewer PRIVATE zsplat_viewer_vulkan Qt6::Widgets zt::warnings)
+
+add_executable(zsplat_viewer_check Check.cpp)
+target_link_libraries(zsplat_viewer_check PRIVATE zsplat_viewer_vulkan zt::warnings)
+set_target_properties(zsplat_viewer zsplat_viewer_check PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+if(BUILD_CUDA_MODULE)
+    target_compile_definitions(zsplat_viewer_check PRIVATE ZSPLAT_VIEWER_CHECK_CUDA)
+endif()

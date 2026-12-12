@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+void main() {
+    uint digit = gl_WorkGroupID.x;
+    uint lane = radix_index();
+    uint carry = 0;
+    for (uint first = 0; first < work.capacity; first += lanes) {
+        uint partition_id = first + lane;
+        uint offset = partition_histogram(digit, partition_id);
+        uint value = partition_id < work.capacity ? histogram[offset] : 0;
+        uint total;
+        uint prefix = workgroup_exclusive(value, total);
+        if (partition_id < work.capacity) histogram[offset] = carry + prefix;
+        carry += total;
+    }
+    if (digit == 0) {
+        uint value = histogram[lane];
+        uint total;
+        uint prefix = workgroup_exclusive(value, total);
+        histogram[lane] = prefix;
+    }
+}

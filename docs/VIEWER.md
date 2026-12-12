@@ -5,7 +5,9 @@
 提交。高斯投影、排序、合成和显示都在 GPU 上完成。
 
 三维实现参考 LichtFeld-Studio 的 Vulkan 视口、VkSplat 和 CUDA/Vulkan 交接
-机制。zsplat 独立实现查看器代码与着色器，沿用仓库的 [MIT 许可证](../LICENSE)。
+机制。视口、投影、分桶和合成着色器在 zsplat 中实现。基数排序着色器改编自
+VkSplat 附带的 [MIT 实现](../src/viewer/shaders/radix/LICENSE)，遵循仓库的
+[MIT 许可证](../LICENSE)。
 建议提供默认关闭的 `ZSPLAT_BUILD_VIEWER` 构建选项，启用后才查找 Qt 和
 Vulkan。静态浏览使用 Vulkan。实时训练接入还需要 zsplat 的 CUDA 后端。
 
@@ -50,6 +52,20 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | 2. CUDA/Vulkan 模型交接 | 在目标 NVIDIA GPU 上用最小示例验证同设备匹配、双向同步、繁忙时跳过更新、缓冲区扩容和关闭时的资源回收。 |
 | 3. 实时训练与结果浏览 | 从训练迭代边界发布模型和指标，验证拖动相机和增密时持续显示，训练结束后保留视角并显示最终模型，重启后可打开导出的 PLY。 |
 
+静态查看器的构建与操作见 [README](../README.md#静态模型查看器)。
+第一阶段使用 16×16 tile。投影工作组按透明度确定椭圆覆盖范围，沿 tile 条带
+裁剪后批量分配实例。支持 32 线程子组的设备使用 GPU 基数排序处理较大的列表，
+其余情况使用块内双调排序和块间归并。两条路径均按 tile、深度和高斯输入索引排序。
+合成内核使用 4×4 像素子块遮罩，从近到远混合，整个 tile 达到透过率阈值时停止。
+图形管线直接读取合成结果并叠加坐标轴和相机视锥。每次重绘只回读一个实例计数
+用于确定排序规模。模型和像素保留在 Vulkan 缓冲区中，容量受设备约束。
+
+相机移动和窗口尺寸变化触发的重绘均从完整模型开始，按当前视角裁剪不可见高斯。
+
+`zsplat_viewer_check` 使用偏心主点、球谐颜色和同深度高斯做固定像素检查。
+`--cuda` 将 Vulkan 合成后的 Float32 RGB 与 CUDA 前向比较，输出最大绝对误差
+和 RMSE。该校验在图形显示和引导线叠加之前取样。
+
 用同一 COLMAP 场景和训练配置比较启用预览前后的训练步速，记录视口帧率、模型
 发布到可见的延迟以及峰值显存。根据实测决定是否进一步采用训练张量直接借用。
 
@@ -58,6 +74,9 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 参考 LichtFeld-Studio 提交 `405ef3e4b` 的
 [Vulkan 视口设计](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/docs/development/vulkan-viewer-migration.md)、
 [VkSplat 渲染器](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/visualizer/rendering/vksplat_viewport_renderer.cpp)、
+[tile 着色器](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/rendering/rasterizer/vulkan/shader/src/slang/tile_shader.slang)、
+[合成着色器](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/rendering/rasterizer/vulkan/shader/src/slang/alphablend_shader.slang)、
+[基数排序着色器](https://github.com/MrNeRF/LichtFeld-Studio/tree/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/rendering/rasterizer/vulkan/shader/src/radix_sort)、
 [模型输入布局](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/visualizer/rendering/vksplat_input_packer.hpp)
 和
 [训练端读写同步](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/trainer.cpp#L3691)。

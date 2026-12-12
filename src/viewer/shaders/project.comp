@@ -1,0 +1,198 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ZSPLAT_LINEAR_DISPATCH
+#include "bindings.glsl"
+
+layout(local_size_x = 128) in;
+const float support_padding = 0.25;
+
+struct Footprint {
+    uvec2 first;
+    uvec2 end;
+    vec2 center;
+    vec2 extent;
+    float correlation;
+    bool scan_columns;
+    bool strip_cull;
+};
+
+// Clip the opacity ellipse to one tile strip. In normalized ellipse
+// coordinates, the left/right extrema occur at y = -correlation/+correlation.
+uvec2 ellipse_span(Footprint footprint, uint strip) {
+    if (!footprint.strip_cull)
+        return uvec2(footprint.first.x, footprint.end.x);
+    float y = float(strip * tile_size) - footprint.center.y;
+    vec2 limits = vec2(y, y + tile_size) / footprint.extent.y;
+    vec2 samples = clamp(vec2(-footprint.correlation, footprint.correlation),
+                         vec2(limits.x), vec2(limits.y));
+    float variance = 1 - footprint.correlation * footprint.correlation;
+    vec2 bounds = footprint.correlation * samples +
+                  vec2(-1, 1) * sqrt(max(vec2(0), variance * (1 - samples * samples)));
+    bounds = bounds * footprint.extent.x + footprint.center.x +
+             vec2(-support_padding, support_padding);
+    vec2 tiles = vec2(floor(bounds.x / tile_size), ceil(bounds.y / tile_size));
+    return uvec2(clamp(tiles, float(footprint.first.x), float(footprint.end.x)));
+}
+
+vec3 model_rgb(uint offset) {
+    return vec3(raw[offset], raw[offset + 1], raw[offset + 2]);
+}
+
+vec3 spherical_color(uint base, vec3 direction) {
+    float x = direction.x, y = direction.y, z = direction.z;
+    float xx = x*x, yy = y*y, zz = z*z;
+    float basis[16] = float[16](
+        0.28209479177387814,
+        -0.4886025119029199*y, 0.4886025119029199*z, -0.4886025119029199*x,
+        1.0925484305920792*x*y, -1.0925484305920792*y*z,
+        0.31539156525252005*(2*zz-xx-yy), -1.0925484305920792*x*z,
+        0.5462742152960396*(xx-yy),
+        -0.5900435899266435*y*(3*xx-yy), 2.89061144264055*x*y*z,
+        -0.4570457994644658*y*(4*zz-xx-yy),
+        0.3731763325901154*z*(2*zz-3*xx-3*yy),
+        -0.4570457994644658*x*(4*zz-xx-yy), 1.445305721320277*z*(xx-yy),
+        -0.5900435899266435*x*(xx-3*yy));
+    vec3 rgb = vec3(0);
+    for (uint k = 0; k < work.width; ++k)
+        rgb += basis[k] * model_rgb(base + 3*k);
+    return max(rgb + 0.5, 0);
+}
+
+mat3 rotation(vec4 q) {
+    float w = q.x, x = q.y, y = q.z, z = q.w;
+    return mat3(
+        1-2*(y*y+z*z), 2*(x*y+w*z),   2*(x*z-w*y),
+        2*(x*y-w*z),   1-2*(x*x+z*z), 2*(y*z+w*x),
+        2*(x*z+w*y),   2*(y*z-w*x),   1-2*(x*x+y*y));
+}
+
+bool project(uint id, out Splat splat, out Footprint footprint,
+             out uint depth) {
+    if (id >= work.size) return false;
+    uint base = id * (11 + 3 * work.width);
+    float opacity = 1 / (1 + exp(-raw[base+10]));
+    if (!(opacity >= min_alpha)) return false;
+    vec3 world = model_rgb(base);
+    vec3 p = camera_point(world);
+    if (!(p.z > 0.2) || isinf(p.z)) return false;
+    vec2 focal = camera.intrinsics.xy;
+    vec2 center = focal * p.xy / p.z + camera.intrinsics.zw;
+    if (any(isnan(center)) || any(isinf(center))) return false;
+
+    vec4 q = vec4(raw[base+6], raw[base+7], raw[base+8], raw[base+9]);
+    float norm = length(q);
+    if (!(norm > 0) || isinf(norm)) return false;
+    mat3 view = transpose(mat3(camera.row0.xyz, camera.row1.xyz, camera.row2.xyz));
+    mat3 rotated = view * rotation(q / norm);
+    vec3 scale = exp(model_rgb(base+3)) * camera.background.w;
+    mat3 transform = mat3(rotated[0]*scale.x, rotated[1]*scale.y, rotated[2]*scale.z);
+
+    vec2 limits = 1.3 * vec2(camera.dimensions.xy) / (2 * focal);
+    vec2 ratio = clamp(p.xy / p.z, -limits, limits);
+    vec2 slope = focal / p.z;
+    vec3 dx = vec3(slope.x, 0, -slope.x*ratio.x) * transform;
+    vec3 dy = vec3(0, slope.y, -slope.y*ratio.y) * transform;
+    float xx = dot(dx, dx) + 0.3, xy = dot(dx, dy), yy = dot(dy, dy) + 0.3;
+    float det = xx*yy - xy*xy;
+    if (!(det > 0) || isinf(det)) return false;
+    float mid = (xx + yy) * 0.5;
+    float radius = ceil(3 * sqrt(mid + sqrt(max(0.1, mid*mid - det))));
+    if (!(radius > 0 && radius < 2147483648.0)) return false;
+    vec3 conic = vec3(yy, -xy, xx) / det;
+    // Derive the support from the actual conic used by the blend. Keep
+    // the CUDA radius rectangle as the outer bound. Near singular conics
+    // retain that whole rectangle to avoid cancellation at the boundary.
+    float product = conic.x * conic.z;
+    float inverse_det = product - conic.y * conic.y;
+    bool tight = inverse_det > 0.001 * product && !isinf(product);
+    vec2 extent = vec2(1e30);
+    if (tight) {
+        float limit = 2 * log(opacity / min_alpha) + 0.02;
+        extent = sqrt((limit / inverse_det) * conic.zx);
+        tight = !any(isinf(extent)) && !any(isnan(extent)) &&
+                all(greaterThan(extent, vec2(0)));
+        if (!tight) extent = vec2(1e30);
+    }
+    vec2 bound = min(vec2(radius), extent + support_padding);
+    vec2 grid = vec2(camera.dimensions.zw);
+    uvec2 first = uvec2(clamp(floor((center-bound)/float(tile_size)), vec2(0), grid));
+    uvec2 end = uvec2(clamp(ceil((center+bound)/float(tile_size)), vec2(0), grid));
+    uvec2 tiles = end - first;
+    if (any(equal(tiles, uvec2(0)))) return false;
+    bool columns = tiles.x < tiles.y;
+    bool strip_cull = tight && tiles.x * tiles.y > 4u;
+    float correlation = strip_cull ? -conic.y / sqrt(product) : 0;
+    footprint = columns ? Footprint(first.yx, end.yx, center.yx, extent.yx,
+                                    correlation, true, strip_cull)
+                        : Footprint(first, end, center, extent,
+                                    correlation, false, strip_cull);
+    depth = floatBitsToUint(p.z);
+
+    vec3 direction = world - camera.eye.xyz;
+    float distance = length(direction);
+    direction = distance > 0 ? direction / distance : vec3(0);
+    splat.center = center;
+    splat.support = extent + support_padding;
+    splat.conic_opacity = vec4(conic, opacity);
+    splat.color = vec4(spherical_color(base+11, direction), 0);
+    return true;
+}
+
+shared uint group_count;
+shared uint group_base;
+
+uint reserve_entries(uint size) {
+    // Saturate at capacity+1, so a retry can grow the buffer without any
+    // reservation wrapping around and overwriting existing instances.
+    uint slot = atomicAdd(count, 0);
+    while (slot <= work.capacity) {
+        uint next = size > work.capacity-slot ? work.capacity+1 : slot+size;
+        uint previous = atomicCompSwap(count, slot, next);
+        if (previous == slot) return next > work.capacity ? next : slot;
+        slot = previous;
+    }
+    return slot;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint id = linear_group() * gl_WorkGroupSize.x + lane;
+    if (lane == 0) group_count = 0;
+    barrier();
+
+    Splat splat;
+    Footprint footprint;
+    uint depth;
+    bool visible = project(id, splat, footprint, depth);
+    uint touched = 0;
+    if (visible) {
+        if (footprint.strip_cull) {
+            for (uint y = footprint.first.y; y < footprint.end.y; ++y) {
+                uvec2 span = ellipse_span(footprint, y);
+                touched += span.y - span.x;
+            }
+        } else {
+            uvec2 tiles = footprint.end - footprint.first;
+            touched = tiles.x * tiles.y;
+        }
+    }
+    uint offset = 0;
+    if (touched != 0)
+        offset = atomicAdd(group_count, touched);
+    barrier();
+
+    if (lane == 0 && group_count != 0)
+        group_base = reserve_entries(group_count);
+    barrier();
+
+    if (touched == 0 || group_base > work.capacity) return;
+    splats[id] = splat;
+    uint slot = group_base + offset;
+    for (uint y = footprint.first.y; y < footprint.end.y; ++y) {
+        uvec2 span = ellipse_span(footprint, y);
+        for (uint x = span.x; x < span.y; ++x) {
+            uvec2 tile = footprint.scan_columns ? uvec2(y, x) : uvec2(x, y);
+            entries[slot++] = uvec4(tile.y * camera.dimensions.z + tile.x, depth, id, 0);
+        }
+    }
+}
