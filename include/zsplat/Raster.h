@@ -10,13 +10,15 @@
 
 namespace zsplat {
 
-// Per-render knobs. Defaults mirror the reference implementation's standard
-// training configuration.
+// Per-render options. Tile coverage defaults to tight culling.
 struct RenderOptions {
     // Multiplies exp(log_scales) before the covariance is built.
     float scale_modifier = 1.0F;
     // Background RGB weighted by the remaining transmittance.
     std::array<float, 3> background = {0.0F, 0.0F, 0.0F};
+    // Cull tiles below the blend alpha threshold within the reference
+    // rectangle. Visibility radii and depth ordering stay the same.
+    bool tight_tile_culling = true;
 };
 
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the
@@ -77,7 +79,9 @@ struct RenderContext {
     zt::Tensor
         clamped;       // [N, 3] Bool: color channel was clamped in the forward
     zt::Tensor radii;  // [N] Int32 screen extent in pixels; 0 when culled
-    zt::Tensor tiles_touched;  // [N] Int64 number of instances of each Gaussian
+    // [N] Int64 instance count. Tight culling may set it to zero with a
+    // positive visibility radius.
+    zt::Tensor tiles_touched;
 
     zt::Tensor point_offsets;  // [N] Int64 inclusive sum of tiles_touched
     zt::Tensor point_list;  // [M] Int32 Gaussian IDs, sorted by tile and depth
@@ -111,8 +115,8 @@ private:
 // projection of the centers, the world covariance built from the raw
 // scale/rotation activations, the EWA screen covariance with the 0.3
 // low-pass dilation and its inverse (conic), the 3-sigma screen radius with
-// tile-rectangle culling, and the spherical-harmonics color for the view
-// direction (clamped at 0, with the clamp flags recorded for the backward).
+// optional tight tile culling, and the spherical-harmonics color for the
+// view direction (clamped at 0, with flags recorded for the backward).
 //
 // Inputs stay untouched; non-contiguous cloud tensors are copied contiguous
 // for the kernel. Context tensors are freshly allocated on the cloud's

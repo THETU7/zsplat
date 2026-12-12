@@ -459,9 +459,11 @@ TEST(RasterRender, BinsVisibleGaussiansAndSortsByTileThenDepth) {
     append_splat(spec, {0.0F, 0.0F, 0.2F}, 0.05F, {0, 0, 1});
     // ID 3 projects to x=13.6 with radius 3, so its rectangle reaches tile 1.
     append_splat(spec, {1.275F, 0.0F, 4.0F}, 0.14F, {0, 0, 1});
+    zsplat::RenderOptions options;
+    options.tight_tile_culling = false;
     zsplat::RenderContext context;
     zt::Tensor image;
-    zsplat::render(make_cloud(spec), camera, {}, context, image);
+    zsplat::render(make_cloud(spec), camera, options, context, image);
     EXPECT_EQ(context.tile_grid_x, 3);
     EXPECT_EQ(context.tile_grid_y, 2);
     const zt::Tensor counts = context.tiles_touched.cpu();
@@ -533,11 +535,13 @@ TEST(RasterRender, AppliesAlphaThresholdsAndRecordsLastBlendedPosition) {
     append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
     append_splat(spec, {0, 0, 3}, 0.125F, {0, 1, 0});
     append_splat(spec, {0, 0, 4}, 0.125F, {0, 0, 1});
+    zsplat::RenderOptions options;
+    options.tight_tile_culling = false;
     zsplat::RenderContext context;
     zt::Tensor image;
     zsplat::render(make_cloud(spec, {-10.0F, 10.0F, std::log(49.0F), 10.0F}),
                    camera,
-                   {},
+                   options,
                    context,
                    image);
     const zt::Tensor host_image = image.cpu();
@@ -613,10 +617,83 @@ TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
     }
 }
 
+TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
+    constexpr int width = 141;
+    constexpr int height = 119;
+    const zsplat::PinholeCamera camera(
+        {width, height, 105.0F, 95.0F, 70.5F, 57.5F}, {});
+    // Two elongated equal-depth ellipses exercise both scan directions.
+    // A third clips the image edge, and the fourth is below the alpha cutoff.
+    const CloudSpec spec{
+        {0, 0, 2, 0, 0, 2, -1.1F, 0.6F, 2.3F, 0, 0, 1},
+        {0, -2.5F, -3, -2.6F, 0, -3, -0.3F, -2.7F, -3, -1, -1, -1},
+        {1, 0, 0, 0.2F, 1, 0, 0, -0.2F, 1, 0, 0, 0.45F, 1, 0, 0, 0},
+        {1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1},
+        std::vector<float>(36, 0.08F),
+        1};
+    const auto cloud = make_cloud(spec, {3.5F, 2.5F, 0.0F, -10.0F});
+    zsplat::RenderOptions options;
+    options.background = {0.1F, 0.25F, 0.4F};
+    zsplat::RenderContext reference;
+    zsplat::RenderContext tight;
+    zt::Tensor reference_image;
+    zt::Tensor tight_image;
+    auto reference_options = options;
+    reference_options.tight_tile_culling = false;
+    zsplat::render(
+        cloud, camera, reference_options, reference, reference_image);
+    zsplat::render(cloud, camera, options, tight, tight_image);
+    EXPECT_LT(tight.point_list.numel(), reference.point_list.numel());
+    EXPECT_GT(tight.point_list.numel(), 0);
+    EXPECT_EQ(tight.tiles_touched.cpu().data_ptr<int64_t>()[3], 0);
+    EXPECT_EQ(elem_i(tight.radii, 3), elem_i(reference.radii, 3));
+
+    const auto compare = [](const zt::Tensor& reference_tensor,
+                            const zt::Tensor& tight_tensor,
+                            float tolerance) {
+        const auto expected = reference_tensor.cpu();
+        const auto actual = tight_tensor.cpu();
+        ASSERT_EQ(expected.numel(), actual.numel());
+        for (int64_t i = 0; i < expected.numel(); ++i) {
+            const float value = expected.data_ptr<float>()[i];
+            ASSERT_NEAR(value,
+                        actual.data_ptr<float>()[i],
+                        tolerance * (1.0F + std::abs(value)))
+                << i;
+        }
+    };
+    compare(reference_image, tight_image, 0);
+    compare(reference.final_T, tight.final_T, 0);
+
+    // Seed pixels in distinct tiles to exercise replay without summing
+    // thousands of near-cancelling atomic contributions.
+    std::vector<float> pixel_grad(3 * width * height);
+    for (int y = 7; y < height; y += 19) {
+        for (int x = 3; x < width; x += 17) {
+            pixel_grad[y * width + x] = 0.25F;
+            pixel_grad[width * height + y * width + x] = 0.5F;
+        }
+    }
+    const auto upstream = to_cuda(pixel_grad, {3, height, width});
+    zsplat::RenderGradients expected;
+    zsplat::RenderGradients actual;
+    zsplat::raster_backward(reference, upstream, expected);
+    zsplat::raster_backward(tight, upstream, actual);
+    constexpr float tolerance = 1e-4F;
+    compare(expected.means, actual.means, tolerance);
+    compare(expected.log_scales, actual.log_scales, tolerance);
+    compare(expected.rotations, actual.rotations, tolerance);
+    compare(expected.opacity_logits, actual.opacity_logits, tolerance);
+    compare(expected.sh_dc, actual.sh_dc, tolerance);
+    compare(expected.sh_rest, actual.sh_rest, tolerance);
+    compare(expected.means2D, actual.means2D, tolerance);
+}
+
 TEST(RasterBackward, ReplaysOcclusionAndBackgroundAcrossSkippedInstances) {
     const zsplat::PinholeCamera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
     zsplat::RenderOptions options;
+    options.tight_tile_culling = false;
     options.background = {0.2F, 0.4F, 0.8F};
     CloudSpec spec{};
     append_splat(spec, {0, 0, 1}, 0.125F, {1, -0.5F, 0});

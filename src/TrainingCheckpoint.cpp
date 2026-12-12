@@ -13,7 +13,8 @@
 namespace zsplat {
 namespace {
 
-constexpr std::array<char, 8> kMagic{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '1'};
+constexpr std::array<char, 8> kMagicV1{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '1'};
+constexpr std::array<char, 8> kMagicV2{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '2'};
 
 template<typename T>
 void write_value(std::ostream& stream, const T& value) {
@@ -107,13 +108,17 @@ void Trainer::save_checkpoint(const std::string& path) const {
     const CheckpointStaging staging(path);
     std::ofstream stream(staging.path(), std::ios::binary);
     ZT_CHECK(stream.good(), "could not open checkpoint {} for writing", path);
-    write_value(stream, kMagic);
+    const bool tight_tile_culling = options_.render.tight_tile_culling;
+    write_value(stream, tight_tile_culling ? kMagicV2 : kMagicV1);
     write_value(stream, state_.iteration);
     write_value(stream, static_cast<int32_t>(max_sh_degree_));
     write_value(stream, static_cast<int32_t>(state_.active_sh_degree));
     write_value(stream, state_.parameters[0].size(0));
     visit_options(options_,
                   [&](const auto& value) { write_value(stream, value); });
+    if (tight_tile_culling) {
+        write_value(stream, static_cast<uint8_t>(tight_tile_culling));
+    }
     for (const auto* group :
          {&state_.parameters, &state_.first, &state_.second}) {
         for (const auto& tensor : *group) {
@@ -136,9 +141,10 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     const auto file_length = stream.tellg();
     stream.seekg(0);
 
-    std::array<char, kMagic.size()> magic{};
+    std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
-    ZT_CHECK(magic == kMagic, "unsupported training checkpoint format");
+    ZT_CHECK(magic == kMagicV1 || magic == kMagicV2,
+             "unsupported training checkpoint format");
     State state;
     int32_t max_degree = 0;
     int32_t active_degree = 0;
@@ -155,6 +161,16 @@ Trainer Trainer::load_checkpoint(const std::string& path,
 
     TrainingOptions options;
     visit_options(options, [&](auto& value) { read_value(stream, value); });
+
+    if (magic == kMagicV2) {
+        uint8_t tight_tile_culling = 0;
+        read_value(stream, tight_tile_culling);
+        ZT_CHECK(tight_tile_culling <= 1,
+                 "invalid tile culling option in training checkpoint");
+        options.render.tight_tile_culling = tight_tile_culling != 0;
+    } else {
+        options.render.tight_tile_culling = false;
+    }
 
     const auto higher = sh_rest_count(max_degree);
     const std::array<std::vector<int64_t>, 6> shapes{{{rows, 3},

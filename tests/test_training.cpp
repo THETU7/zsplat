@@ -80,6 +80,7 @@ TEST_F(TrainingTest, PhotometricGradientMatchesFiniteDifferences) {
 TEST_F(TrainingTest, CheckpointRestoresInitialCloudAndRejectsTruncation) {
     const zt::Device cpu(zt::kCPU);
     zsplat::TrainingOptions options;
+    options.render.tight_tile_culling = false;
     options.sh_interval = 0;
     options.seed = 43;
     const auto initial = test_cloud(cpu, 2);
@@ -87,6 +88,7 @@ TEST_F(TrainingTest, CheckpointRestoresInitialCloudAndRejectsTruncation) {
     trainer.save_checkpoint(path_.string());
     trainer.save_checkpoint(path_.string());
     const auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_FALSE(restored.options().render.tight_tile_culling);
     EXPECT_EQ(restored.iteration(), 0U);
     EXPECT_EQ(restored.active_sh_degree(), 2);
     EXPECT_EQ(restored.sample_view(27), trainer.sample_view(27));
@@ -167,6 +169,7 @@ TEST_F(TrainingTest, ResumeMatchesContinuousTrainingAfterDensityChanges) {
     EXPECT_EQ(trainer.active_sh_degree(), 1);
     trainer.save_checkpoint(path_.string());
     auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    EXPECT_TRUE(restored.options().render.tight_tile_culling);
     EXPECT_EQ(restored.active_sh_degree(), trainer.active_sh_degree());
     EXPECT_EQ(restored.sample_view(19), trainer.sample_view(19));
     const auto continuous = trainer.step(camera, target);

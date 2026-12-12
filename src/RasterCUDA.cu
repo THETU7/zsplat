@@ -43,8 +43,9 @@ struct TileRect {
     int y_end;
 };
 
-__device__ int clamp_tile(float tile, int extent) {
-    return static_cast<int>(fminf(static_cast<float>(extent), fmaxf(0, tile)));
+__device__ int clamp_tile(float tile, int begin, int end) {
+    return static_cast<int>(
+        fminf(static_cast<float>(end), fmaxf(static_cast<float>(begin), tile)));
 }
 
 __device__ TileRect tile_rect(float2 center,
@@ -52,11 +53,125 @@ __device__ TileRect tile_rect(float2 center,
                               int grid_x,
                               int grid_y) {
     return {
-        clamp_tile(floorf((center.x - radius) / kTileSize), grid_x),
-        clamp_tile(floorf((center.y - radius) / kTileSize), grid_y),
-        clamp_tile(ceilf((center.x + radius) / kTileSize), grid_x),
-        clamp_tile(ceilf((center.y + radius) / kTileSize), grid_y),
+        clamp_tile(floorf((center.x - radius) / kTileSize), 0, grid_x),
+        clamp_tile(floorf((center.y - radius) / kTileSize), 0, grid_y),
+        clamp_tile(ceilf((center.x + radius) / kTileSize), 0, grid_x),
+        clamp_tile(ceilf((center.y + radius) / kTileSize), 0, grid_y),
     };
+}
+
+constexpr float kSupportPadding = 0.25F;
+
+struct TileFootprint {
+    TileRect bounds;
+    float2 center;
+    float2 extent;
+    float correlation;
+    bool scan_columns;
+    bool clip_strips;
+};
+
+__device__ int rect_area(TileRect bounds) {
+    return (bounds.x_end - bounds.x_begin) * (bounds.y_end - bounds.y_begin);
+}
+
+// Use the same footprint and span in preprocessing and instance emission.
+__device__ TileFootprint tile_footprint(TileRect reference,
+                                        float2 center,
+                                        float4 conic) {
+    TileFootprint footprint{reference, center, {}, 0.0F, false, false};
+    if (!(conic.w >= kMinAlpha)) {
+        footprint.bounds = {};
+        return footprint;
+    }
+    if (rect_area(reference) == 1) {
+        return footprint;
+    }
+    const float product = conic.x * conic.z;
+    const float det = product - conic.y * conic.y;
+    if (!(det > 0.001F * product) || !isfinite(product)) {
+        return footprint;
+    }
+    // alpha >= 1/255 implies delta^T conic delta <= 2 log(opacity / min).
+    // Pad the ellipse for rounding, and fall back to the original rectangle
+    // when the conic is ill-conditioned or pixel-coordinate ULPs are large.
+    const float limit = 2.0F * logf(conic.w / kMinAlpha) + 0.02F;
+    const float ex = sqrtf(limit * (conic.z / det));
+    const float ey = sqrtf(limit * (conic.x / det));
+    constexpr float coordinate_limit = 0x1p19F;
+    if (!(ex > 0.0F && ey > 0.0F && fabsf(center.x) + ex < coordinate_limit &&
+          fabsf(center.y) + ey < coordinate_limit)) {
+        return footprint;
+    }
+    TileRect bounds{
+        clamp_tile(floorf((center.x - ex - kSupportPadding) / kTileSize),
+                   reference.x_begin,
+                   reference.x_end),
+        clamp_tile(floorf((center.y - ey - kSupportPadding) / kTileSize),
+                   reference.y_begin,
+                   reference.y_end),
+        clamp_tile(ceilf((center.x + ex + kSupportPadding) / kTileSize),
+                   reference.x_begin,
+                   reference.x_end),
+        clamp_tile(ceilf((center.y + ey + kSupportPadding) / kTileSize),
+                   reference.y_begin,
+                   reference.y_end),
+    };
+    const int cols = bounds.x_end - bounds.x_begin;
+    const int rows = bounds.y_end - bounds.y_begin;
+    footprint.clip_strips = cols * rows > 4;
+    footprint.scan_columns = footprint.clip_strips && cols < rows;
+    footprint.correlation =
+        footprint.clip_strips ? -conic.y / sqrtf(product) : 0.0F;
+    footprint.extent = make_float2(ex, ey);
+    if (footprint.scan_columns) {
+        bounds = {bounds.y_begin, bounds.x_begin, bounds.y_end, bounds.x_end};
+        footprint.center = make_float2(center.y, center.x);
+        footprint.extent = make_float2(ey, ex);
+    }
+    footprint.bounds = bounds;
+    return footprint;
+}
+
+__device__ int2 ellipse_span(const TileFootprint& footprint, int strip) {
+    const TileRect bounds = footprint.bounds;
+    if (!footprint.clip_strips) {
+        return make_int2(bounds.x_begin, bounds.x_end);
+    }
+    // The cross-axis extrema occur at normalized strip positions +/- rho.
+    // If an extremum lies outside the strip, the closest strip edge wins.
+    const float origin =
+        static_cast<float>(strip * kTileSize) - footprint.center.y;
+    const float lo = (origin - kSupportPadding) / footprint.extent.y;
+    const float hi =
+        (origin + kTileSize + kSupportPadding) / footprint.extent.y;
+    const float rho = footprint.correlation;
+    const float left = fminf(hi, fmaxf(lo, -rho));
+    const float right = fminf(hi, fmaxf(lo, rho));
+    const float variance = 1.0F - rho * rho;
+    const float x0 =
+        rho * left - sqrtf(fmaxf(0.0F, variance * (1.0F - left * left)));
+    const float x1 =
+        rho * right + sqrtf(fmaxf(0.0F, variance * (1.0F - right * right)));
+    const float begin =
+        footprint.center.x + footprint.extent.x * x0 - kSupportPadding;
+    const float end =
+        footprint.center.x + footprint.extent.x * x1 + kSupportPadding;
+    return make_int2(
+        clamp_tile(floorf(begin / kTileSize), bounds.x_begin, bounds.x_end),
+        clamp_tile(ceilf(end / kTileSize), bounds.x_begin, bounds.x_end));
+}
+
+__device__ int count_tiles(const TileFootprint& footprint) {
+    if (!footprint.clip_strips) {
+        return rect_area(footprint.bounds);
+    }
+    int count = 0;
+    for (int y = footprint.bounds.y_begin; y < footprint.bounds.y_end; ++y) {
+        const int2 span = ellipse_span(footprint, y);
+        count += span.y - span.x;
+    }
+    return count;
 }
 
 // Camera-side kernel inputs, passed BY VALUE: kernel parameters are copied
@@ -251,6 +366,7 @@ __global__ void preprocess_kernel(int num,
                                   int degree,
                                   int rest_width,
                                   float scale_modifier,
+                                  bool tight_tile_culling,
                                   CameraArgs cam,
                                   const float* __restrict__ means,
                                   const float* __restrict__ log_scales,
@@ -381,8 +497,7 @@ __global__ void preprocess_kernel(int num,
     // rectangle culls the Gaussian.
     const float2 center = make_float2(u, v);
     const TileRect rect = tile_rect(center, radius, cam.grid_x, cam.grid_y);
-    const int tile_count =
-        (rect.x_end - rect.x_begin) * (rect.y_end - rect.y_begin);
+    const int tile_count = rect_area(rect);
     if (tile_count == 0) {
         return;
     }
@@ -421,13 +536,17 @@ __global__ void preprocess_kernel(int num,
     out_conic[3 * idx + 2] = conic.z;
     out_conic_opacity[idx] = conic;
     out_radii[idx] = radius;
-    out_tiles_touched[idx] = tile_count;
+    out_tiles_touched[idx] =
+        tight_tile_culling ? count_tiles(tile_footprint(rect, center, conic))
+                           : tile_count;
 }
 
 __global__ void emit_instances(int count,
                                int grid_x,
                                int grid_y,
+                               bool tight_tile_culling,
                                const float2* centers,
+                               const float4* conic_opacity,
                                const float* depths,
                                const int* radii,
                                const int64_t* offsets,
@@ -438,11 +557,23 @@ __global__ void emit_instances(int count,
         return;
     }
 
-    const TileRect rect = tile_rect(centers[idx], radii[idx], grid_x, grid_y);
     int64_t offset = idx == 0 ? 0 : offsets[idx - 1];
+    if (offset == offsets[idx]) {
+        return;
+    }
+    const float2 center = centers[idx];
+    const TileRect rect = tile_rect(center, radii[idx], grid_x, grid_y);
+    const TileFootprint footprint =
+        tight_tile_culling
+            ? tile_footprint(rect, center, conic_opacity[idx])
+            : TileFootprint{rect, center, {}, 0.0F, false, false};
     const uint32_t depth_bits = __float_as_uint(depths[idx]);
-    for (int y = rect.y_begin; y < rect.y_end; ++y) {
-        for (int x = rect.x_begin; x < rect.x_end; ++x) {
+    for (int strip = footprint.bounds.y_begin; strip < footprint.bounds.y_end;
+         ++strip) {
+        const int2 span = ellipse_span(footprint, strip);
+        for (int cross = span.x; cross < span.y; ++cross) {
+            const int x = footprint.scan_columns ? strip : cross;
+            const int y = footprint.scan_columns ? cross : strip;
             const uint64_t tile = y * grid_x + x;
             keys[offset] = (tile << 32) | depth_bits;
             points[offset] = idx;
@@ -921,6 +1052,7 @@ void launch_preprocess(const zt::Tensor& means,
         context.sh_degree,
         static_cast<int>(sh_rest.size(1)),
         context.options.scale_modifier,
+        context.options.tight_tile_culling,
         cam,
         static_cast<const float*>(means.data_ptr()),
         static_cast<const float*>(log_scales.data_ptr()),
@@ -975,7 +1107,9 @@ void bin_and_sort(RenderContext& context) {
         count,
         static_cast<int>(context.tile_grid_x),
         static_cast<int>(context.tile_grid_y),
+        context.options.tight_tile_culling,
         static_cast<const float2*>(context.means2D.data_ptr()),
+        static_cast<const float4*>(context.conic_opacity.data_ptr()),
         context.depths.data_ptr<float>(),
         context.radii.data_ptr<int>(),
         context.point_offsets.data_ptr<int64_t>(),
