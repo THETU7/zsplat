@@ -53,6 +53,17 @@ ctest --test-dir build --output-on-failure
 ./build/zsplat_ply_check /path/to/model.ply
 ```
 
+`zsplat_render_check` 从 COLMAP 稀疏点初始化高斯，在 CUDA 上渲染指定图像。
+省略图像 ID 时选择 ID 最小的注册图像。示例将结果写到当前目录的
+`render_<image_id>.ppm`，并打印 tile 实例数和包含图像回读的耗时。
+
+```sh
+cmake -S . -B build-cuda -DCMAKE_CXX_COMPILER=clang++ -DBUILD_CUDA_MODULE=ON
+cmake --build build-cuda --parallel 4
+ctest --test-dir build-cuda --output-on-failure
+./build-cuda/zsplat_render_check bicycle 1
+```
+
 ## 与 ztensor 联调
 
 默认构建使用父仓库锁定的 `third_party/ztensor` 提交。要立即测试相邻工作区中的

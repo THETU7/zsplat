@@ -15,7 +15,7 @@ namespace zsplat {
 struct RenderOptions {
     // Multiplies exp(log_scales) before the covariance is built.
     float scale_modifier = 1.0F;
-    // Background RGB added wherever transmittance is left over (stage 4.3).
+    // Background RGB weighted by the remaining transmittance.
     std::array<float, 3> background = {0.0F, 0.0F, 0.0F};
 };
 
@@ -38,10 +38,9 @@ struct RenderCamera {
     std::array<float, 3> center = {0.0F, 0.0F, 0.0F};
 };
 
-// Intermediates of one forward pass, kept for the explicit backward. Stage
-// 4.1 fills the per-Gaussian outputs below; later stages append the binning
-// and per-pixel state. Written by raster_preprocess; readers should treat the
-// tensors as immutable.
+// Intermediates of one forward pass, kept for the explicit backward.
+// raster_preprocess fills only the camera/options and per-Gaussian state.
+// Readers should treat the tensors as immutable.
 //
 // Culled Gaussians (behind the near plane, degenerate screen covariance or
 // empty tile rectangle) keep radii == 0 with all other outputs zero.
@@ -49,6 +48,7 @@ struct RenderContext {
     int64_t size = 0;  // number of Gaussians, == cloud.size()
     int sh_degree = 0;
     RenderCamera camera;
+    RenderOptions options;
     int64_t tile_grid_x = 0;  // 16-pixel tile grid covering the image
     int64_t tile_grid_y = 0;
 
@@ -60,10 +60,21 @@ struct RenderContext {
         cov3D;  // [N, 6] world covariance upper triangle xx xy xz yy yz zz
     zt::Tensor conic;  // [N, 3] inverse screen covariance (a, b, c) of [[a, b],
                        // [b, c]]
-    zt::Tensor rgb;    // [N, 3] view-dependent SH colors, clamped at 0
+    zt::Tensor conic_opacity;  // [N, 4] packed (a, b, c, sigmoid(logit))
+    zt::Tensor rgb;            // [N, 3] view-dependent SH colors, clamped at 0
     zt::Tensor
         clamped;       // [N, 3] Bool: color channel was clamped in the forward
     zt::Tensor radii;  // [N] Int32 screen extent in pixels; 0 when culled
+    zt::Tensor tiles_touched;  // [N] Int64 number of instances of each Gaussian
+
+    zt::Tensor point_offsets;  // [N] Int64 inclusive sum of tiles_touched
+    zt::Tensor point_list;  // [M] Int32 Gaussian IDs, sorted by tile and depth
+    zt::Tensor
+        tile_ranges;     // [tile_grid_y * tile_grid_x, 2] Int32 [start, end)
+    zt::Tensor final_T;  // [H, W] Float32 remaining transmittance
+    // [H, W] Int32 one-based position of the last blended instance in its
+    // tile's range (including skipped entries), or zero if none blended.
+    zt::Tensor n_contrib;
 };
 
 // Runs the per-Gaussian preprocessing stage of the rasterizer on the cloud's
@@ -82,5 +93,16 @@ void raster_preprocess(const GaussianCloud& cloud,
                        const PinholeCamera& camera,
                        const RenderOptions& options,
                        RenderContext& context);
+
+// Renders a CUDA cloud to a fresh contiguous float32 RGB image [3, H, W]
+// on the cloud's device and replaces context with the forward intermediates.
+// Equal depths preserve input order. Empty and fully culled clouds produce
+// the background image. Runs on the caller's current zt CUDA stream, with
+// one host synchronization to read the number of tile instances for binning.
+void render(const GaussianCloud& cloud,
+            const PinholeCamera& camera,
+            const RenderOptions& options,
+            RenderContext& context,
+            zt::Tensor& out_image);
 
 }  // namespace zsplat

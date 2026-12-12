@@ -9,20 +9,21 @@
 namespace zsplat {
 namespace raster_cuda {
 
+inline constexpr int kTileSize = 16;
+
 // Launches the preprocessing kernel, one thread per Gaussian. The input
 // tensors are contiguous float32 CUDA tensors; the context tensors are
 // already allocated on the same device.
 void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& log_scales,
                        const zt::Tensor& rotations,
+                       const zt::Tensor& opacity_logits,
                        const zt::Tensor& sh_dc,
                        const zt::Tensor& sh_rest,
-                       int sh_degree,
-                       const RenderCamera& camera,
-                       int64_t tile_grid_x,
-                       int64_t tile_grid_y,
-                       float scale_modifier,
                        RenderContext& context);
+
+void bin_and_sort(RenderContext& context);
+void launch_composite(RenderContext& context, zt::Tensor& image);
 
 }  // namespace raster_cuda
 }  // namespace zsplat

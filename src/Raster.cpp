@@ -1,5 +1,8 @@
 #include "zsplat/Raster.h"
 
+#include <limits>
+#include <utility>
+
 #include "ztensor/zt/TensorFactories.h"
 
 #ifdef BUILD_CUDA_MODULE
@@ -11,6 +14,7 @@
 namespace zsplat {
 namespace {
 
+#ifdef BUILD_CUDA_MODULE
 RenderCamera make_render_camera(const PinholeCamera& camera) {
     const PinholeIntrinsics& intrinsics = camera.intrinsics();
     ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0,
@@ -46,6 +50,7 @@ RenderCamera make_render_camera(const PinholeCamera& camera) {
     }
     return render_camera;
 }
+#endif
 
 }  // namespace
 
@@ -60,51 +65,78 @@ void raster_preprocess(const GaussianCloud& cloud,
 
 #ifdef BUILD_CUDA_MODULE
     const zt::CUDAScopedDevice scoped(means.device());
-#endif
-
-    context = RenderContext{};
-    context.size = cloud.size();
-    context.sh_degree = cloud.sh_degree();
-    context.camera = make_render_camera(camera);
-    context.tile_grid_x = (context.camera.width + 15) / 16;
-    context.tile_grid_y = (context.camera.height + 15) / 16;
+    RenderContext next;
+    next.size = cloud.size();
+    next.sh_degree = cloud.sh_degree();
+    next.camera = make_render_camera(camera);
+    next.options = options;
+    constexpr int max_index = std::numeric_limits<int>::max();
+    ZT_CHECK(next.camera.width <= max_index && next.camera.height <= max_index,
+             "raster image dimensions exceed the CUDA index limit");
+    constexpr int tile_size = raster_cuda::kTileSize;
+    next.tile_grid_x = (next.camera.width + tile_size - 1) / tile_size;
+    next.tile_grid_y = (next.camera.height + tile_size - 1) / tile_size;
+    ZT_CHECK(next.size <= max_index &&
+                 next.tile_grid_x * next.tile_grid_y <= max_index,
+             "raster Gaussian or tile count exceeds the CUDA index limit");
 
     const zt::TensorOptions float_options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
     const int64_t n = cloud.size();
-    context.means2D = zt::empty({n, 2}, float_options);
-    context.depths = zt::empty({n}, float_options);
-    context.cov3D = zt::empty({n, 6}, float_options);
-    context.conic = zt::empty({n, 3}, float_options);
-    context.rgb = zt::empty({n, 3}, float_options);
-    context.clamped = zt::empty(
-        {n, 3}, zt::TensorOptions().dtype(zt::kBool).device(means.device()));
-    context.radii = zt::empty(
-        {n}, zt::TensorOptions().dtype(zt::kInt).device(means.device()));
+    next.means2D = zt::empty({n, 2}, float_options);
+    next.depths = zt::empty({n}, float_options);
+    next.cov3D = zt::empty({n, 6}, float_options);
+    next.conic = zt::empty({n, 3}, float_options);
+    next.conic_opacity = zt::empty({n, 4}, float_options);
+    next.rgb = zt::empty({n, 3}, float_options);
+    const auto device_options = zt::TensorOptions().device(means.device());
+    next.clamped = zt::empty({n, 3}, device_options.dtype(zt::kBool));
+    next.radii = zt::empty({n}, device_options.dtype(zt::kInt));
+    next.tiles_touched = zt::empty({n}, device_options.dtype(zt::kLong));
 
-#ifdef BUILD_CUDA_MODULE
     // Keep contiguous views alive across the (asynchronous) launch.
-    const zt::Tensor means_c = cloud.means().contiguous();
-    const zt::Tensor log_scales_c = cloud.log_scales().contiguous();
-    const zt::Tensor rotations_c = cloud.rotations().contiguous();
-    const zt::Tensor sh_dc_c = cloud.sh_dc().contiguous();
-    const zt::Tensor sh_rest_c = cloud.sh_rest().contiguous();
-    raster_cuda::launch_preprocess(means_c,
-                                   log_scales_c,
-                                   rotations_c,
-                                   sh_dc_c,
-                                   sh_rest_c,
-                                   cloud.sh_degree(),
-                                   context.camera,
-                                   context.tile_grid_x,
-                                   context.tile_grid_y,
-                                   options.scale_modifier,
-                                   context);
+    raster_cuda::launch_preprocess(means.contiguous(),
+                                   cloud.log_scales().contiguous(),
+                                   cloud.rotations().contiguous(),
+                                   cloud.opacity_logits().contiguous(),
+                                   cloud.sh_dc().contiguous(),
+                                   cloud.sh_rest().contiguous(),
+                                   next);
+    context = std::move(next);
 #else
+    (void)camera;
     (void)options;
+    (void)context;
     ZT_CHECK(false,
              "zsplat was built without the CUDA module; rebuild with "
              "-DBUILD_CUDA_MODULE=ON");
+#endif
+}
+
+void render(const GaussianCloud& cloud,
+            const PinholeCamera& camera,
+            const RenderOptions& options,
+            RenderContext& context,
+            zt::Tensor& out_image) {
+    RenderContext next;
+    raster_preprocess(cloud, camera, options, next);
+#ifdef BUILD_CUDA_MODULE
+    const auto device = cloud.means().device();
+    const zt::CUDAScopedDevice scoped(device);
+    raster_cuda::bin_and_sort(next);
+    const auto device_options = zt::TensorOptions().device(device);
+    const auto float_options = device_options.dtype(zt::kFloat);
+    const int64_t height = next.camera.height;
+    const int64_t width = next.camera.width;
+    next.final_T = zt::empty({height, width}, float_options);
+    next.n_contrib = zt::empty({height, width}, device_options.dtype(zt::kInt));
+    zt::Tensor image = zt::empty({3, height, width}, float_options);
+    raster_cuda::launch_composite(next, image);
+    context = std::move(next);
+    out_image = std::move(image);
+#else
+    (void)context;
+    (void)out_image;
 #endif
 }
 

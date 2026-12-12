@@ -69,8 +69,9 @@ Geometry/Binning/Image 三组状态）：`radii`、屏幕中心、视深、`cov3
 3. **键位打包排序。** 沿用参考实现的做法：键为
    `tile_id << 32 | 深度位模式`（float 的位模式对正数保序，深度经近平面
    剔除后恒正），值是高斯 ID，`cub::DeviceRadixSort::SortPairs` 只排前
-   `32 + tile 位数` 位；每高斯写入偏移用 zt 已有的 `cumsum`，实例总数一次
-   回读主机。后续 CPU 后端可改为按 `(tile_id, 深度)` 浮点比较的稳定排序，
+   `32 + tile 位数` 个低位；每高斯写入偏移用 `cub::DeviceScan::InclusiveSum`
+   计算，因为固定版本的 ztensor 在 CUDA 上的 `cumsum` 会经 CPU 中转。
+   只有实例总数回读主机。后续 CPU 后端可改为按 `(tile_id, 深度)` 浮点比较的稳定排序，
    语义等价。
 4. **累加顺序的影响。** 同一像素内按排序序串行遍历，前向完全确定；反向中
    跨像素对逐高斯梯度的累加用 `atomicAdd`（与参考实现一致），顺序不定，
@@ -108,7 +109,7 @@ conic 特征方向与半轴对照手算 EWA；半径覆盖 3σ 椭圆；近平�
 
 ### 4.2 tile 分箱与深度排序
 
-内容：由半径计算 `tiles_touched`（16×16 tile），`cumsum` 得每高斯写入偏移；
+内容：由半径计算 `tiles_touched`（16×16 tile），设备端包含式前缀和得每高斯写入偏移；
 `duplicateWithKeys` 内核生成键位打包的键值对（不可见高斯不产生实例）；
 `cub::DeviceRadixSort::SortPairs` 排序得实例表；`identifyTileRanges` 内核
 扫描得每 tile 的 `[start, end)` 区间。CUB 的临时空间先以 `nullptr` 探询
@@ -121,7 +122,8 @@ conic 特征方向与半轴对照手算 EWA；半径覆盖 3σ 椭圆；近平�
 
 内容：逐像素按区间顺序混合：`α = min(0.99, σ(logit)·G)`，`G` 为 conic 二次
 型；跳过 `α < 1/255`；`T·(1−α) < 1e-4` 终止；`C += c·α·T`；输出
-`C + T·bg`、`final_T`、`n_contrib`。每 tile 一个 16×16 线程块，分批经共享
+`C + T·bg`、`final_T`、`n_contrib`。`n_contrib` 记录最后参与合成的实例在
+tile 区间内从 1 开始的位置，且透过率截止处的实例不参与合成。每 tile 一个 16×16 线程块，分批经共享
 内存协作装载实例数据，与参考实现同构。
 
 验收：两个不透明度 0.5、颜色红/绿的前后高斯，重叠像素手算

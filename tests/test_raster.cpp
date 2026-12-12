@@ -113,14 +113,18 @@ struct CloudSpec {
     int sh_degree = 0;
 };
 
-zsplat::GaussianCloud make_cloud(const CloudSpec& spec) {
+zsplat::GaussianCloud make_cloud(const CloudSpec& spec,
+                                 const std::vector<float>& logits = {}) {
     const int64_t n = static_cast<int64_t>(spec.means.size() / 3);
     const int64_t rest = spec.sh_degree * (spec.sh_degree + 2);
     return zsplat::GaussianCloud(
         to_cuda(spec.means, {n, 3}),
         to_cuda(spec.log_scales, {n, 3}),
         to_cuda(spec.rotations, {n, 4}),
-        to_cuda(std::vector<float>(static_cast<size_t>(n), 0.0F), {n, 1}),
+        to_cuda(logits.empty()
+                    ? std::vector<float>(static_cast<size_t>(n), 0.0F)
+                    : logits,
+                {n, 1}),
         to_cuda(spec.sh_dc, {n, 3}),
         to_cuda(spec.sh_rest, {n, rest, 3}),
         spec.sh_degree);
@@ -439,4 +443,178 @@ TEST(RasterPreprocess, RejectsCpuCloud) {
         zsplat::raster_preprocess(
             cloud, acceptance_camera(), zsplat::RenderOptions{}, context),
         std::runtime_error);
+}
+
+namespace {
+
+void append_splat(CloudSpec& spec,
+                  const std::array<float, 3>& mean,
+                  float scale,
+                  const std::array<float, 3>& color) {
+    spec.means.insert(spec.means.end(), mean.begin(), mean.end());
+    spec.log_scales.insert(spec.log_scales.end(), 3, std::log(scale));
+    spec.rotations.insert(spec.rotations.end(), {1.0F, 0.0F, 0.0F, 0.0F});
+    for (float value : color) {
+        spec.sh_dc.push_back(static_cast<float>((value - 0.5) / kShC0));
+    }
+}
+
+}  // namespace
+
+TEST(RasterRender, BinsVisibleGaussiansAndSortsByTileThenDepth) {
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{33, 17, 16.0F, 16.0F, 8.5F, 8.5F},
+        zsplat::CameraPose{});
+    CloudSpec spec{};
+    // ID 0 spans x tiles 0 and 1, ID 1 is in x tile 1 and closer.
+    append_splat(spec, {2.0F, 0.0F, 4.0F}, 0.05F, {1, 0, 0});
+    append_splat(spec, {2.0F, 0.0F, 2.0F}, 0.05F, {0, 1, 0});
+    append_splat(spec, {0.0F, 0.0F, 0.2F}, 0.05F, {0, 0, 1});
+    // ID 3 projects to x=13.6 with radius 3, so its rectangle reaches tile 1.
+    append_splat(spec, {1.275F, 0.0F, 4.0F}, 0.14F, {0, 0, 1});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(make_cloud(spec), camera, {}, context, image);
+    EXPECT_EQ(context.tile_grid_x, 3);
+    EXPECT_EQ(context.tile_grid_y, 2);
+    const zt::Tensor counts = context.tiles_touched.cpu();
+    const zt::Tensor offsets = context.point_offsets.cpu();
+    const zt::Tensor points = context.point_list.cpu();
+    const zt::Tensor ranges = context.tile_ranges.cpu();
+    ASSERT_EQ(points.numel(), 5);
+    const int64_t expected_counts[] = {2, 1, 0, 2};
+    const int64_t expected_offsets[] = {2, 3, 3, 5};
+    const int expected_points[] = {0, 3, 1, 0, 3};
+    const int expected_ranges[] = {0, 2, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(counts.data_ptr<int64_t>()[i], expected_counts[i]);
+        EXPECT_EQ(offsets.data_ptr<int64_t>()[i], expected_offsets[i]);
+    }
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(points.data_ptr<int>()[i], expected_points[i]);
+    }
+    for (int i = 0; i < 12; ++i) {
+        EXPECT_EQ(ranges.data_ptr<int>()[i], expected_ranges[i]);
+    }
+}
+
+TEST(RasterRender, BlendsInDepthOrderAtPixelCenters) {
+    constexpr int64_t width = 17;
+    constexpr int64_t height = 19;
+    constexpr int64_t plane = width * height;
+    constexpr int64_t center = 7 * width + 8;
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{width, height, 16.0F, 16.0F, 8.5F, 7.5F},
+        zsplat::CameraPose{});
+    zsplat::RenderOptions options;
+    options.background = {0.2F, 0.4F, 0.8F};
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    for (bool swap_depths : {false, true}) {
+        CloudSpec spec{};
+        append_splat(
+            spec, {0, 0, swap_depths ? 4.0F : 2.0F}, 0.125F, {1, 0, 0});
+        append_splat(
+            spec, {0, 0, swap_depths ? 2.0F : 4.0F}, 0.125F, {0, 1, 0});
+        zsplat::render(make_cloud(spec), camera, options, context, image);
+        ASSERT_EQ(image.dim(), 3);
+        EXPECT_EQ(image.size(0), 3);
+        EXPECT_EQ(image.size(1), height);
+        EXPECT_EQ(image.size(2), width);
+        EXPECT_EQ(image.scalar_type(), zt::kFloat);
+        EXPECT_TRUE(image.is_cuda());
+        const zt::Tensor host_image = image.cpu();
+        const float* rgb = host_image.data_ptr<float>();
+        expect_near(rgb[center], (swap_depths ? 0.25 : 0.5) + 0.05);
+        expect_near(rgb[plane + center], (swap_depths ? 0.5 : 0.25) + 0.1);
+        expect_near(rgb[2 * plane + center], 0.2);
+        EXPECT_FLOAT_EQ(elem_f(context.final_T, center), 0.25F);
+        EXPECT_EQ(elem_i(context.n_contrib, center), 2);
+        for (int ch = 0; ch < 3; ++ch) {
+            EXPECT_FLOAT_EQ(rgb[(ch + 1) * plane - 1], options.background[ch]);
+        }
+        EXPECT_EQ(elem_i(context.n_contrib, plane - 1), 0);
+    }
+}
+
+TEST(RasterRender, AppliesAlphaThresholdsAndRecordsLastBlendedPosition) {
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F},
+        zsplat::CameraPose{});
+    CloudSpec spec{};
+    append_splat(spec, {0, 0, 1}, 0.125F, {0, 0, 1});
+    append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
+    append_splat(spec, {0, 0, 3}, 0.125F, {0, 1, 0});
+    append_splat(spec, {0, 0, 4}, 0.125F, {0, 0, 1});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(make_cloud(spec, {-10.0F, 10.0F, std::log(49.0F), 10.0F}),
+                   camera,
+                   {},
+                   context,
+                   image);
+    const zt::Tensor host_image = image.cpu();
+    expect_near(host_image.data_ptr<float>()[0], 0.99);
+    expect_near(host_image.data_ptr<float>()[1], 0.0098);
+    EXPECT_NEAR(host_image.data_ptr<float>()[2], 0.0, 1e-6);
+    EXPECT_NEAR(elem_f(context.final_T, 0), 0.0002, 1e-7);
+    EXPECT_EQ(elem_i(context.n_contrib, 0), 3);
+}
+
+TEST(RasterRender, PreservesEqualDepthOrderAcrossSharedMemoryBatches) {
+    constexpr int count = 257;
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F},
+        zsplat::CameraPose{});
+    CloudSpec spec{};
+    for (int i = 0; i < count - 1; ++i) {
+        append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
+    }
+    append_splat(spec, {0, 0, 2}, 0.125F, {0, 1, 0});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(
+        make_cloud(spec, std::vector<float>(count, -std::log(199.0F))),
+        camera,
+        {},
+        context,
+        image);
+    const double remaining = std::pow(0.995, count - 1);
+    const zt::Tensor host_image = image.cpu();
+    expect_near(host_image.data_ptr<float>()[0], 1.0 - remaining);
+    expect_near(host_image.data_ptr<float>()[1], 0.005 * remaining);
+    expect_near(elem_f(context.final_T, 0), 0.995 * remaining);
+    EXPECT_EQ(elem_i(context.n_contrib, 0), count);
+    EXPECT_EQ(elem_i(context.point_list, count - 1), count - 1);
+}
+
+TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
+    const zsplat::PinholeCamera camera(
+        zsplat::PinholeIntrinsics{17, 5, 16.0F, 16.0F, 0.5F, 0.5F},
+        zsplat::CameraPose{});
+    zsplat::RenderOptions options;
+    options.background = {0.125F, 0.25F, 0.75F};
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    CloudSpec spec{};
+    for (int count : {0, 1}) {
+        if (count != 0) {
+            append_splat(spec, {0, 0, -1}, 0.125F, {1, 0, 0});
+        }
+        zsplat::render(make_cloud(spec), camera, options, context, image);
+        EXPECT_EQ(context.point_offsets.numel(), count);
+        EXPECT_EQ(context.point_list.numel(), 0);
+        const zt::Tensor host_image = image.cpu();
+        const zt::Tensor host_T = context.final_T.cpu();
+        const zt::Tensor host_contrib = context.n_contrib.cpu();
+        constexpr int plane = 17 * 5;
+        for (int i = 0; i < plane; ++i) {
+            EXPECT_FLOAT_EQ(host_T.data_ptr<float>()[i], 1.0F);
+            EXPECT_EQ(host_contrib.data_ptr<int>()[i], 0);
+            for (int ch = 0; ch < 3; ++ch) {
+                EXPECT_FLOAT_EQ(host_image.data_ptr<float>()[ch * plane + i],
+                                options.background[ch]);
+            }
+        }
+    }
 }
