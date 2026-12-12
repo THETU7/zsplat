@@ -14,7 +14,6 @@
 #include "RasterCUDA.h"
 
 #include <cub/device/device_radix_sort.cuh>
-#include <cub/device/device_scan.cuh>
 
 namespace zsplat {
 namespace raster_cuda {
@@ -530,26 +529,11 @@ void bin_and_sort(RenderContext& context) {
     const auto byte_options = options.dtype(zt::kByte);
     cudaStream_t stream = zt::cuda::GetStream();
 
-    context.point_offsets = zt::empty({count}, long_options);
-    int64_t instances = 0;
-    size_t scan_bytes = 0;
-    if (count > 0) {
-        // ztensor's CUDA cumsum stages through CPU in the pinned version.
-        const auto* counts = context.tiles_touched.data_ptr<int64_t>();
-        auto* offsets = context.point_offsets.data_ptr<int64_t>();
-        ZT_CUDA_CHECK(cub::DeviceScan::InclusiveSum(
-            nullptr, scan_bytes, counts, offsets, count, stream));
-        zt::Tensor scratch =
-            zt::empty({static_cast<int64_t>(scan_bytes)}, byte_options);
-        ZT_CUDA_CHECK(cub::DeviceScan::InclusiveSum(
-            scratch.data_ptr(), scan_bytes, counts, offsets, count, stream));
-        ZT_CUDA_CHECK(cudaMemcpyAsync(&instances,
-                                      offsets + count - 1,
-                                      sizeof(instances),
-                                      cudaMemcpyDeviceToHost,
-                                      stream));
-        ZT_CUDA_CHECK(cudaStreamSynchronize(stream));
-    }
+    context.point_offsets = context.tiles_touched.cumsum(0);
+    const int64_t instances =
+        count == 0
+            ? 0
+            : context.point_offsets.narrow(0, count - 1, 1).item<int64_t>();
 
     ZT_CHECK(instances <= std::numeric_limits<int>::max(),
              "raster tile instance count exceeds the CUDA index limit: {}",

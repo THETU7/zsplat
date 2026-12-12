@@ -16,18 +16,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Shuts the zt CUDA memory pool down while spdlog is still alive. The pool's
-// static destructor logs during process teardown, which races the shared
-// spdlog registry's own destruction and can crash the test process on exit;
-// the early shutdown makes the later destructor a no-op.
-class RasterTestEnvironment : public ::testing::Environment {
-public:
-    ~RasterTestEnvironment() override { zt::Tensor::ShutdownMemoryPool(); }
-};
-
-[[maybe_unused]] const auto* kRasterTestEnvironment =
-    ::testing::AddGlobalTestEnvironment(new RasterTestEnvironment);
-
 // Real SH normalization constants, degrees 0..3 (standard real spherical
 // harmonics; used to check the kernel's basis against the closed form).
 constexpr double kShC0 = 0.28209479177387814;

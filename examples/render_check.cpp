@@ -124,13 +124,11 @@ int main(int argc, char** argv) {
         std::cerr << "usage: zsplat_render_check <scene> [image_id]\n";
         return 1;
     }
-    int status = 0;
     try {
         render_scene(scene_path(argv[1]), argc == 3 ? argv[2] : nullptr);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
-        status = 1;
+        return 1;
     }
-    zt::Tensor::ShutdownMemoryPool();
-    return status;
+    return 0;
 }

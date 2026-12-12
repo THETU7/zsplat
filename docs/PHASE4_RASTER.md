@@ -69,10 +69,9 @@ Geometry/Binning/Image 三组状态）：`radii`、屏幕中心、视深、`cov3
 3. **键位打包排序。** 沿用参考实现的做法：键为
    `tile_id << 32 | 深度位模式`（float 的位模式对正数保序，深度经近平面
    剔除后恒正），值是高斯 ID，`cub::DeviceRadixSort::SortPairs` 只排前
-   `32 + tile 位数` 个低位；每高斯写入偏移用 `cub::DeviceScan::InclusiveSum`
-   计算，因为固定版本的 ztensor 在 CUDA 上的 `cumsum` 会经 CPU 中转。
-   只有实例总数回读主机。后续 CPU 后端可改为按 `(tile_id, 深度)` 浮点比较的稳定排序，
-   语义等价。
+   `32 + tile 位数` 个低位。每高斯写入偏移用 ztensor 的一维 Int64 CUDA
+   `cumsum(0)` 计算，再用 `item<int64_t>()` 回读实例总数。后续 CPU 后端
+   可改为按 `(tile_id, 深度)` 浮点比较的稳定排序，语义等价。
 4. **累加顺序的影响。** 同一像素内按排序序串行遍历，前向完全确定；反向中
    跨像素对逐高斯梯度的累加用 `atomicAdd`（与参考实现一致），顺序不定，
    浮点结果有微小抖动。有限差分与 golden 基线比较因此使用相对容差；如需
@@ -176,10 +175,6 @@ diff-gaussian-rasterization 的环境中，对同一模型与视图逐像素对�
 - **上游算子（ztensor）。** `repeat_interleave`（tile 实例展开的通用化）；
   若 CPU 后端需要通用排序，再上游化稳定 `sort`/`argsort`。按 AGENTS.md
   流程在 ztensor 分支开发，用 zsplat 光栅器验证真实调用场景。
-- **上游修复（ztensor）。** `CudaMemoryPool` 的静态析构经 spdlog 打日志，
-  与共享库 spdlog 自身的析构顺序竞争，进程退出时偶发崩溃（4.1 期间定位）。
-  zsplat 测试暂以收尾时显式 `Tensor::ShutdownMemoryPool()` 规避；上游应
-  消除退出路径上的日志或让池单例有意泄漏。
 - **光栅器特性。** 反深度输出（参考实现 `invdepth` 分支）、抗锯齿
   （`antialiasing` 标志的 `h_convolution_scaling` 语义）、`radii`/可见性
   过滤的公开接口。
