@@ -1,7 +1,7 @@
 // CUDA backend of the rasterizer.
 // Independent implementation of the 3DGS projection pipeline following EWA
 // splatting (Zwicker et al., 2002); the reference rasterizer is used only to
-// cross-check behavior, see docs/PHASE4_RASTER.md.
+// cross-check behavior, see docs/RASTER.md.
 
 #include <cmath>
 #include <cstdint>

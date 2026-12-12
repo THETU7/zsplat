@@ -18,9 +18,9 @@ zt::Tensor from_values(std::vector<float> values, std::vector<int64_t> shape) {
     return tensor;
 }
 
-// The roadmap stage-1 acceptance camera: 640x480, independent focal lengths
+// A 640x480 camera with independent focal lengths
 // and an off-center principal point, identity rotation, t = (-1, 0, 0).
-zsplat::PinholeCamera roadmap_camera() {
+zsplat::PinholeCamera test_camera() {
     zsplat::PinholeIntrinsics intrinsics;
     intrinsics.width = 640;
     intrinsics.height = 480;
@@ -33,8 +33,8 @@ zsplat::PinholeCamera roadmap_camera() {
     return {intrinsics, pose};
 }
 
-TEST(PinholeCameraTest, ProjectsRoadmapExample) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+TEST(PinholeCameraTest, ProjectsWithOffCenterPrincipalPoint) {
+    const zsplat::PinholeCamera camera = test_camera();
     const zt::Tensor pixels =
         camera.project(from_values({2.0F, 1.0F, 4.0F}, {1, 3}));
     ASSERT_EQ(pixels.dim(), 2);
@@ -46,7 +46,7 @@ TEST(PinholeCameraTest, ProjectsRoadmapExample) {
 }
 
 TEST(PinholeCameraTest, WorldToCameraAppliesPose) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     const zt::Tensor camera_points =
         camera.world_to_camera(from_values({2.0F, 1.0F, 4.0F}, {1, 3}));
     const float* xyz = camera_points.data_ptr<float>();
@@ -56,7 +56,7 @@ TEST(PinholeCameraTest, WorldToCameraAppliesPose) {
 }
 
 TEST(PinholeCameraTest, ProjectsBatchOfPoints) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     const zt::Tensor pixels = camera.project(
         from_values({2.0F, 1.0F, 4.0F, 4.0F, 8.0F, 8.0F}, {2, 3}));
     ASSERT_EQ(pixels.size(0), 2);
@@ -93,7 +93,7 @@ TEST(PinholeCameraTest, RotatesWithWxyzQuaternion) {
 TEST(PinholeCameraTest, PixelCoordinatesAreContinuous) {
     // The world point chosen so its projection is the top-left pixel center
     // (0.5, 0.5), pinning the continuous-coordinate convention.
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     const float x = 4.0F * (0.5F - 300.0F) / 400.0F;
     const float y = 4.0F * (0.5F - 200.0F) / 320.0F;
     const zt::Tensor pixels =
@@ -104,7 +104,7 @@ TEST(PinholeCameraTest, PixelCoordinatesAreContinuous) {
 }
 
 TEST(PinholeCameraTest, ProjectAllocatesNewTensor) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     const zt::Tensor world = from_values({2.0F, 1.0F, 4.0F}, {1, 3});
     const zt::Tensor pixels = camera.project(world);
     EXPECT_NE(pixels.GetBlob(), world.GetBlob());
@@ -113,29 +113,29 @@ TEST(PinholeCameraTest, ProjectAllocatesNewTensor) {
 }
 
 TEST(PinholeCameraTest, ProjectsEmptyPointSet) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     const zt::Tensor pixels = camera.project(zt::empty({0, 3}));
     EXPECT_EQ(pixels.size(0), 0);
     EXPECT_EQ(pixels.size(1), 2);
 }
 
 TEST(PinholeCameraTest, RejectsUndefinedPoints) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     EXPECT_THROW(camera.project(zt::Tensor{}), std::runtime_error);
 }
 
 TEST(PinholeCameraTest, RejectsWrongWidth) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     EXPECT_THROW(camera.project(zt::zeros({1, 2})), std::runtime_error);
 }
 
 TEST(PinholeCameraTest, RejectsWrongRank) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     EXPECT_THROW(camera.project(zt::zeros({3})), std::runtime_error);
 }
 
 TEST(PinholeCameraTest, RejectsWrongDtype) {
-    const zsplat::PinholeCamera camera = roadmap_camera();
+    const zsplat::PinholeCamera camera = test_camera();
     EXPECT_THROW(camera.project(zt::zeros({1, 3}, zt::dtype(zt::kInt))),
                  std::runtime_error);
 }

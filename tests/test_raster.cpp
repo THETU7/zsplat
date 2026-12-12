@@ -148,9 +148,8 @@ zsplat::RenderContext run_preprocess(const zsplat::GaussianCloud& cloud,
 
 }  // namespace
 
-// The ROADMAP stage-4 acceptance camera setup: a Gaussian at (2, 1, 4) must
-// project to (400, 280), agreeing with PinholeCamera::project, and the
-// degree-0 color with zero coefficients is the 0.5 offset.
+// This camera projects (2, 1, 4) to (400, 280), agreeing with
+// PinholeCamera::project. Zero SH coefficients yield the 0.5 color offset.
 TEST(RasterPreprocess, ProjectsCenterWithOffCenterPrincipalPoint) {
     const zsplat::GaussianCloud cloud = make_cloud(
         single_gaussian({2.0F, 1.0F, 4.0F},

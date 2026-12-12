@@ -1,4 +1,4 @@
-// Roadmap stage-2 acceptance harness. Loads a 360_v2 scene's COLMAP sparse
+// Loads a 360_v2 scene's COLMAP sparse
 // model, reprojects the points observed by IMAGE_ID 1 and reports the median
 // pixel distance to their observations, then repeats against the images_4
 // folder to verify the rescaled intrinsics. Run from the repository root:

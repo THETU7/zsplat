@@ -1,15 +1,10 @@
 # zsplat
 
-用 C++17 和 ztensor 学习、实现 3D Gaussian Splatting（3DGS）。当前入口是
-`zsplat::GaussianCloud`，它用一组 `zt::Tensor` 表示场景中的高斯（含 0–3 阶球谐
-系数）；示例从 CPU 张量构造点集，测试检查输入契约。`zsplat::PinholeCamera` 提供
-遵循 COLMAP 约定的针孔投影，`zsplat::load_colmap_sparse` 读取 COLMAP 二进制稀疏
-重建到与文件格式无关的 `zsplat::Scene`，`zsplat::init_from_points` 由稀疏点生成
-初始高斯，`zsplat::load_gaussian_ply` / `save_gaussian_ply` 以 Graphdeco 原版
-3DGS PLY 布局交换模型参数（解析基于内嵌的 [miniply](third_party/miniply)）。
-从光栅化到训练的交付范围与验收方法见[分阶段实现计划](docs/ROADMAP.md)。
+zsplat 是用 C++17 和 ztensor 实现的 3D Gaussian Splatting（3DGS）
+训练与渲染库。它从 COLMAP 二进制稀疏重建读取相机和点云，以稀疏点初始化高斯，
+在 CUDA 上训练和渲染，并以 Graphdeco 3DGS PLY 格式交换模型。
 
-## 构建与运行
+## 构建与测试
 
 需要 CMake 3.21 或更高版本、C++17 编译器、Eigen3 和 spdlog 的开发包。
 默认构建测试，需要 GoogleTest。下面的命令在仓库根目录执行。
@@ -25,57 +20,28 @@ ctest --test-dir build --output-on-failure
 默认使用 CPU。只构建库时，可在配置命令中加上
 `-DBUILD_TESTING=OFF -DZSPLAT_BUILD_EXAMPLES=OFF`。
 
-## 本机数据验收
-
-`zsplat_colmap_check` 是路线图阶段 2 的验收工具：加载本机 Mip-NeRF 360 `360_v2`
-场景，重投影 `IMAGE_ID=1` 观测到的稀疏点并输出中位数误差，再对照 `images_4`
-缩放内参。在仓库根目录执行：
-
-```sh
-./build/zsplat_colmap_check bicycle
-```
-
-数据根目录来自环境变量 `ZSPLAT_DATA_ROOT`，未设置时读取根目录下被 git 忽略的
-`.env.local`（内容形如 `ZSPLAT_DATA_ROOT=/path/to/360_v2`）。
-
-`zsplat_init_check` 是阶段 3 的初始化验收工具：由场景稀疏点生成初始高斯并核对
-中心、颜色、尺度和 PLY 往返。
-
-```sh
-./build/zsplat_init_check bicycle
-```
-
-`zsplat_ply_check` 是阶段 3 的 PLY 交换验收工具：读入一个 3DGS 模型、用 zsplat
-重写并逐字段核对；当源文件使用参考实现的规范属性布局时，还要求数据段与原文件
-逐字节一致。
-
-```sh
-./build/zsplat_ply_check /path/to/model.ply
-```
-
-`zsplat_render_check` 从 COLMAP 稀疏点初始化高斯，在 CUDA 上渲染指定图像。
-省略图像 ID 时选择 ID 最小的注册图像。示例将结果写到当前目录的
-`render_<image_id>.ppm`，并打印 tile 实例数和包含图像回读的耗时。
+渲染和训练使用 CUDA 构建。CUDA 测试需要可访问的 NVIDIA GPU，训练示例还需要
+CUDA 工具包提供 nvJPEG 开发库。
 
 ```sh
 cmake -S . -B build-cuda -DCMAKE_CXX_COMPILER=clang++ -DBUILD_CUDA_MODULE=ON
 cmake --build build-cuda --parallel 4
 ctest --test-dir build-cuda --output-on-failure
-./build-cuda/zsplat_render_check bicycle 1
 ```
 
 ## 训练与断点恢复
 
-CUDA 构建在工具包提供 nvJPEG 开发库时会生成 `zsplat_train`。可以先运行固定
-高斯数量的单视图实验，示例只优化球谐 DC 颜色，打印训练前后的 L1。
+先用 `zsplat_train` 运行固定高斯数量的单视图实验。示例只优化球谐 DC 颜色，
+打印训练前后的 L1。
 
 ```sh
 ./build-cuda/zsplat_train synthetic 40
 ```
 
-COLMAP 模式使用 nvJPEG 读取目标图像。传入场景目录和 JPEG 目录，程序按图像 ID
-排序，留出 ID 最小的图像，并从其余图像采样训练。支持 `images_8` 等缩小后的
-JPEG 目录，内参根据实际图像尺寸缩放。
+COLMAP 模式接受 `PINHOLE` 相机模型。场景目录须包含 `sparse/0/` 下的
+`cameras.bin`、`images.bin` 和 `points3D.bin`。同时传入 JPEG 目录，可使用
+`images_8` 等下采样图像，内参会按实际宽高分别缩放。程序留出 ID 最小的图像，
+并从其余图像采样训练。
 
 ```sh
 SCENE=/path/to/360_v2/bicycle
@@ -94,6 +60,35 @@ SCENE=/path/to/360_v2/bicycle
 两个较小的子高斯。裁剪移除低不透明度高斯，可选按屏幕半径裁剪。保留行沿用
 Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
 阶数、全部模型参数、Adam 动量和增密统计。
+
+## 渲染与数据检查
+
+`zsplat_render_check` 从 COLMAP 稀疏点初始化高斯，并渲染指定图像。省略图像
+ID 时选择 ID 最小的注册图像。示例在当前目录写出 `render_<image_id>.ppm`，
+并打印 tile 实例数和包含图像回读的耗时。
+
+```sh
+./build-cuda/zsplat_render_check /path/to/360_v2/bicycle 1
+```
+
+`zsplat_colmap_check` 检查稀疏点重投影及 `images_4` 的内参缩放，
+`zsplat_init_check` 检查高斯初始化与 PLY 往返。两者从
+`ZSPLAT_DATA_ROOT` 环境变量或仓库根目录的 `.env.local` 读取数据根目录。
+`zsplat_ply_check` 读写模型并逐字段核对数值，规范属性布局还会校验数据段的字节一致性。
+
+```sh
+export ZSPLAT_DATA_ROOT=/path/to/360_v2
+./build/zsplat_colmap_check bicycle
+./build/zsplat_init_check bicycle
+./build/zsplat_ply_check /path/to/model.ply
+```
+
+## 库接口
+
+- [PinholeCamera.h](include/zsplat/PinholeCamera.h) 定义针孔投影与相机坐标约定。
+- [Colmap.h](include/zsplat/Colmap.h) 加载稀疏重建，[Init.h](include/zsplat/Init.h) 初始化高斯。
+- [GaussianCloud.h](include/zsplat/GaussianCloud.h) 定义原始参数约定，[Ply.h](include/zsplat/Ply.h) 定义 PLY 交换格式。
+- [Raster.h](include/zsplat/Raster.h) 定义 CUDA 前向渲染与显式反向接口。实现约定见 [CUDA 光栅器](docs/RASTER.md)。
 
 ## 与 ztensor 联调
 

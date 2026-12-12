@@ -1,4 +1,4 @@
-// Roadmap stage-3 initialization acceptance harness. Loads a 360_v2
+// Loads a 360_v2
 // scene's sparse points, builds the initial gaussian model and verifies
 // centers, colors, scales and the remaining defaults, then round-trips the
 // model through PLY. Run from the repository root:

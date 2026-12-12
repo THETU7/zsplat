@@ -1,4 +1,4 @@
-// Roadmap stage-3 PLY acceptance harness. Loads a model, rewrites it with
+// Loads a PLY model, rewrites it with
 // zsplat and verifies the round trip field by field; when the source uses
 // the reference implementation's canonical property layout, the rewritten
 // payload must also be byte-identical to the original, which pins the
