@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -9,12 +10,18 @@
 #include <QWindow>
 #include <vector>
 
-#include "zsplat/GaussianCloud.h"
-#include "zsplat/PinholeCamera.h"
+#include "zsplat/Raster.h"
 
 namespace zsplat::viewer {
 
 class FramePresenter;
+#ifdef ZSPLAT_VIEWER_TRAINING
+class ModelExchange;
+struct PreviewTiming {
+    double frames_per_second;
+    double mean_publication_ms;
+};
+#endif
 
 class Viewport final : public QWindow {
 public:
@@ -27,6 +34,19 @@ public:
     void frame_model();
     void show_guides(bool visible);
     std::function<void(const QString&)> report_error;
+#ifdef ZSPLAT_VIEWER_TRAINING
+    ModelExchange& begin_training(int cuda_ordinal);
+    void poll_training();
+    void set_training_scene(const zt::Tensor& points,
+                            std::vector<PinholeCamera> cameras,
+                            const RenderOptions& options);
+    std::optional<uint64_t> displayed_iteration() const {
+        return displayed_iteration_;
+    }
+    PreviewTiming preview_timing() const;
+    // The worker must stop borrowing the exchange before its renderer dies.
+    std::function<void()> training_surface_lost;
+#endif
 
 protected:
     bool event(QEvent* event) override;
@@ -38,11 +58,23 @@ protected:
 
 private:
     void draw();
+    void release_presenter();
+    void update_bounds(const zt::Tensor& points);
     void update_guides();
     PinholeCamera camera(uint32_t width, uint32_t height) const;
 
     std::unique_ptr<FramePresenter> presenter_;
+#ifdef ZSPLAT_VIEWER_TRAINING
+    std::unique_ptr<ModelExchange> exchange_;
+    std::optional<uint64_t> preview_iteration_;
+    std::optional<uint64_t> displayed_iteration_;
+    using PreviewClock = std::chrono::steady_clock;
+    PreviewClock::time_point published_at_{}, first_frame_{}, last_frame_{};
+    PreviewClock::duration publication_latency_{};
+    uint64_t preview_frames_ = 0, displayed_models_ = 0;
+#endif
     std::optional<GaussianCloud> model_;
+    RenderOptions render_options_{1.0F, {0.06F, 0.07F, 0.08F}};
     std::vector<PinholeCamera> cameras_;
     std::optional<PinholeIntrinsics> dataset_intrinsics_;
     std::optional<CameraPose> dataset_pose_;

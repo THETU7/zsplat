@@ -46,5 +46,12 @@ if(BUILD_CUDA_MODULE)
                               zsplat_viewer_vulkan CUDA::cudart zt::warnings)
         set_target_properties(zsplat_viewer_interop_check PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+        if(TARGET zsplat_colmap_training)
+            find_package(Threads REQUIRED)
+            target_sources(zsplat_viewer PRIVATE TrainingPanel.cpp TrainingSession.cpp)
+            target_compile_definitions(zsplat_viewer PRIVATE ZSPLAT_VIEWER_TRAINING)
+            target_link_libraries(zsplat_viewer PRIVATE zsplat_colmap_training
+                                  CUDA::cudart Threads::Threads)
+        endif()
     endif()
 endif()

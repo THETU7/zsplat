@@ -1,0 +1,118 @@
+#include "TrainingSession.h"
+
+#include <chrono>
+#include <utility>
+
+#include "ztensor/zt/cuda/Stream.h"
+
+#include "ModelExchange.h"
+
+namespace zsplat::viewer {
+
+TrainingSession::TrainingSession(ColmapTrainingConfig config,
+                                 uint64_t publish_every,
+                                 ModelExchange& exchange)
+    : worker_([this, config = std::move(config), publish_every, &exchange] {
+          train(config, publish_every, exchange);
+      }) {}
+
+TrainingSession::~TrainingSession() {
+    stop();
+    worker_.join();
+}
+
+void TrainingSession::stop() { stop_requested_.store(true); }
+
+TrainingProgress TrainingSession::progress() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return progress_;
+}
+
+std::optional<TrainingScene> TrainingSession::take_scene() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return std::exchange(scene_, std::nullopt);
+}
+
+void TrainingSession::set_phase(TrainingPhase phase) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    progress_.phase = phase;
+}
+
+void TrainingSession::train(const ColmapTrainingConfig& config,
+                            uint64_t publish_every,
+                            ModelExchange& exchange) {
+    try {
+        const auto status = cudaSetDevice(config.device.index());
+        ZT_CHECK(status == cudaSuccess,
+                 "Could not select CUDA training device: {}",
+                 cudaGetErrorString(status));
+        ZT_CHECK(publish_every > 0, "Preview interval must be positive");
+        const auto stream = zt::cuda::GetStream();
+        std::optional<uint64_t> published;
+        uint64_t target = 0;
+        const auto publish = [&](const Trainer& trainer) {
+            const auto iteration = trainer.iteration();
+            if (exchange.try_publish(trainer.active_cloud(), iteration, stream))
+                published = iteration;
+            return published == iteration;
+        };
+
+        ColmapTrainingHooks hooks;
+        hooks.stop_requested = [this] { return stop_requested_.load(); };
+        hooks.ready = [&](const std::vector<ColmapTrainingView>& views,
+                          const zt::Tensor& points,
+                          const Trainer& trainer) {
+            target = trainer.iteration() + config.steps;
+            const auto count = trainer.active_cloud().size();
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                scene_ = TrainingScene{views, points, trainer.options().render};
+                progress_.phase = TrainingPhase::Running;
+                progress_.iteration = trainer.iteration();
+                progress_.target = target;
+                progress_.gaussians = count;
+            }
+            publish(trainer);
+        };
+        hooks.step = [&](const TrainingStep& step,
+                         int64_t,
+                         const Trainer& trainer) {
+            {
+                const std::lock_guard<std::mutex> lock(mutex_);
+                progress_.iteration = step.iteration;
+                progress_.gaussians = step.gaussians;
+                progress_.loss = step.loss;
+                progress_.cloned += step.cloned;
+                progress_.split += step.split;
+                progress_.pruned += step.pruned;
+            }
+            if (step.iteration < target && !hooks.stop_requested() &&
+                (!published || step.iteration - *published >= publish_every))
+                publish(trainer);
+        };
+        hooks.finished = [&](const Trainer& trainer) {
+            set_phase(TrainingPhase::PublishingFinal);
+            // Intermediate updates can be skipped. Keep trying the final
+            // snapshot while the viewport consumes and returns a slot.
+            while (!hooks.stop_requested()) {
+                if (publish(trainer)) {
+                    set_phase(TrainingPhase::Saving);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        };
+
+        const auto result = train_colmap(config, hooks);
+        const std::lock_guard<std::mutex> lock(mutex_);
+        progress_.steps_per_second = result.steps_per_second;
+        progress_.phase =
+            result.saved ? TrainingPhase::Complete : TrainingPhase::Stopped;
+    } catch (const std::exception& error) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        progress_.phase = TrainingPhase::Failed;
+        progress_.error = error.what();
+    }
+}
+
+}  // namespace zsplat::viewer

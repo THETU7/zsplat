@@ -1,0 +1,68 @@
+#pragma once
+
+#include <atomic>
+#include <mutex>
+#include <thread>
+
+#include "ColmapTraining.h"
+
+namespace zsplat::viewer {
+
+class ModelExchange;
+
+enum class TrainingPhase {
+    Loading,
+    Running,
+    PublishingFinal,
+    Saving,
+    Complete,
+    Stopped,
+    Failed
+};
+
+struct TrainingProgress {
+    TrainingPhase phase = TrainingPhase::Loading;
+    uint64_t iteration = 0;
+    uint64_t target = 0;
+    int64_t gaussians = 0;
+    std::optional<float> loss;
+    int64_t cloned = 0;
+    int64_t split = 0;
+    int64_t pruned = 0;
+    double steps_per_second = 0;
+    std::string error;
+};
+
+struct TrainingScene {
+    std::vector<ColmapTrainingView> views;
+    zt::Tensor points;
+    RenderOptions options;
+};
+
+class TrainingSession {
+public:
+    TrainingSession(ColmapTrainingConfig config,
+                    uint64_t publish_every,
+                    ModelExchange& exchange);
+    ~TrainingSession();
+    TrainingSession(const TrainingSession&) = delete;
+    TrainingSession& operator=(const TrainingSession&) = delete;
+
+    void stop();
+    TrainingProgress progress() const;
+    std::optional<TrainingScene> take_scene();
+
+private:
+    void train(const ColmapTrainingConfig& config,
+               uint64_t publish_every,
+               ModelExchange& exchange);
+    void set_phase(TrainingPhase phase);
+
+    std::atomic<bool> stop_requested_{false};
+    mutable std::mutex mutex_;
+    TrainingProgress progress_;
+    std::optional<TrainingScene> scene_;
+    std::thread worker_;
+};
+
+}  // namespace zsplat::viewer

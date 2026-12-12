@@ -2,6 +2,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include <chrono>
 #include <memory>
 #include <optional>
 
@@ -15,6 +16,7 @@ struct ModelVersion {
     uint64_t iteration;
     uint32_t count;
     int sh_degree;
+    std::chrono::steady_clock::time_point published_at;
 };
 
 // The raster and its Vulkan context outlive the exchange. Stop the producer

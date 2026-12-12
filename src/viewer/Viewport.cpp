@@ -10,6 +10,9 @@
 
 #include "GaussianRaster.h"
 #include "VulkanContext.h"
+#ifdef ZSPLAT_VIEWER_TRAINING
+#include "ModelExchange.h"
+#endif
 
 // Include Qt's Vulkan wrapper after VulkanContext has loaded the prototypes.
 #include <QVulkanInstance>
@@ -148,24 +151,41 @@ void add_line(std::vector<GuideVertex>& vertices,
     vertices.push_back({{b.x(), b.y(), b.z()}, color});
 }
 
+uint32_t vulkan_version(const QWindow& window) {
+    const auto version = window.vulkanInstance()->apiVersion();
+    if (version >= QVersionNumber(1, 2)) return VK_API_VERSION_1_2;
+    if (version >= QVersionNumber(1, 1)) return VK_API_VERSION_1_1;
+    return VK_API_VERSION_1_0;
+}
+
+VkSurfaceKHR window_surface(QWindow& window) {
+    const auto surface = QVulkanInstance::surfaceForWindow(&window);
+    if (!surface)
+        throw std::runtime_error("Qt could not create a Vulkan window surface");
+    return surface;
+}
+
 }  // namespace
 
 class FramePresenter {
 public:
-    FramePresenter(QWindow& window, VkSurfaceKHR surface)
+    explicit FramePresenter(QWindow& window,
+                            std::optional<DeviceUuid> interop_device = {})
         : window_(window),
-          surface_(surface),
+          surface_(window_surface(window)),
           context_(window.vulkanInstance()->vkInstance(),
-                   surface,
-                   window.vulkanInstance()->apiVersion() >= QVersionNumber(1, 1)
-                       ? VK_API_VERSION_1_1
-                       : VK_API_VERSION_1_0),
+                   surface_,
+                   vulkan_version(window),
+                   interop_device),
           raster_(context_),
           acquired_(make_semaphore(context_.device())) {}
 
     ~FramePresenter() { vkDeviceWaitIdle(context_.device()); }
 
     GaussianRaster& raster() { return raster_; }
+    const std::optional<DeviceUuid>& interop_device() const {
+        return context_.interop_device();
+    }
     bool ready() const { return context_.ready(); }
 
     VkExtent2D resize(QSize size) {
@@ -249,9 +269,7 @@ public:
         return extent_;
     }
 
-    void draw(const PinholeCamera& camera) {
-        RenderOptions options;
-        options.background = {0.06F, 0.07F, 0.08F};
+    bool draw(const PinholeCamera& camera, const RenderOptions& options) {
         raster_.prepare(camera, options);
 
         uint32_t index = 0;
@@ -265,7 +283,7 @@ public:
             acquire == VK_NOT_READY) {
             if (acquire == VK_ERROR_OUT_OF_DATE_KHR) size_ = {};
             window_.requestUpdate();
-            return;
+            return false;
         }
         if (acquire != VK_SUBOPTIMAL_KHR)
             check_vk(acquire, "Acquire viewport image");
@@ -306,6 +324,7 @@ public:
         } else {
             check_vk(result, "Present Vulkan viewport");
         }
+        return result != VK_ERROR_OUT_OF_DATE_KHR;
     }
 
 private:
@@ -330,12 +349,24 @@ Viewport::~Viewport() = default;
 
 void Viewport::set_model(GaussianCloud cloud) {
     if (presenter_) presenter_->raster().set_cloud(cloud);
-    const auto means = cloud.means().contiguous();
+#ifdef ZSPLAT_VIEWER_TRAINING
+    exchange_.reset();
+    preview_iteration_.reset();
+    displayed_iteration_.reset();
+#endif
+    update_bounds(cloud.means());
+    model_ = std::move(cloud);
+    render_options_ = {1.0F, {0.06F, 0.07F, 0.08F}};
+    frame_model();
+}
+
+void Viewport::update_bounds(const zt::Tensor& positions) {
+    const auto means = positions.contiguous();
     QVector3D lo, hi;
     bool found = false;
-    if (cloud.size()) {
+    if (means.size(0)) {
         const float* points = means.data_ptr<float>();
-        for (int64_t i = 0; i < cloud.size(); ++i) {
+        for (int64_t i = 0; i < means.size(0); ++i) {
             const QVector3D point(
                 points[3 * i], points[3 * i + 1], points[3 * i + 2]);
             if (!std::isfinite(point.x()) || !std::isfinite(point.y()) ||
@@ -356,9 +387,63 @@ void Viewport::set_model(GaussianCloud cloud) {
     }
     model_center_ = (lo + hi) * 0.5F;
     model_radius_ = std::max(0.1F, (hi - model_center_).length());
-    model_ = std::move(cloud);
-    frame_model();
 }
+
+#ifdef ZSPLAT_VIEWER_TRAINING
+ModelExchange& Viewport::begin_training(int cuda_ordinal) {
+    const auto uuid = cuda_device_uuid(cuda_ordinal);
+    if (!presenter_ || presenter_->interop_device() != uuid) {
+        auto next = std::make_unique<FramePresenter>(*this, uuid);
+        auto exchange =
+            std::make_unique<ModelExchange>(next->raster(), cuda_ordinal);
+        if (model_) next->raster().set_cloud(*model_);
+        exchange_.reset();
+        presenter_ = std::move(next);
+        exchange_ = std::move(exchange);
+        update_guides();
+    } else {
+        exchange_ =
+            std::make_unique<ModelExchange>(presenter_->raster(), cuda_ordinal);
+    }
+    preview_iteration_.reset();
+    displayed_iteration_.reset();
+    preview_frames_ = displayed_models_ = 0;
+    publication_latency_ = {};
+    requestUpdate();
+    return *exchange_;
+}
+
+void Viewport::poll_training() {
+    if (exchange_) {
+        if (const auto model = exchange_->poll()) {
+            preview_iteration_ = model->iteration;
+            published_at_ = model->published_at;
+            model_.reset();
+            requestUpdate();
+        }
+    }
+}
+
+PreviewTiming Viewport::preview_timing() const {
+    const std::chrono::duration<double> elapsed = last_frame_ - first_frame_;
+    const std::chrono::duration<double, std::milli> latency =
+        publication_latency_;
+    return {preview_frames_ > 1 && elapsed.count() > 0
+                ? static_cast<double>(preview_frames_ - 1) / elapsed.count()
+                : 0,
+            displayed_models_
+                ? latency.count() / static_cast<double>(displayed_models_)
+                : 0};
+}
+
+void Viewport::set_training_scene(const zt::Tensor& points,
+                                  std::vector<PinholeCamera> cameras,
+                                  const RenderOptions& options) {
+    update_bounds(points);
+    render_options_ = options;
+    set_cameras(std::move(cameras));
+}
+#endif
 
 void Viewport::set_cameras(std::vector<PinholeCamera> cameras) {
     cameras_ = std::move(cameras);
@@ -464,11 +549,7 @@ void Viewport::draw() {
     if (!isExposed() || width() <= 0 || height() <= 0) return;
     try {
         if (!presenter_) {
-            const auto surface = QVulkanInstance::surfaceForWindow(this);
-            if (!surface)
-                throw std::runtime_error(
-                    "Qt could not create a Vulkan window surface");
-            presenter_ = std::make_unique<FramePresenter>(*this, surface);
+            presenter_ = std::make_unique<FramePresenter>(*this);
             if (model_) presenter_->raster().set_cloud(*model_);
             update_guides();
         }
@@ -477,12 +558,39 @@ void Viewport::draw() {
             return;
         }
         const auto extent = presenter_->resize(size() * devicePixelRatio());
-        if (extent.width && extent.height)
-            presenter_->draw(camera(extent.width, extent.height));
+        if (extent.width && extent.height) {
+            const bool drawn = presenter_->draw(
+                camera(extent.width, extent.height), render_options_);
+#ifdef ZSPLAT_VIEWER_TRAINING
+            if (drawn && preview_iteration_) {
+                last_frame_ = PreviewClock::now();
+                if (preview_frames_++ == 0) first_frame_ = last_frame_;
+                if (displayed_iteration_ != preview_iteration_) {
+                    displayed_iteration_ = preview_iteration_;
+                    ++displayed_models_;
+                    publication_latency_ += last_frame_ - published_at_;
+                }
+            }
+#else
+            (void)drawn;
+#endif
+        }
     } catch (const std::exception& error) {
-        presenter_.reset();
+        release_presenter();
         if (report_error) report_error(QString::fromUtf8(error.what()));
     }
+}
+
+void Viewport::release_presenter() {
+#ifdef ZSPLAT_VIEWER_TRAINING
+    if (exchange_) {
+        if (training_surface_lost) training_surface_lost();
+        exchange_.reset();
+        preview_iteration_.reset();
+        displayed_iteration_.reset();
+    }
+#endif
+    presenter_.reset();
 }
 
 bool Viewport::event(QEvent* event) {
@@ -490,7 +598,7 @@ bool Viewport::event(QEvent* event) {
         const auto* surface = static_cast<QPlatformSurfaceEvent*>(event);
         if (surface->surfaceEventType() ==
             QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed)
-            presenter_.reset();
+            release_presenter();
     }
     if (event->type() == QEvent::UpdateRequest) {
         draw();

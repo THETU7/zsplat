@@ -124,6 +124,24 @@ cmake --build build-cuda-viewer --parallel 4
 ./build-cuda-viewer/zsplat_viewer_interop_check 0
 ```
 
+### 窗口内训练
+
+同一 Linux 构建提供训练面板，需要 CUDA 工具包中的 nvJPEG。点击
+`Train…`，填写含 `sparse/0` 的 COLMAP 场景目录、JPEG 目录和输出目录。
+可选择 `training.ckpt` 续训，迭代数表示本次新增的步数。也可以从命令行启动。
+
+```sh
+SCENE=/path/to/360_v2/bonsai
+./build-cuda-viewer/zsplat_viewer --train "$SCENE" --images "$SCENE/images_8" \
+    --output build-cuda-viewer/bonsai --steps 600
+```
+
+默认每 10 步尝试发布一次模型。面板分别显示已完成的训练迭代和当前图像对应的
+模型迭代，拖动、缩放和数据集相机跳转在训练时也可用。正常结束后保持当前视角，
+继续显示最后一次迭代的模型。输出目录保存 `model.ply` 和 `training.ckpt`。
+重启后可用 `Open PLY…` 打开完整模型，或用 `--resume` 继续训练。
+`--cuda-device` 选择 CUDA 设备序号，`--publish-every` 调整预览发布间隔。
+
 ## 库接口
 
 Qt/Vulkan 查看器的架构和分阶段验收条件见 [训练与模型查看器方案](docs/VIEWER.md)。

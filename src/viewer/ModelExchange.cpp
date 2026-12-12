@@ -364,7 +364,8 @@ bool ModelExchange::try_publish(const GaussianCloud& cloud,
     }
     slot.copy_recorded = true;
     ++slot.value;
-    slot.version = {iteration, count, cloud.sh_degree()};
+    slot.version = {
+        iteration, count, cloud.sh_degree(), std::chrono::steady_clock::now()};
     slot.use = SlotUse::Pending;
     state.last_iteration = iteration;
     return true;
