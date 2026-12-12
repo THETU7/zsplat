@@ -1,5 +1,8 @@
 # CUDA 光栅器
 
+社区方案、LichtFeld-Studio 对照与逐项验证计划见
+[3DGS 光栅化改进调研](RASTER_ROADMAP.md)。
+
 [Raster.h](../include/zsplat/Raster.h) 定义 `render`、`raster_backward` 和
 `RenderContext` 的张量契约。[Raster.cpp](../src/Raster.cpp) 检查输入并分配张量，
 [RasterCUDA.cu](../src/RasterCUDA.cu) 执行设备端计算。内核使用调用方当前的
