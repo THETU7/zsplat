@@ -110,6 +110,20 @@ Vulkan 和 CUDA RGB。传入模型、稀疏目录和图像 ID 时，校验以最
 ./build-viewer/zsplat_viewer_check --cuda /path/to/model.ply /path/to/scene/sparse/0 1
 ```
 
+### CUDA/Vulkan 模型交接
+
+在 Linux 上同时启用 `ZSPLAT_BUILD_VIEWER` 和 `BUILD_CUDA_MODULE`，
+构建后在支持 Vulkan 1.2 和外部时间线信号量的 NVIDIA GPU 上运行验收示例。
+参数是 CUDA 设备序号，默认为 0。示例按设备 UUID 选择同一块 Vulkan GPU，
+从 CUDA 流发布合成模型，并对照静态上传路径校验 Vulkan 渲染结果。
+
+```sh
+cmake -S . -B build-cuda-viewer -DCMAKE_CXX_COMPILER=clang++ \
+    -DCMAKE_BUILD_TYPE=Release -DZSPLAT_BUILD_VIEWER=ON -DBUILD_CUDA_MODULE=ON
+cmake --build build-cuda-viewer --parallel 4
+./build-cuda-viewer/zsplat_viewer_interop_check 0
+```
+
 ## 库接口
 
 Qt/Vulkan 查看器的架构和分阶段验收条件见 [训练与模型查看器方案](docs/VIEWER.md)。

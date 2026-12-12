@@ -30,6 +30,8 @@ public:
     void record_display(VkCommandBuffer cmd) const;
 
 private:
+    friend class ModelExchange;
+
     struct Work {
         uint32_t size;
         uint32_t width;
@@ -42,6 +44,13 @@ private:
                   VkBufferUsageFlags usage);
     Buffer storage(VkDeviceSize bytes, VkBufferUsageFlags extra_usage = 0);
     void descriptor(uint32_t binding, const Buffer& buffer);
+    void descriptor(uint32_t binding, VkBuffer buffer, VkDeviceSize bytes);
+    void reserve_projection(uint32_t count);
+    void bind_shared_cloud(VkBuffer buffer,
+                           VkDeviceSize bytes,
+                           uint32_t count,
+                           uint32_t coefficients);
+    void clear_shared_cloud();
     void reserve_bins(uint32_t capacity);
     void compute(VkCommandBuffer cmd,
                  VkPipeline pipeline,
@@ -63,6 +72,7 @@ private:
         radix_scatter_;
     VkDescriptorSet set_ = VK_NULL_HANDLE;
     uint32_t count_ = 0, coefficients_ = 1, guide_count_ = 0;
+    bool shared_cloud_ = false;
     uint32_t capacity_ = 0, instances_ = 0;
     VkExtent2D extent_{}, grid_{};
 };

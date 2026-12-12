@@ -296,7 +296,13 @@ Buffer GaussianRaster::storage(VkDeviceSize bytes,
 }
 
 void GaussianRaster::descriptor(uint32_t binding, const Buffer& buffer) {
-    const VkDescriptorBufferInfo info{buffer.get(), 0, buffer.size()};
+    descriptor(binding, buffer.get(), buffer.size());
+}
+
+void GaussianRaster::descriptor(uint32_t binding,
+                                VkBuffer buffer,
+                                VkDeviceSize bytes) {
+    const VkDescriptorBufferInfo info{buffer, 0, bytes};
     VkWriteDescriptorSet write{};
     write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     write.dstSet = set_;
@@ -306,6 +312,31 @@ void GaussianRaster::descriptor(uint32_t binding, const Buffer& buffer) {
                                         : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     write.pBufferInfo = &info;
     vkUpdateDescriptorSets(context_.device(), 1, &write, 0, nullptr);
+}
+
+void GaussianRaster::reserve_projection(uint32_t count) {
+    const auto bytes = VkDeviceSize{std::max(1U, count)} * kSplatBytes;
+    if (bytes <= projected_.size()) return;
+    projected_ = storage(bytes);
+    descriptor(2, projected_);
+}
+
+void GaussianRaster::bind_shared_cloud(VkBuffer buffer,
+                                       VkDeviceSize bytes,
+                                       uint32_t count,
+                                       uint32_t coefficients) {
+    descriptor(1, buffer, bytes);
+    count_ = count;
+    coefficients_ = coefficients;
+    instances_ = 0;
+    shared_cloud_ = true;
+}
+
+void GaussianRaster::clear_shared_cloud() {
+    if (!shared_cloud_) return;
+    if (model_.get()) descriptor(1, model_);
+    count_ = instances_ = 0;
+    shared_cloud_ = false;
 }
 
 void GaussianRaster::set_cloud(const GaussianCloud& cloud) {
@@ -354,6 +385,7 @@ void GaussianRaster::set_cloud(const GaussianCloud& cloud) {
     descriptor(2, projected_);
     count_ = static_cast<uint32_t>(size);
     coefficients_ = coefficient_count;
+    shared_cloud_ = false;
 }
 
 void GaussianRaster::set_guides(const std::vector<GuideVertex>& vertices) {
@@ -443,7 +475,7 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
 
     const auto data = camera_data(camera, options, extent_, grid_);
     camera_.write(&data, sizeof(data));
-    if (!model_.get()) {
+    if (!shared_cloud_ && !model_.get()) {
         model_ = storage(sizeof(float));
         projected_ = storage(kSplatBytes);
         descriptor(1, model_);

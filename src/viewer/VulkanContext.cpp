@@ -1,11 +1,59 @@
 #include "VulkanContext.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace zsplat::viewer {
+namespace {
+
+bool supports_interop(VkPhysicalDevice physical, const DeviceUuid& uuid) {
+    VkPhysicalDeviceIDProperties id{};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &id;
+    vkGetPhysicalDeviceProperties2(physical, &properties);
+    if (properties.properties.apiVersion < VK_API_VERSION_1_2 ||
+        std::memcmp(id.deviceUUID, uuid.data(), uuid.size()) != 0)
+        return false;
+
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{};
+    timeline.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    VkPhysicalDeviceFeatures2 features{};
+    features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    features.pNext = &timeline;
+    vkGetPhysicalDeviceFeatures2(physical, &features);
+
+    VkPhysicalDeviceExternalBufferInfo buffer{};
+    buffer.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+    buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    buffer.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkExternalBufferProperties memory{};
+    memory.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+    vkGetPhysicalDeviceExternalBufferProperties(physical, &buffer, &memory);
+
+    VkSemaphoreTypeCreateInfo type{};
+    type.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkPhysicalDeviceExternalSemaphoreInfo semaphore{};
+    semaphore.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
+    semaphore.pNext = &type;
+    semaphore.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkExternalSemaphoreProperties sync{};
+    sync.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+    vkGetPhysicalDeviceExternalSemaphoreProperties(physical, &semaphore, &sync);
+    return timeline.timelineSemaphore &&
+           (memory.externalMemoryProperties.externalMemoryFeatures &
+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
+           (sync.externalSemaphoreFeatures &
+            VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT);
+}
+
+}  // namespace
 
 void check_vk(VkResult result, const char* operation) {
     if (result != VK_SUCCESS) {
@@ -16,10 +64,12 @@ void check_vk(VkResult result, const char* operation) {
 
 VulkanContext::VulkanContext(VkInstance instance,
                              VkSurfaceKHR surface,
-                             uint32_t instance_version)
+                             uint32_t instance_version,
+                             std::optional<DeviceUuid> interop_device)
     : instance_(instance),
       owns_instance_(!instance),
-      instance_version_(instance_version) {
+      instance_version_(instance_version),
+      interop_device_(interop_device) {
     try {
         if (owns_instance_) {
             VkApplicationInfo app{};
@@ -32,7 +82,9 @@ VulkanContext::VulkanContext(VkInstance instance,
             if (enumerate_version) {
                 uint32_t supported = VK_API_VERSION_1_0;
                 check_vk(enumerate_version(&supported), "Query Vulkan version");
-                if (supported >= VK_API_VERSION_1_1)
+                if (interop_device_ && supported >= VK_API_VERSION_1_2)
+                    instance_version_ = VK_API_VERSION_1_2;
+                else if (supported >= VK_API_VERSION_1_1)
                     instance_version_ = VK_API_VERSION_1_1;
             }
             app.apiVersion = instance_version_;
@@ -42,6 +94,8 @@ VulkanContext::VulkanContext(VkInstance instance,
             check_vk(vkCreateInstance(&info, nullptr, &instance_),
                      "Create Vulkan instance");
         }
+        if (interop_device_ && instance_version_ < VK_API_VERSION_1_2)
+            throw std::runtime_error("CUDA interop requires Vulkan 1.2");
         initialize(surface);
     } catch (...) {
         release();
@@ -57,9 +111,17 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
     check_vk(vkEnumeratePhysicalDevices(instance_, &count, devices.data()),
              "List Vulkan devices");
     int best_score = -1;
-    uint32_t family = 0;
+    std::vector<const char*> required_extensions;
+    if (surface) required_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (interop_device_) {
+        required_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        required_extensions.push_back(
+            VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    }
     for (VkPhysicalDevice physical : devices) {
-        if (surface) {
+        if (interop_device_ && !supports_interop(physical, *interop_device_))
+            continue;
+        if (!required_extensions.empty()) {
             uint32_t extensions_count = 0;
             check_vk(vkEnumerateDeviceExtensionProperties(
                          physical, nullptr, &extensions_count, nullptr),
@@ -69,13 +131,16 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
                 vkEnumerateDeviceExtensionProperties(
                     physical, nullptr, &extensions_count, extensions.data()),
                 "List Vulkan device extensions");
-            bool swapchain = false;
-            for (const auto& extension : extensions) {
-                if (std::strcmp(extension.extensionName,
-                                VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0)
-                    swapchain = true;
-            }
-            if (!swapchain) continue;
+            const auto available = [&](const char* name) {
+                for (const auto& extension : extensions)
+                    if (std::strcmp(extension.extensionName, name) == 0)
+                        return true;
+                return false;
+            };
+            if (!std::all_of(required_extensions.begin(),
+                             required_extensions.end(),
+                             available))
+                continue;
         }
 
         VkPhysicalDeviceProperties properties{};
@@ -111,12 +176,16 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
             best_score = score;
             physical_ = physical;
             limits_ = properties.limits;
-            family = i;
+            family_ = i;
             break;
         }
     }
     if (!physical_)
-        throw std::runtime_error("No suitable Vulkan graphics/compute device");
+        throw std::runtime_error(
+            interop_device_
+                ? "No Vulkan device with the CUDA UUID and external "
+                  "buffer/timeline support"
+                : "No suitable Vulkan graphics/compute device");
 
     if (instance_version_ >= VK_API_VERSION_1_1 &&
         limits_.maxPerStageDescriptorStorageBuffers >= 7 &&
@@ -141,26 +210,29 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
     const float priority = 1.0F;
     VkDeviceQueueCreateInfo queue{};
     queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queue.queueFamilyIndex = family;
+    queue.queueFamilyIndex = family_;
     queue.queueCount = 1;
     queue.pQueuePriorities = &priority;
     VkDeviceCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     info.queueCreateInfoCount = 1;
     info.pQueueCreateInfos = &queue;
-    const char* extension = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-    if (surface) {
-        info.enabledExtensionCount = 1;
-        info.ppEnabledExtensionNames = &extension;
-    }
+    info.enabledExtensionCount =
+        static_cast<uint32_t>(required_extensions.size());
+    info.ppEnabledExtensionNames = required_extensions.data();
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{};
+    timeline.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    timeline.timelineSemaphore = VK_TRUE;
+    if (interop_device_) info.pNext = &timeline;
     check_vk(vkCreateDevice(physical_, &info, nullptr, &device_),
              "Create Vulkan device");
-    vkGetDeviceQueue(device_, family, 0, &queue_);
+    vkGetDeviceQueue(device_, family_, 0, &queue_);
 
     VkCommandPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pool.queueFamilyIndex = family;
+    pool.queueFamilyIndex = family_;
     check_vk(vkCreateCommandPool(device_, &pool, nullptr, &pool_),
              "Create Vulkan command pool");
 
@@ -222,13 +294,8 @@ bool VulkanContext::ready() const {
 }
 
 void VulkanContext::submit_async(VkSemaphore wait, VkSemaphore signal) {
-    check_vk(vkEndCommandBuffer(commands_), "End Vulkan command buffer");
-    check_vk(vkResetFences(device_, 1, &fence_),
-             "Reset Vulkan submission fence");
     VkSubmitInfo info{};
     info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    info.commandBufferCount = 1;
-    info.pCommandBuffers = &commands_;
     constexpr VkPipelineStageFlags stage =
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     if (wait) {
@@ -240,6 +307,36 @@ void VulkanContext::submit_async(VkSemaphore wait, VkSemaphore signal) {
         info.signalSemaphoreCount = 1;
         info.pSignalSemaphores = &signal;
     }
+    submit_commands(info);
+}
+
+void VulkanContext::submit_external(TimelinePoint wait, TimelinePoint signal) {
+    VkTimelineSemaphoreSubmitInfo timeline{};
+    timeline.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    VkSubmitInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    info.pNext = &timeline;
+    constexpr VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (wait.semaphore) {
+        info.waitSemaphoreCount = timeline.waitSemaphoreValueCount = 1;
+        info.pWaitSemaphores = &wait.semaphore;
+        info.pWaitDstStageMask = &stage;
+        timeline.pWaitSemaphoreValues = &wait.value;
+    }
+    if (signal.semaphore) {
+        info.signalSemaphoreCount = timeline.signalSemaphoreValueCount = 1;
+        info.pSignalSemaphores = &signal.semaphore;
+        timeline.pSignalSemaphoreValues = &signal.value;
+    }
+    submit_commands(info);
+}
+
+void VulkanContext::submit_commands(VkSubmitInfo info) {
+    check_vk(vkEndCommandBuffer(commands_), "End Vulkan command buffer");
+    check_vk(vkResetFences(device_, 1, &fence_),
+             "Reset Vulkan submission fence");
+    info.commandBufferCount = 1;
+    info.pCommandBuffers = &commands_;
     check_vk(vkQueueSubmit(queue_, 1, &info, fence_), "Submit Vulkan frame");
 }
 
