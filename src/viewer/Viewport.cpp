@@ -146,9 +146,10 @@ QVector3D camera_center(const CameraPose& pose,
 void add_line(std::vector<GuideVertex>& vertices,
               const QVector3D& a,
               const QVector3D& b,
-              const std::array<float, 3>& color) {
-    vertices.push_back({{a.x(), a.y(), a.z()}, color});
-    vertices.push_back({{b.x(), b.y(), b.z()}, color});
+              const std::array<float, 3>& color,
+              const std::array<float, 4>& marker = {}) {
+    vertices.push_back({{a.x(), a.y(), a.z()}, color, marker});
+    vertices.push_back({{b.x(), b.y(), b.z()}, color, marker});
 }
 
 uint32_t vulkan_version(const QWindow& window) {
@@ -490,17 +491,24 @@ void Viewport::update_guides() {
         add_line(vertices, {}, {axis, 0, 0}, {1, 0.25F, 0.25F});
         add_line(vertices, {}, {0, axis, 0}, {0.25F, 1, 0.25F});
         add_line(vertices, {}, {0, 0, axis}, {0.3F, 0.55F, 1});
+        const float marker_radius = model_radius_ * 0.025F;
         for (size_t i = 0; i < cameras_.size(); ++i) {
             if (selected_ == i) continue;
             const auto& view = cameras_[i];
             const auto orientation = camera_orientation(view.pose());
             const auto eye = camera_center(view.pose(), orientation);
             const auto& k = view.intrinsics();
-            const float depth = model_radius_ * 0.10F;
             const float left = -k.cx / k.fx,
                         right = (static_cast<float>(k.width) - k.cx) / k.fx;
             const float top = -k.cy / k.fy,
                         bottom = (static_cast<float>(k.height) - k.cy) / k.fy;
+            // Bound the farthest corner even for wide-angle and off-center
+            // cameras.
+            const float depth =
+                marker_radius /
+                std::hypot(std::max(std::abs(left), std::abs(right)),
+                           std::max(std::abs(top), std::abs(bottom)),
+                           1.0F);
             const QVector3D rays[] = {{left, top, 1},
                                       {right, top, 1},
                                       {right, bottom, 1},
@@ -509,9 +517,12 @@ void Viewport::update_guides() {
             for (size_t j = 0; j < 4; ++j)
                 corners[j] = eye + depth * orientation.rotatedVector(rays[j]);
             const std::array<float, 3> color{0.22F, 0.75F, 0.85F};
+            const std::array<float, 4> marker{
+                eye.x(), eye.y(), eye.z(), marker_radius};
             for (size_t j = 0; j < 4; ++j) {
-                add_line(vertices, eye, corners[j], color);
-                add_line(vertices, corners[j], corners[(j + 1) % 4], color);
+                add_line(vertices, eye, corners[j], color, marker);
+                add_line(
+                    vertices, corners[j], corners[(j + 1) % 4], color, marker);
             }
         }
     }

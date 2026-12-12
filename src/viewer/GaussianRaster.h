@@ -12,6 +12,8 @@ namespace zsplat::viewer {
 struct GuideVertex {
     std::array<float, 3> position;
     std::array<float, 3> color;
+    // World-space center and bounding radius. A zero radius leaves axes fixed.
+    std::array<float, 4> marker{};
 };
 
 class GaussianRaster {

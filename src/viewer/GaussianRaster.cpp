@@ -122,11 +122,12 @@ auto display_pipeline(VkDevice device,
         0, sizeof(GuideVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     const VkVertexInputAttributeDescription attributes[] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GuideVertex, position)},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GuideVertex, color)}};
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GuideVertex, color)},
+        {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(GuideVertex, marker)}};
     if (guides) {
         input.vertexBindingDescriptionCount = 1;
         input.pVertexBindingDescriptions = &binding;
-        input.vertexAttributeDescriptionCount = 2;
+        input.vertexAttributeDescriptionCount = 3;
         input.pVertexAttributeDescriptions = attributes;
     }
     VkPipelineInputAssemblyStateCreateInfo assembly{};
