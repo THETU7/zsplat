@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <QAction>
 #include <QApplication>
+#include <QBuffer>
+#include <QCloseEvent>
 #include <QComboBox>
 #include <QCommandLineParser>
 #include <QDebug>
@@ -18,6 +21,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "McpServer.h"
 #include "Viewport.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Ply.h"
@@ -27,6 +31,68 @@
 
 namespace zsplat::viewer {
 namespace {
+
+QJsonValue iteration_value(std::optional<uint64_t> iteration) {
+    if (!iteration) return QJsonValue::Null;
+    if (*iteration > static_cast<uint64_t>(std::numeric_limits<qint64>::max()))
+        return QString::number(*iteration);
+    return static_cast<qint64>(*iteration);
+}
+
+#ifdef ZSPLAT_VIEWER_TRAINING
+QJsonObject training_status(const TrainingTask& task) {
+    if (task.id.isEmpty()) return {{"phase", "idle"}};
+    const auto& progress = task.progress;
+    QString phase;
+    switch (progress.phase) {
+        case TrainingPhase::Loading:
+            phase = "loading";
+            break;
+        case TrainingPhase::Running:
+            phase = "running";
+            break;
+        case TrainingPhase::PublishingFinal:
+            phase = "publishing_final";
+            break;
+        case TrainingPhase::Saving:
+            phase = "saving";
+            break;
+        case TrainingPhase::Complete:
+            phase =
+                task.waiting_for_preview ? "waiting_for_preview" : "complete";
+            break;
+        case TrainingPhase::Stopped:
+            phase = "stopped";
+            break;
+        case TrainingPhase::Failed:
+            phase = "failed";
+            break;
+    }
+    QJsonObject result{
+        {"task_id", task.id},
+        {"phase", phase},
+        {"stop_requested", task.stopping},
+        {"can_stop", task.can_stop},
+        {"training_iteration", iteration_value(progress.iteration)},
+        {"target_iteration", iteration_value(progress.target)},
+        {"displayed_model_iteration",
+         iteration_value(task.displayed_iteration)},
+        {"gaussians", static_cast<qint64>(progress.gaussians)},
+        {"cloned", static_cast<qint64>(progress.cloned)},
+        {"split", static_cast<qint64>(progress.split)},
+        {"pruned", static_cast<qint64>(progress.pruned)},
+        {"loss",
+         progress.loss ? QJsonValue(*progress.loss)
+                       : QJsonValue(QJsonValue::Null)}};
+    if (!task.model_path.isEmpty())
+        result["artifacts"] =
+            QJsonObject{{"model_ply", task.model_path},
+                        {"training_checkpoint", task.checkpoint_path}};
+    if (!progress.error.empty())
+        result["failure_reason"] = QString::fromStdString(progress.error);
+    return result;
+}
+#endif
 
 class ViewerWindow : public QMainWindow {
 public:
@@ -38,6 +104,10 @@ public:
         viewport_->report_error = [this](const QString& error) {
             show_error(error);
         };
+        viewport_->camera_changed = [this] {
+            const auto index = viewport_->selected_camera();
+            cameras_->setCurrentIndex(index ? static_cast<int>(*index) : -1);
+        };
 
         auto* toolbar = addToolBar(tr("Viewer"));
         toolbar->setMovable(false);
@@ -47,14 +117,14 @@ public:
                                              tr("Open Gaussian model"),
                                              {},
                                              tr("Gaussian models (*.ply)"));
-            if (!path.isEmpty()) load_model(path);
+            if (!path.isEmpty()) run([&] { load_model(path); });
         });
         open->setShortcut(QKeySequence::Open);
         auto* open_cameras =
             toolbar->addAction(tr("Open COLMAP…"), this, [this] {
                 const auto path = QFileDialog::getExistingDirectory(
                     this, tr("Open COLMAP sparse directory"));
-                if (!path.isEmpty()) load_cameras(path);
+                if (!path.isEmpty()) run([&] { load_cameras(path); });
             });
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_ =
@@ -69,17 +139,21 @@ public:
         };
         training_->scene_ready = [this](TrainingScene scene) {
             std::vector<PinholeCamera> views;
-            QStringList labels;
+            std::vector<CameraEntry> entries;
             views.reserve(scene.views.size());
             for (const auto& view : scene.views) {
                 views.push_back(view.camera);
-                labels.push_back(camera_label(view.id, view.name));
+                entries.push_back({view.id, QString::fromStdString(view.name)});
             }
             viewport_->set_training_scene(
                 scene.points, std::move(views), scene.options);
-            set_camera_labels(labels);
+            set_camera_entries(std::move(entries));
+            colmap_path_ = QString::fromStdString(
+                (training_->scene_path() / "sparse/0").string());
+            model_path_.clear();
+            setWindowTitle(tr("zsplat Viewer"));
             statusBar()->showMessage(
-                tr("%1 registered cameras").arg(labels.size()));
+                tr("%1 registered cameras").arg(camera_entries_.size()));
         };
 #else
         (void)cuda_ordinal;
@@ -90,11 +164,11 @@ public:
             run([this] { viewport_->frame_model(); });
         });
         frame->setShortcut(Qt::Key_F);
-        auto* guides = toolbar->addAction(tr("Guides"));
-        guides->setCheckable(true);
-        guides->setChecked(true);
-        connect(guides, &QAction::toggled, this, [this](bool on) {
-            run([this, on] { viewport_->show_guides(on); });
+        guides_ = toolbar->addAction(tr("Guides"));
+        guides_->setCheckable(true);
+        guides_->setChecked(true);
+        connect(guides_, &QAction::triggered, this, [this](bool on) {
+            run([this, on] { set_guides(on); });
         });
         toolbar->addSeparator();
         toolbar->addWidget(new QLabel(tr("Camera  "), toolbar));
@@ -106,7 +180,7 @@ public:
         toolbar->addWidget(cameras_);
         connect(cameras_, &QComboBox::activated, this, [this](int index) {
             run([this, index] {
-                viewport_->jump_to(static_cast<size_t>(index));
+                jump_to(camera_entries_.at(static_cast<size_t>(index)).id);
             });
         });
 
@@ -118,59 +192,51 @@ public:
     }
 
 #ifdef ZSPLAT_VIEWER_TRAINING
-    void start_training(ColmapTrainingConfig config, uint64_t publish_every) {
-        training_->launch(std::move(config), publish_every);
+    QString start_training(ColmapTrainingConfig config,
+                           uint64_t publish_every) {
+        return training_->launch(std::move(config), publish_every);
     }
 #endif
 
-    void load_model(const QString& path) {
-        run([this, &path] {
-            auto model = load_gaussian_ply(path.toStdString());
-            const auto count = model.size();
-            viewport_->set_model(std::move(model));
+    QJsonObject load_model(const QString& path) {
+        require_scene_idle();
+        auto model = load_gaussian_ply(path.toStdString());
+        const auto count = model.size();
+        viewport_->set_model(std::move(model));
+        model_path_ = QFileInfo(path).absoluteFilePath();
 #ifdef ZSPLAT_VIEWER_TRAINING
-            training_->show_static_model();
+        training_->show_static_model();
 #endif
-            statusBar()->showMessage(tr("%1 Gaussians").arg(count));
-            setWindowTitle(
-                tr("%1 — zsplat Viewer").arg(QFileInfo(path).fileName()));
-            cameras_->setCurrentIndex(-1);
-        });
+        statusBar()->showMessage(tr("%1 Gaussians").arg(count));
+        setWindowTitle(
+            tr("%1 — zsplat Viewer").arg(QFileInfo(path).fileName()));
+        return {{"path", model_path_},
+                {"gaussians", static_cast<qint64>(count)}};
     }
 
-    void load_cameras(const QString& path) {
-        run([this, &path] {
-            auto scene = load_colmap_sparse({path.toStdString(), {}});
-            std::sort(
-                scene.images.begin(),
-                scene.images.end(),
-                [](const Image& a, const Image& b) { return a.id < b.id; });
-            std::vector<PinholeCamera> views;
-            QStringList labels;
-            views.reserve(scene.images.size());
-            for (const auto& image : scene.images) {
-                views.push_back(pinhole_camera_for(scene, image));
-                labels.push_back(camera_label(image.id, image.name));
-            }
-            viewport_->set_cameras(std::move(views));
-            set_camera_labels(labels);
-            statusBar()->showMessage(
-                tr("%1 registered cameras").arg(labels.size()));
-        });
+    QJsonObject load_cameras(const QString& path) {
+        require_scene_idle();
+        auto scene = load_colmap_sparse({path.toStdString(), {}});
+        std::sort(scene.images.begin(),
+                  scene.images.end(),
+                  [](const Image& a, const Image& b) { return a.id < b.id; });
+        std::vector<PinholeCamera> views;
+        std::vector<CameraEntry> entries;
+        views.reserve(scene.images.size());
+        for (const auto& image : scene.images) {
+            views.push_back(pinhole_camera_for(scene, image));
+            entries.push_back({image.id, QString::fromStdString(image.name)});
+        }
+        viewport_->set_cameras(std::move(views));
+        set_camera_entries(std::move(entries));
+        colmap_path_ = QFileInfo(path).absoluteFilePath();
+        statusBar()->showMessage(
+            tr("%1 registered cameras").arg(camera_entries_.size()));
+        return {{"path", colmap_path_},
+                {"camera_count", static_cast<qint64>(camera_entries_.size())}};
     }
 
-private:
-    QString camera_label(int64_t id, const std::string& name) const {
-        return tr("%1 · %2").arg(id).arg(QString::fromStdString(name));
-    }
-
-    void set_camera_labels(const QStringList& labels) {
-        cameras_->clear();
-        cameras_->addItems(labels);
-        cameras_->setCurrentIndex(-1);
-        cameras_->setEnabled(!labels.empty());
-    }
-
+    void register_tools(McpServer& server);
     void run(const std::function<void()>& action) {
         try {
             action();
@@ -179,6 +245,72 @@ private:
         }
     }
 
+protected:
+    void closeEvent(QCloseEvent* event) override {
+        closing_ = true;
+        viewport_->cancel_capture("The viewer window closed");
+#ifdef ZSPLAT_VIEWER_TRAINING
+        training_->shutdown();
+#endif
+        QMainWindow::closeEvent(event);
+    }
+
+private:
+    struct CameraEntry {
+        int64_t id;
+        QString name;
+    };
+
+    void set_camera_entries(std::vector<CameraEntry> entries) {
+        camera_entries_ = std::move(entries);
+        cameras_->clear();
+        for (const auto& entry : camera_entries_)
+            cameras_->addItem(tr("%1 · %2").arg(entry.id).arg(entry.name));
+        cameras_->setCurrentIndex(-1);
+        cameras_->setEnabled(!camera_entries_.empty());
+    }
+
+    void jump_to(int64_t id) {
+        const auto entry = std::find_if(
+            camera_entries_.begin(),
+            camera_entries_.end(),
+            [id](const CameraEntry& camera) { return camera.id == id; });
+        if (entry == camera_entries_.end())
+            throw std::invalid_argument("Unknown COLMAP image ID");
+        viewport_->jump_to(
+            static_cast<size_t>(entry - camera_entries_.begin()));
+    }
+
+    void set_guides(bool visible) {
+        viewport_->show_guides(visible);
+        guides_->setChecked(visible);
+    }
+
+    void require_scene_idle() const {
+#ifdef ZSPLAT_VIEWER_TRAINING
+        if (training_->active())
+            throw std::runtime_error(
+                "Scene loading is unavailable during training");
+#endif
+    }
+
+    QJsonValue selected_camera_id() const {
+        const auto selected = viewport_->selected_camera();
+        return selected ? QJsonValue(static_cast<qint64>(
+                              camera_entries_.at(*selected).id))
+                        : QJsonValue(QJsonValue::Null);
+    }
+
+    QJsonValue displayed_iteration() const {
+#ifdef ZSPLAT_VIEWER_TRAINING
+        return iteration_value(viewport_->displayed_iteration());
+#else
+        return iteration_value(std::nullopt);
+#endif
+    }
+
+    QJsonObject state() const;
+
     void show_error(const QString& error) {
         statusBar()->showMessage(error);
         qWarning().noquote() << error;
@@ -186,10 +318,257 @@ private:
 
     Viewport* viewport_;
     QComboBox* cameras_;
+    QAction* guides_;
+    std::vector<CameraEntry> camera_entries_;
+    QString model_path_;
+    QString colmap_path_;
+    bool closing_ = false;
 #ifdef ZSPLAT_VIEWER_TRAINING
     std::unique_ptr<TrainingPanel> training_;
 #endif
 };
+
+QJsonObject ViewerWindow::state() const {
+    const auto camera = viewport_->current_camera();
+    const auto& intrinsics = camera.intrinsics();
+    const auto& pose = camera.pose();
+    const QJsonObject camera_state{
+        {"camera_id", selected_camera_id()},
+        {"rotation_wxyz",
+         QJsonArray{pose.rotation_wxyz[0],
+                    pose.rotation_wxyz[1],
+                    pose.rotation_wxyz[2],
+                    pose.rotation_wxyz[3]}},
+        {"translation",
+         QJsonArray{
+             pose.translation[0], pose.translation[1], pose.translation[2]}},
+        {"intrinsics",
+         QJsonObject{{"width", static_cast<qint64>(intrinsics.width)},
+                     {"height", static_cast<qint64>(intrinsics.height)},
+                     {"fx", intrinsics.fx},
+                     {"fy", intrinsics.fy},
+                     {"cx", intrinsics.cx},
+                     {"cy", intrinsics.cy}}}};
+    QJsonObject result{
+        {"frame_id", iteration_value(viewport_->frame_id())},
+        {"model_iteration", displayed_iteration()},
+        {"has_model", viewport_->has_model()},
+        {"model_path", model_path_},
+        {"colmap_path", colmap_path_},
+        {"camera_count", static_cast<qint64>(camera_entries_.size())},
+        {"camera", camera_state},
+        {"guides_visible", viewport_->guides_visible()},
+        {"viewport_exposed", viewport_->isExposed()},
+        {"waiting_for_user", QApplication::activeModalWidget() != nullptr},
+        {"closing", closing_}};
+#ifdef ZSPLAT_VIEWER_TRAINING
+    result["training_available"] = true;
+    result["training"] = training_status(training_->task());
+#else
+    result["training_available"] = false;
+#endif
+    return result;
+}
+
+void ViewerWindow::register_tools(McpServer& server) {
+    const auto add = [this, &server](
+                         QString name,
+                         QString description,
+                         std::vector<ToolParameter> parameters,
+                         std::function<QJsonObject(const QJsonObject&)> command,
+                         bool mutates = true) {
+        server.add_tool(
+            std::move(name),
+            std::move(description),
+            std::move(parameters),
+            [this, command = std::move(command), mutates](
+                const QJsonObject& args, const ToolReply& reply) {
+                if (closing_) {
+                    McpServer::tool_error(
+                        reply, "closing", "The viewer is closing");
+                } else if (mutates && QApplication::activeModalWidget()) {
+                    McpServer::tool_error(
+                        reply,
+                        "waiting_for_user",
+                        "Finish the open viewer dialog first");
+                } else {
+                    reply(command(args), {});
+                }
+            });
+    };
+    add("scene.open_ply",
+        "Open a Graphdeco PLY and frame the model. "
+        "Available when training is idle.",
+        {{"path", "string", "Path to the Graphdeco PLY"}},
+        [this](const auto& args) {
+            return load_model(args.value("path").toString());
+        });
+    add("scene.open_colmap",
+        "Load COLMAP cameras and frame the view. "
+        "Available when training is idle.",
+        {{"path",
+          "string",
+          "Path to the COLMAP sparse reconstruction directory"}},
+        [this](const auto& args) {
+            return load_cameras(args.value("path").toString());
+        });
+    add(
+        "camera.list",
+        "List registered cameras and the selected COLMAP image ID.",
+        {},
+        [this](const auto&) {
+            QJsonArray cameras;
+            for (const auto& entry : camera_entries_)
+                cameras.append(
+                    QJsonObject{{"camera_id", static_cast<qint64>(entry.id)},
+                                {"name", entry.name}});
+            return QJsonObject{{"cameras", cameras},
+                               {"selected_camera_id", selected_camera_id()}};
+        },
+        false);
+    add("camera.jump_to",
+        "Set the live camera to a registered COLMAP image pose.",
+        {{"camera_id", "integer", "COLMAP image ID from camera.list"}},
+        [this](const auto& args) {
+            jump_to(args.value("camera_id").toInteger());
+            return state();
+        });
+    add("camera.frame_model",
+        "Reset the live camera to frame the model.",
+        {},
+        [this](const auto&) {
+            viewport_->frame_model();
+            return state();
+        });
+    add("camera.orbit",
+        "Orbit the live camera around its pivot.",
+        {{"yaw_degrees", "number", "Yaw angle about the world Y axis"},
+         {"pitch_degrees", "number", "Pitch angle about the camera X axis"}},
+        [this](const auto& args) {
+            viewport_->orbit(args.value("yaw_degrees").toDouble(),
+                             args.value("pitch_degrees").toDouble());
+            return state();
+        });
+    add("camera.pan",
+        "Pan the live camera as a viewport drag.",
+        {{"dx_pixels",
+          "number",
+          "Horizontal drag in logical pixels, right is positive"},
+         {"dy_pixels",
+          "number",
+          "Vertical drag in logical pixels, down is positive"}},
+        [this](const auto& args) {
+            viewport_->pan(args.value("dx_pixels").toDouble(),
+                           args.value("dy_pixels").toDouble());
+            return state();
+        });
+    add("camera.zoom",
+        "Scale the live camera's orbit distance.",
+        {{"factor", "number", "Positive scale factor, below 1 zooms in"}},
+        [this](const auto& args) {
+            viewport_->zoom(args.value("factor").toDouble());
+            return state();
+        });
+    add("viewport.set_guides",
+        "Set the visibility of axes and camera frustums.",
+        {{"visible", "boolean", "Show viewport guides"}},
+        [this](const auto& args) {
+            set_guides(args.value("visible").toBool());
+            return state();
+        });
+    add(
+        "viewer.get_state",
+        "Read the live camera, scene, latest presented "
+        "frame ID, and training status.",
+        {},
+        [this](const auto&) { return state(); },
+        false);
+    server.add_tool(
+        "viewport.capture",
+        "Return a PNG of the next presented Vulkan frame with the "
+        "current guides, frame ID, camera ID and model iteration. "
+        "Requires an exposed viewport and an available capture slot.",
+        {},
+        [this](const QJsonObject&, const ToolReply& reply) {
+            if (closing_) {
+                McpServer::tool_error(
+                    reply, "closing", "The viewer is closing");
+                return;
+            }
+            viewport_->capture([this, reply](QImage image,
+                                             const QString& error) {
+                if (!error.isEmpty()) {
+                    McpServer::tool_error(reply, "capture_failed", error);
+                    return;
+                }
+                QBuffer png;
+                if (!png.open(QIODevice::WriteOnly) ||
+                    !image.save(&png, "PNG")) {
+                    McpServer::tool_error(reply,
+                                          "capture_failed",
+                                          "Could not encode the viewport PNG");
+                    return;
+                }
+                reply(
+                    {{"frame_id", iteration_value(viewport_->frame_id())},
+                     {"model_iteration", displayed_iteration()},
+                     {"camera_id", selected_camera_id()},
+                     {"width", image.width()},
+                     {"height", image.height()}},
+                    {QJsonObject{
+                        {"type", "image"},
+                        {"mimeType", "image/png"},
+                        {"data", QString::fromLatin1(png.data().toBase64())}}});
+            });
+        });
+#ifdef ZSPLAT_VIEWER_TRAINING
+    add("training.start",
+        "Start or resume COLMAP training in this viewer. "
+        "Returns the new task ID. Requires CUDA/Vulkan interop and an idle "
+        "viewer.",
+        {{"scene_path", "string", "Scene directory containing sparse/0"},
+         {"images_path", "string", "Training JPEG directory"},
+         {"output_path", "string", "Directory for model.ply and training.ckpt"},
+         {"checkpoint_path", "string", "Checkpoint to resume from", false},
+         {"steps", "integer", "Additional iterations (default 1000)", false},
+         {"publish_every", "integer", "Preview interval (default 10)", false}},
+        [this](const auto& args) {
+            const auto path = [&args](const char* name) {
+                return args.value(name).toString().toStdString();
+            };
+            const auto id = start_training(
+                {path("scene_path"),
+                 path("images_path"),
+                 path("output_path"),
+                 path("checkpoint_path"),
+                 static_cast<uint64_t>(args.value("steps").toInteger(1000))},
+                static_cast<uint64_t>(
+                    args.value("publish_every").toInteger(10)));
+            return training_status(training_->task(id));
+        });
+    const ToolParameter task_id{
+        "task_id", "string", "Task ID (defaults to the latest task)", false};
+    add("training.stop",
+        "Request cancellation before final saving and return "
+        "the task status. Check can_stop to see whether cancellation is "
+        "available.",
+        {task_id},
+        [this](const auto& args) {
+            return training_status(
+                training_->stop(args.value("task_id").toString()));
+        });
+    add(
+        "training.get_status",
+        "Read a training task's phase, iterations, "
+        "metrics and saved artifact paths.",
+        {task_id},
+        [this](const auto& args) {
+            return training_status(
+                training_->task(args.value("task_id").toString()));
+        },
+        false);
+#endif
+}
 
 }  // namespace
 }  // namespace zsplat::viewer
@@ -205,6 +584,9 @@ int main(int argc, char** argv) {
     const QCommandLineOption colmap(
         "colmap", "COLMAP sparse reconstruction directory", "sparse-dir");
     parser.addOption(colmap);
+    const QCommandLineOption mcp_port(
+        "mcp-port", "Serve native MCP tools on 127.0.0.1", "port");
+    parser.addOption(mcp_port);
 #ifdef ZSPLAT_VIEWER_TRAINING
     const QCommandLineOption train(
         "train", "Train a COLMAP scene", "scene-dir");
@@ -227,6 +609,12 @@ int main(int argc, char** argv) {
         {train, images, output, steps, resume, publish, cuda_device});
 #endif
     parser.process(app);
+    quint16 port = 0;
+    if (parser.isSet(mcp_port)) {
+        bool valid = false;
+        port = parser.value(mcp_port).toUShort(&valid);
+        if (!valid || !port) parser.showHelp(2);
+    }
     const auto args = parser.positionalArguments();
     if (args.size() > 1) parser.showHelp(2);
     int cuda_ordinal = 0;
@@ -273,13 +661,27 @@ int main(int argc, char** argv) {
         return 1;
     }
     zsplat::viewer::ViewerWindow window(instance, cuda_ordinal);
-    if (!args.empty()) window.load_model(args.front());
-    if (parser.isSet(colmap)) window.load_cameras(parser.value(colmap));
+    zsplat::viewer::McpServer mcp;
+    if (port) {
+        window.register_tools(mcp);
+        if (!mcp.start(port)) {
+            qCritical().noquote()
+                << "Could not start MCP listener:" << mcp.errorString();
+            return 1;
+        }
+        qInfo().noquote()
+            << QString("MCP listening on http://127.0.0.1:%1/mcp").arg(port);
+    }
+    if (!args.empty()) window.run([&] { window.load_model(args.front()); });
+    if (parser.isSet(colmap))
+        window.run([&] { window.load_cameras(parser.value(colmap)); });
     window.show();
 #ifdef ZSPLAT_VIEWER_TRAINING
     if (training)
         QTimer::singleShot(0, &window, [&window, &training, publish_every] {
-            window.start_training(std::move(*training), publish_every);
+            window.run([&] {
+                window.start_training(std::move(*training), publish_every);
+            });
         });
 #endif
     return app.exec();

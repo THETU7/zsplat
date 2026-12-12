@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <QImage>
 #include <QPointF>
 #include <QQuaternion>
 #include <QVector3D>
@@ -33,7 +34,19 @@ public:
     void jump_to(size_t index);
     void frame_model();
     void show_guides(bool visible);
+    void orbit(double yaw_degrees, double pitch_degrees);
+    void pan(double dx_pixels, double dy_pixels);
+    void zoom(double factor);
+    std::optional<size_t> selected_camera() const { return selected_; }
+    bool guides_visible() const { return guides_visible_; }
+    bool has_model() const;
+    PinholeCamera current_camera() const;
+    uint64_t frame_id() const { return frame_id_; }
+    using Capture = std::function<void(QImage, QString)>;
+    void capture(Capture reply);
+    void cancel_capture(const QString& reason);
     std::function<void(const QString&)> report_error;
+    std::function<void()> camera_changed;
 #ifdef ZSPLAT_VIEWER_TRAINING
     ModelExchange& begin_training(int cuda_ordinal);
     void poll_training();
@@ -61,6 +74,7 @@ private:
     void release_presenter();
     void update_bounds(const zt::Tensor& points);
     void update_guides();
+    void free_camera();
     PinholeCamera camera(uint32_t width, uint32_t height) const;
 
     std::unique_ptr<FramePresenter> presenter_;
@@ -86,6 +100,10 @@ private:
     float model_radius_ = 1;
     float distance_ = 3;
     bool guides_visible_ = true;
+    bool guides_dirty_ = true;
+    uint64_t frame_id_ = 0;
+    uint64_t capture_request_ = 0;
+    Capture capture_;
 };
 
 }  // namespace zsplat::viewer

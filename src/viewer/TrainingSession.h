@@ -48,7 +48,7 @@ public:
     TrainingSession(const TrainingSession&) = delete;
     TrainingSession& operator=(const TrainingSession&) = delete;
 
-    void stop();
+    bool stop();
     TrainingProgress progress() const;
     std::optional<TrainingScene> take_scene();
 

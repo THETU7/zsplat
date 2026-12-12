@@ -10,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
@@ -87,24 +88,15 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
     stop_->setEnabled(false);
     timer_->setInterval(33);
     connect(timer_, &QTimer::timeout, this, [this] { tick(); });
-    connect(stop_, &QPushButton::clicked, this, [this] {
-        if (!session_) return;
-        stopping_ = true;
-        session_->stop();
-        stop_->setEnabled(false);
-        set_status(tr("Stopping…"));
-    });
+    connect(stop_, &QPushButton::clicked, this, [this] { stop(); });
     viewport_.training_surface_lost = [this] {
-        if (session_) {
-            finish();
-            set_status(tr("Training preview closed"));
-        }
+        if (session_) fail(tr("Training preview closed"));
     };
 }
 
 TrainingPanel::~TrainingPanel() {
     viewport_.training_surface_lost = {};
-    session_.reset();
+    shutdown();
 }
 
 void TrainingPanel::configure() {
@@ -146,18 +138,39 @@ void TrainingPanel::configure() {
     form->addRow(buttons);
     dialog.resize(560, dialog.sizeHint().height());
     if (dialog.exec() == QDialog::Accepted) {
-        launch({scene->text().trimmed().toStdString(),
-                images->text().trimmed().toStdString(),
-                output->text().trimmed().toStdString(),
-                checkpoint->text().trimmed().toStdString(),
-                static_cast<uint64_t>(steps->value())},
-               static_cast<uint64_t>(interval->value()));
+        try {
+            launch({scene->text().trimmed().toStdString(),
+                    images->text().trimmed().toStdString(),
+                    output->text().trimmed().toStdString(),
+                    checkpoint->text().trimmed().toStdString(),
+                    static_cast<uint64_t>(steps->value())},
+                   static_cast<uint64_t>(interval->value()));
+        } catch (const std::exception& error) {
+            QMessageBox::warning(
+                this, tr("Training"), QString::fromUtf8(error.what()));
+        }
     }
 }
 
-void TrainingPanel::launch(ColmapTrainingConfig config,
-                           uint64_t publish_every) {
-    if (active()) return;
+QString TrainingPanel::launch(ColmapTrainingConfig config,
+                              uint64_t publish_every) {
+    if (active()) throw std::runtime_error("Training is already active");
+    if (config.scene.empty() || config.images.empty() ||
+        config.output.empty() || !config.steps || !publish_every)
+        throw std::invalid_argument(
+            "Training requires scene, image and output paths and positive "
+            "iteration and publication counts");
+    config.scene = std::filesystem::absolute(config.scene);
+    config.images = std::filesystem::absolute(config.images);
+    config.output = std::filesystem::absolute(config.output);
+    if (!config.checkpoint.empty())
+        config.checkpoint = std::filesystem::absolute(config.checkpoint);
+    config.device = zt::Device(zt::kCUDA, cuda_ordinal_);
+    auto& exchange = viewport_.begin_training(cuda_ordinal_);
+    session_ =
+        std::make_unique<TrainingSession>(config, publish_every, exchange);
+    task_ = {};
+    task_.id = QStringLiteral("training-%1").arg(++next_task_id_);
     show();
     raise();
     artifacts_->clear();
@@ -165,24 +178,70 @@ void TrainingPanel::launch(ColmapTrainingConfig config,
          {training_iteration_, model_iteration_, loss_, gaussians_, density_})
         label->setText(tr("—"));
     config_ = std::move(config);
-    config_.device = zt::Device(zt::kCUDA, cuda_ordinal_);
     publish_every_ = publish_every;
-    stopping_ = false;
-    try {
-        auto& exchange = viewport_.begin_training(cuda_ordinal_);
-        session_ = std::make_unique<TrainingSession>(
-            config_, publish_every_, exchange);
-        set_status(tr("Loading scene…"));
-        stop_->setEnabled(true);
-        if (busy_changed) busy_changed(true);
-        timer_->start();
-    } catch (const std::exception& error) {
-        set_status(QString::fromUtf8(error.what()));
-        qWarning() << error.what();
+    set_status(tr("Loading scene…"));
+    stop_->setEnabled(true);
+    if (busy_changed) busy_changed(true);
+    timer_->start();
+    return task_.id;
+}
+
+TrainingTask TrainingPanel::task(const QString& id) {
+    if (!id.isEmpty() && id != task_.id) {
+        const auto it = finished_.constFind(id);
+        if (it == finished_.cend())
+            throw std::invalid_argument("Unknown training task ID");
+        return it.value();
     }
+    const auto current = snapshot();
+    const auto phase = current.progress.phase;
+    if (session_ &&
+        (phase == TrainingPhase::Stopped || phase == TrainingPhase::Failed ||
+         (phase == TrainingPhase::Complete && !current.waiting_for_preview))) {
+        // Report a terminal task only once the worker has been joined and
+        // the panel has released its scene and training commands.
+        tick();
+        return task_;
+    }
+    return current;
+}
+
+TrainingTask TrainingPanel::snapshot() const {
+    auto result = task_;
+    if (!session_) return result;
+    result.progress = session_->progress();
+    result.displayed_iteration = viewport_.displayed_iteration();
+    const auto phase = result.progress.phase;
+    result.can_stop =
+        !result.stopping &&
+        (phase == TrainingPhase::Loading || phase == TrainingPhase::Running ||
+         phase == TrainingPhase::PublishingFinal);
+    if (phase == TrainingPhase::Complete) {
+        result.model_path =
+            QString::fromStdString((config_.output / "model.ply").string());
+        result.checkpoint_path =
+            QString::fromStdString((config_.output / "training.ckpt").string());
+        result.waiting_for_preview =
+            result.displayed_iteration != result.progress.target;
+    }
+    return result;
+}
+
+TrainingTask TrainingPanel::stop(const QString& id) {
+    const auto current = task(id);
+    if (!current.can_stop || !session_->stop()) return task(id);
+    task_.stopping = true;
+    stop_->setEnabled(false);
+    set_status(tr("Stopping…"));
+    return task(id);
 }
 
 void TrainingPanel::show_static_model() { model_iteration_->setText(tr("—")); }
+
+void TrainingPanel::shutdown() {
+    timer_->stop();
+    session_.reset();
+}
 
 void TrainingPanel::tick() {
     if (!session_) return;
@@ -190,8 +249,10 @@ void TrainingPanel::tick() {
         if (auto scene = session_->take_scene(); scene && scene_ready)
             scene_ready(std::move(*scene));
         viewport_.poll_training();
-        const auto progress = session_->progress();
-        const auto displayed = viewport_.displayed_iteration();
+        const auto current = snapshot();
+        const auto& progress = current.progress;
+        const auto& displayed = current.displayed_iteration;
+        stop_->setEnabled(current.can_stop);
         if (progress.target) {
             training_iteration_->setText(
                 tr("%1 / %2").arg(progress.iteration).arg(progress.target));
@@ -209,10 +270,11 @@ void TrainingPanel::tick() {
             case TrainingPhase::Loading:
                 break;
             case TrainingPhase::Running:
-                if (!stopping_) set_status(tr("Training"));
+                if (!current.stopping) set_status(tr("Training"));
                 break;
             case TrainingPhase::PublishingFinal:
-                if (!stopping_) set_status(tr("Publishing final model…"));
+                if (!current.stopping)
+                    set_status(tr("Publishing final model…"));
                 break;
             case TrainingPhase::Saving:
                 stop_->setEnabled(false);
@@ -224,7 +286,7 @@ void TrainingPanel::tick() {
                 artifacts_->setText(tr("Saved in %1\nmodel.ply\ntraining.ckpt")
                                         .arg(QDir::toNativeSeparators(path)));
                 stop_->setEnabled(false);
-                if (displayed == progress.target) {
+                if (!current.waiting_for_preview) {
                     set_status(tr("Complete"));
                     const auto timing = viewport_.preview_timing();
                     qInfo().noquote()
@@ -241,7 +303,7 @@ void TrainingPanel::tick() {
                                .arg(progress.steps_per_second, 0, 'f', 1)
                                .arg(timing.frames_per_second, 0, 'f', 1)
                                .arg(timing.mean_publication_ms, 0, 'f', 1);
-                    finish();
+                    finish(current);
                 } else {
                     set_status(tr("Saved · waiting for final preview"));
                 }
@@ -249,23 +311,33 @@ void TrainingPanel::tick() {
             }
             case TrainingPhase::Stopped:
                 set_status(tr("Stopped"));
-                finish();
+                finish(current);
                 break;
             case TrainingPhase::Failed:
                 set_status(QString::fromStdString(progress.error));
                 qWarning().noquote() << state_->text();
-                finish();
+                finish(current);
                 break;
         }
     } catch (const std::exception& error) {
-        set_status(QString::fromUtf8(error.what()));
-        qWarning() << error.what();
-        finish();
+        fail(QString::fromUtf8(error.what()));
     }
 }
 
-void TrainingPanel::finish() {
+void TrainingPanel::fail(const QString& error) {
+    auto failed = snapshot();
+    failed.progress.phase = TrainingPhase::Failed;
+    failed.progress.error = error.toStdString();
+    failed.can_stop = failed.waiting_for_preview = false;
+    set_status(error);
+    qWarning().noquote() << error;
+    finish(std::move(failed));
+}
+
+void TrainingPanel::finish(TrainingTask task) {
     timer_->stop();
+    task_ = std::move(task);
+    finished_[task_.id] = task_;
     session_.reset();
     stop_->setEnabled(false);
     if (busy_changed) busy_changed(false);

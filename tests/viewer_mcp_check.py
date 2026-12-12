@@ -1,0 +1,180 @@
+"""Integration check against an exposed zsplat_viewer window with --mcp-port."""
+
+import argparse
+import base64
+import http.client
+import json
+from pathlib import Path
+import struct
+import tempfile
+import time
+
+
+class Client:
+    def __init__(self, port):
+        self.port = port
+        self.version = "2025-11-25"
+        self.request_id = 0
+
+    def request(self, message=None, *, method="POST", origin=None, host=None):
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": self.version,
+        }
+        if origin is not None:
+            headers["Origin"] = origin
+        if host is not None:
+            headers["Host"] = host
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            connection.request(
+                method, "/mcp", json.dumps(message) if message else None, headers
+            )
+            response = connection.getresponse()
+            body = response.read()
+            return response.status, json.loads(body) if body else None
+        finally:
+            connection.close()
+
+    def rpc(self, method, **params):
+        self.request_id += 1
+        status, response = self.request(
+            dict(jsonrpc="2.0", id=self.request_id, method=method, params=params)
+        )
+        assert status == 200 and response["id"] == self.request_id, response
+        assert "error" not in response, response
+        return response["result"]
+
+    def call(self, name, *, error=None, **arguments):
+        result = self.rpc("tools/call", name=name, arguments=arguments)
+        data = result["structuredContent"]
+        if error:
+            assert result["isError"] and data["error"]["code"] == error, data
+        else:
+            assert not result["isError"], data
+        return data
+
+    def capture(self):
+        result = self.rpc("tools/call", name="viewport.capture")
+        assert not result["isError"], result
+        data = result["structuredContent"]
+        image, = (item for item in result["content"] if item["type"] == "image")
+        assert image["mimeType"] == "image/png"
+        png = base64.b64decode(image["data"], validate=True)
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        assert struct.unpack(">II", png[16:24]) == (data["width"], data["height"])
+        return data, png
+
+
+def wait_for_task(client, task_id, phase):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        task = client.call("training.get_status", task_id=task_id)
+        assert task["task_id"] == task_id, task
+        if task["phase"] == phase:
+            return task
+        assert task["phase"] != "failed", task
+        time.sleep(0.1)
+    raise AssertionError(f"Timed out waiting for {phase}: {task}")
+
+
+def check_training(client, scene, images, output):
+    output.mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="viewer-mcp-", dir=output))
+    args = dict(scene_path=str(scene), images_path=str(images), publish_every=5)
+
+    def start(name, steps, **extra):
+        return client.call(
+            "training.start", output_path=str(output / name), steps=steps, **args, **extra
+        )["task_id"]
+
+    first = start("train", 40)
+    complete = wait_for_task(client, first, "complete")
+    assert complete["training_iteration"] == complete["displayed_model_iteration"] == 40
+    for artifact in complete["artifacts"].values():
+        assert Path(artifact).stat().st_size > 0
+    frame, _ = client.capture()
+    assert frame["model_iteration"] == 40
+
+    resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
+    complete = wait_for_task(client, resumed, "complete")
+    assert complete["training_iteration"] == complete["displayed_model_iteration"] == 50
+    assert client.call("training.get_status", task_id=first)["training_iteration"] == 40
+
+    cancelled = start("cancel", 100000)
+    blocked = client.call("scene.open_ply", path=str(output / "unused.ply"),
+                          error="operation_failed")
+    assert "during training" in blocked["error"]["message"]
+    stopping = client.call("training.stop", task_id=cancelled)
+    assert stopping["stop_requested"]
+    stopped = wait_for_task(client, cancelled, "stopped")
+    assert "artifacts" not in stopped
+
+    invalid = client.call(
+        "training.start", scene_path=str(output / "missing"),
+        images_path=str(images), output_path=str(output / "failed"), steps=1,
+    )["task_id"]
+    failed = wait_for_task(client, invalid, "failed")
+    assert failed["failure_reason"] and "artifacts" not in failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int)
+    parser.add_argument("ply", type=Path)
+    parser.add_argument("sparse", type=Path)
+    parser.add_argument(
+        "--training", nargs=3, type=Path, metavar=("SCENE", "IMAGES", "OUTPUT")
+    )
+    args = parser.parse_args()
+
+    client = Client(args.port)
+    init = client.rpc(
+        "initialize", protocolVersion=client.version, capabilities={},
+        clientInfo=dict(name="zsplat viewer integration check", version="1"),
+    )
+    assert init["serverInfo"]["name"] == "zsplat_viewer"
+    client.version = init["protocolVersion"]
+    assert client.request(dict(jsonrpc="2.0", method="notifications/initialized")) == (202, None)
+    assert client.request(method="GET") == (405, None)
+    assert client.request(method="GET", origin="https://invalid.example") == (403, None)
+    assert client.request(method="GET", host="invalid.example") == (403, None)
+
+    tools = {tool["name"] for tool in client.rpc("tools/list")["tools"]}
+    assert {"scene.open_ply", "scene.open_colmap", "camera.list", "camera.jump_to",
+            "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
+            "viewer.get_state", "viewport.set_guides", "viewport.capture"} <= tools
+    client.call("scene.open_ply", path=str(args.ply.resolve()))
+    client.call("scene.open_colmap", path=str(args.sparse.resolve()))
+    cameras = client.call("camera.list")["cameras"]
+    camera_id = cameras[0]["camera_id"]
+    client.call("camera.jump_to", camera_id=max(camera["camera_id"] for camera in cameras) + 1,
+                error="invalid_argument")
+    state = client.call("camera.jump_to", camera_id=camera_id)
+    frame, with_guides = client.capture()
+    assert frame["frame_id"] > state["frame_id"]
+    assert frame["camera_id"] == camera_id and frame["model_iteration"] is None
+
+    client.call("viewport.set_guides", visible=False)
+    _, without_guides = client.capture()
+    assert with_guides != without_guides
+    client.call("viewport.set_guides", visible=True)
+    orbit = client.call("camera.orbit", yaw_degrees=12, pitch_degrees=4)["camera"]
+    assert orbit["camera_id"] is None
+    assert orbit["rotation_wxyz"] != state["camera"]["rotation_wxyz"]
+    pan = client.call("camera.pan", dx_pixels=20, dy_pixels=10)["camera"]
+    assert pan["translation"] != orbit["translation"]
+    zoom = client.call("camera.zoom", factor=0.9)["camera"]
+    assert zoom["translation"] != pan["translation"]
+    client.call("camera.zoom", factor=0, error="invalid_argument")
+    client.call("camera.frame_model")
+
+    if args.training:
+        check_training(client, *(path.resolve() for path in args.training))
+
+    print("Viewer MCP integration check passed")
+
+
+if __name__ == "__main__":
+    main()

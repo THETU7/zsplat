@@ -6,6 +6,7 @@
 #include <QEvent>
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
+#include <QTimer>
 #include <stdexcept>
 
 #include "GaussianRaster.h"
@@ -68,6 +69,7 @@ auto make_render_pass(VkDevice device, VkFormat format) {
 }
 
 struct SwapImage {
+    VkImage handle;
     DeviceObject<VkImageView, vkDestroyImageView> view;
     DeviceObject<VkFramebuffer, vkDestroyFramebuffer> framebuffer;
     Semaphore rendered;
@@ -79,6 +81,7 @@ SwapImage make_swap_image(VkDevice device,
                           VkRenderPass pass,
                           VkExtent2D extent) {
     SwapImage result;
+    result.handle = image;
     VkImageViewCreateInfo view_info{};
     view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     view_info.image = image;
@@ -104,6 +107,54 @@ SwapImage make_swap_image(VkDevice device,
     result.framebuffer = {device, framebuffer};
     result.rendered = make_semaphore(device);
     return result;
+}
+
+void copy_frame(VkCommandBuffer cmd,
+                VkImage image,
+                VkExtent2D extent,
+                VkBuffer buffer) {
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,
+                         0,
+                         nullptr,
+                         0,
+                         nullptr,
+                         1,
+                         &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {extent.width, extent.height, 1};
+    vkCmdCopyImageToBuffer(cmd, image, barrier.newLayout, buffer, 1, &copy);
+    std::swap(barrier.oldLayout, barrier.newLayout);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = 0;
+    vkCmdPipelineBarrier(cmd,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                         0,
+                         0,
+                         nullptr,
+                         0,
+                         nullptr,
+                         1,
+                         &barrier);
+    memory_barrier(cmd,
+                   VK_PIPELINE_STAGE_TRANSFER_BIT,
+                   VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_HOST_BIT,
+                   VK_ACCESS_HOST_READ_BIT);
 }
 
 VkSurfaceFormatKHR surface_format(const VulkanContext& context,
@@ -188,6 +239,11 @@ public:
         return context_.interop_device();
     }
     bool ready() const { return context_.ready(); }
+    bool can_capture() const { return can_capture_; }
+    QSize frame_size() const {
+        return {static_cast<int>(extent_.width),
+                static_cast<int>(extent_.height)};
+    }
 
     VkExtent2D resize(QSize size) {
         if (swapchain_.get() && size == size_) return extent_;
@@ -235,6 +291,9 @@ public:
         info.imageExtent = extent;
         info.imageArrayLayers = 1;
         info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        can_capture_ =
+            caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (can_capture_) info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.preTransform = caps.currentTransform;
         info.compositeAlpha = alpha;
@@ -266,12 +325,26 @@ public:
         pass_ = std::move(pass);
         images_ = std::move(images);
         extent_ = extent;
+        bgra_ = format.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                format.format == VK_FORMAT_B8G8R8A8_SRGB;
         size_ = size;
         return extent_;
     }
 
-    bool draw(const PinholeCamera& camera, const RenderOptions& options) {
+    bool draw(const PinholeCamera& camera,
+              const RenderOptions& options,
+              QImage* capture) {
         raster_.prepare(camera, options);
+        Buffer readback;
+        if (capture) {
+            *capture = QImage(frame_size(), QImage::Format_RGBA8888);
+            if (capture->isNull())
+                throw std::runtime_error("Could not allocate viewport image");
+            readback = Buffer(context_,
+                              static_cast<VkDeviceSize>(capture->sizeInBytes()),
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              true);
+        }
 
         uint32_t index = 0;
         const auto acquire = vkAcquireNextImageKHR(context_.device(),
@@ -305,7 +378,12 @@ public:
         vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
         raster_.record_display(cmd);
         vkCmdEndRenderPass(cmd);
-        context_.submit_async(acquired_.get(), image.rendered.get());
+        if (capture) {
+            copy_frame(cmd, image.handle, extent_, readback.get());
+            context_.submit(acquired_.get(), image.rendered.get());
+        } else {
+            context_.submit_async(acquired_.get(), image.rendered.get());
+        }
 
         const VkSwapchainKHR swapchain = swapchain_.get();
         const VkSemaphore rendered = image.rendered.get();
@@ -325,7 +403,12 @@ public:
         } else {
             check_vk(result, "Present Vulkan viewport");
         }
-        return result != VK_ERROR_OUT_OF_DATE_KHR;
+        if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
+        if (capture) {
+            readback.read(capture->bits(), readback.size());
+            if (bgra_) capture->rgbSwap();
+        }
+        return true;
     }
 
 private:
@@ -339,6 +422,8 @@ private:
     Semaphore acquired_;
     QSize size_;
     VkExtent2D extent_{};
+    bool can_capture_ = false;
+    bool bgra_ = false;
 };
 
 Viewport::Viewport(QVulkanInstance& instance) {
@@ -401,7 +486,7 @@ ModelExchange& Viewport::begin_training(int cuda_ordinal) {
         exchange_.reset();
         presenter_ = std::move(next);
         exchange_ = std::move(exchange);
-        update_guides();
+        guides_dirty_ = true;
     } else {
         exchange_ =
             std::make_unique<ModelExchange>(presenter_->raster(), cuda_ordinal);
@@ -462,8 +547,9 @@ void Viewport::jump_to(size_t index) {
     distance_ = QVector3D::dotProduct(model_center_ - center, forward);
     if (distance_ < 0.25F) distance_ = std::max(0.25F, model_radius_ * 2);
     pivot_ = center + forward * distance_;
-    update_guides();
+    guides_dirty_ = true;
     requestUpdate();
+    if (camera_changed) camera_changed();
 }
 
 void Viewport::frame_model() {
@@ -473,14 +559,44 @@ void Viewport::frame_model() {
     dataset_pose_.reset();
     dataset_intrinsics_.reset();
     selected_.reset();
-    update_guides();
+    guides_dirty_ = true;
     requestUpdate();
+    if (camera_changed) camera_changed();
 }
 
 void Viewport::show_guides(bool visible) {
     guides_visible_ = visible;
-    update_guides();
+    guides_dirty_ = true;
     requestUpdate();
+}
+
+bool Viewport::has_model() const {
+#ifdef ZSPLAT_VIEWER_TRAINING
+    if (preview_iteration_) return true;
+#endif
+    return model_.has_value();
+}
+
+PinholeCamera Viewport::current_camera() const {
+    const auto size_px =
+        presenter_ ? presenter_->frame_size() : size() * devicePixelRatio();
+    return camera(static_cast<uint32_t>(std::max(1, size_px.width())),
+                  static_cast<uint32_t>(std::max(1, size_px.height())));
+}
+
+void Viewport::capture(Capture reply) {
+    if (capture_) throw std::runtime_error("A viewport capture is pending");
+    if (!isExposed()) throw std::runtime_error("The viewport is not exposed");
+    capture_ = std::move(reply);
+    QTimer::singleShot(5000, this, [this, request = ++capture_request_] {
+        if (request == capture_request_)
+            cancel_capture("Timed out waiting for a presented viewport frame");
+    });
+    requestUpdate();
+}
+
+void Viewport::cancel_capture(const QString& reason) {
+    if (auto reply = std::exchange(capture_, {})) reply({}, reason);
 }
 
 void Viewport::update_guides() {
@@ -562,18 +678,29 @@ void Viewport::draw() {
         if (!presenter_) {
             presenter_ = std::make_unique<FramePresenter>(*this);
             if (model_) presenter_->raster().set_cloud(*model_);
-            update_guides();
+            guides_dirty_ = true;
         }
         if (!presenter_->ready()) {
             requestUpdate();
             return;
         }
+        if (guides_dirty_) {
+            update_guides();
+            guides_dirty_ = false;
+        }
         const auto extent = presenter_->resize(size() * devicePixelRatio());
         if (extent.width && extent.height) {
-            const bool drawn = presenter_->draw(
-                camera(extent.width, extent.height), render_options_);
+            if (capture_ && !presenter_->can_capture())
+                cancel_capture("The Vulkan surface does not support readback");
+            QImage captured;
+            const bool drawn =
+                presenter_->draw(camera(extent.width, extent.height),
+                                 render_options_,
+                                 capture_ ? &captured : nullptr);
+            if (!drawn) return;
+            ++frame_id_;
 #ifdef ZSPLAT_VIEWER_TRAINING
-            if (drawn && preview_iteration_) {
+            if (preview_iteration_) {
                 last_frame_ = PreviewClock::now();
                 if (preview_frames_++ == 0) first_frame_ = last_frame_;
                 if (displayed_iteration_ != preview_iteration_) {
@@ -582,17 +709,19 @@ void Viewport::draw() {
                     publication_latency_ += last_frame_ - published_at_;
                 }
             }
-#else
-            (void)drawn;
 #endif
+            if (auto reply = std::exchange(capture_, {}))
+                reply(std::move(captured), {});
         }
     } catch (const std::exception& error) {
+        cancel_capture(QString::fromUtf8(error.what()));
         release_presenter();
         if (report_error) report_error(QString::fromUtf8(error.what()));
     }
 }
 
 void Viewport::release_presenter() {
+    cancel_capture("The viewport surface closed");
 #ifdef ZSPLAT_VIEWER_TRAINING
     if (exchange_) {
         if (training_surface_lost) training_surface_lost();
@@ -639,34 +768,71 @@ void Viewport::mouseMoveEvent(QMouseEvent* event) {
         event->buttons().testFlag(Qt::MiddleButton) ||
         (event->buttons().testFlag(Qt::LeftButton) &&
          event->modifiers().testFlag(Qt::ShiftModifier))) {
-        const auto k = camera(static_cast<uint32_t>(std::max(1, width())),
-                              static_cast<uint32_t>(std::max(1, height())))
-                           .intrinsics();
-        pivot_ += orientation_.rotatedVector(
-            {-static_cast<float>(delta.x()) * distance_ / k.fx,
-             -static_cast<float>(delta.y()) * distance_ / k.fy,
-             0});
+        try {
+            pan(delta.x(), delta.y());
+        } catch (const std::invalid_argument& error) {
+            if (report_error) report_error(QString::fromUtf8(error.what()));
+        }
     } else if (event->buttons().testFlag(Qt::LeftButton)) {
-        const auto yaw = QQuaternion::fromAxisAndAngle(
-            0, 1, 0, -0.35F * static_cast<float>(delta.x()));
-        const auto pitch = QQuaternion::fromAxisAndAngle(
-            1, 0, 0, 0.35F * static_cast<float>(delta.y()));
-        orientation_ = (yaw * orientation_ * pitch).normalized();
-    } else {
-        return;
+        orbit(-0.35 * delta.x(), 0.35 * delta.y());
     }
-    dataset_pose_.reset();
-    requestUpdate();
 }
 
 void Viewport::wheelEvent(QWheelEvent* event) {
     const int scroll = event->angleDelta().y() != 0 ? event->angleDelta().y()
                                                     : event->pixelDelta().y();
-    if (!scroll) return;
-    const float factor = std::exp(-0.0015F * static_cast<float>(scroll));
-    distance_ = std::clamp(
-        distance_ * factor, 0.02F, std::max(100.0F, 10000.0F * model_radius_));
+    if (scroll) zoom(std::exp(-0.0015 * std::clamp(scroll, -100000, 100000)));
+}
+
+void Viewport::orbit(double yaw_degrees, double pitch_degrees) {
+    if (!std::isfinite(yaw_degrees) || !std::isfinite(pitch_degrees))
+        throw std::invalid_argument("Orbit angles must be finite");
+    if (!yaw_degrees && !pitch_degrees) return;
+    const auto yaw = QQuaternion::fromAxisAndAngle(
+        0, 1, 0, static_cast<float>(std::remainder(yaw_degrees, 360)));
+    const auto pitch = QQuaternion::fromAxisAndAngle(
+        1, 0, 0, static_cast<float>(std::remainder(pitch_degrees, 360)));
+    orientation_ = (yaw * orientation_ * pitch).normalized();
+    free_camera();
+}
+
+void Viewport::pan(double dx_pixels, double dy_pixels) {
+    if (!std::isfinite(dx_pixels) || !std::isfinite(dy_pixels))
+        throw std::invalid_argument("Pan offsets must be finite");
+    if (!dx_pixels && !dy_pixels) return;
+    const auto k = camera(static_cast<uint32_t>(std::max(1, width())),
+                          static_cast<uint32_t>(std::max(1, height())))
+                       .intrinsics();
+    const auto dx = -dx_pixels * distance_ / k.fx;
+    const auto dy = -dy_pixels * distance_ / k.fy;
+    if (std::hypot(dx, dy) > std::numeric_limits<float>::max() / 4.0)
+        throw std::invalid_argument("Pan offsets exceed the camera range");
+    const auto pivot =
+        pivot_ + orientation_.rotatedVector(
+                     {static_cast<float>(dx), static_cast<float>(dy), 0});
+    if (!std::isfinite(pivot.x()) || !std::isfinite(pivot.y()) ||
+        !std::isfinite(pivot.z()))
+        throw std::invalid_argument("Pan offsets exceed the camera range");
+    pivot_ = pivot;
+    free_camera();
+}
+
+void Viewport::zoom(double factor) {
+    if (!std::isfinite(factor) || factor <= 0)
+        throw std::invalid_argument("Zoom factor must be finite and positive");
+    if (factor == 1) return;
+    distance_ = static_cast<float>(std::clamp(
+        distance_ * factor, 0.02, std::max(100.0, 10000.0 * model_radius_)));
+    free_camera();
+}
+
+void Viewport::free_camera() {
     dataset_pose_.reset();
+    if (selected_) {
+        selected_.reset();
+        guides_dirty_ = true;
+        if (camera_changed) camera_changed();
+    }
     requestUpdate();
 }
 

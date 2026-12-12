@@ -1,5 +1,5 @@
 find_package(Vulkan REQUIRED)
-find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
 find_program(ZSPLAT_GLSLC glslc REQUIRED)
 
 set(shader_headers)
@@ -29,8 +29,8 @@ target_include_directories(zsplat_viewer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_
 target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
                       PRIVATE zt::warnings)
 
-add_executable(zsplat_viewer Main.cpp Viewport.cpp)
-target_link_libraries(zsplat_viewer PRIVATE zsplat_viewer_vulkan Qt6::Widgets zt::warnings)
+add_executable(zsplat_viewer Main.cpp Viewport.cpp McpServer.cpp)
+target_link_libraries(zsplat_viewer PRIVATE zsplat_viewer_vulkan Qt6::Widgets Qt6::Network zt::warnings)
 
 add_executable(zsplat_viewer_check Check.cpp)
 target_link_libraries(zsplat_viewer_check PRIVATE zsplat_viewer_vulkan zt::warnings)

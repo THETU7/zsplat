@@ -17,11 +17,19 @@ TrainingSession::TrainingSession(ColmapTrainingConfig config,
       }) {}
 
 TrainingSession::~TrainingSession() {
-    stop();
+    stop_requested_.store(true);
     worker_.join();
 }
 
-void TrainingSession::stop() { stop_requested_.store(true); }
+bool TrainingSession::stop() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (progress_.phase != TrainingPhase::Loading &&
+        progress_.phase != TrainingPhase::Running &&
+        progress_.phase != TrainingPhase::PublishingFinal)
+        return false;
+    stop_requested_.store(true);
+    return true;
+}
 
 TrainingProgress TrainingSession::progress() const {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -96,7 +104,9 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
             // snapshot while the viewport consumes and returns a slot.
             while (!hooks.stop_requested()) {
                 if (publish(trainer)) {
-                    set_phase(TrainingPhase::Saving);
+                    const std::lock_guard<std::mutex> lock(mutex_);
+                    if (!stop_requested_.load())
+                        progress_.phase = TrainingPhase::Saving;
                     return;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));

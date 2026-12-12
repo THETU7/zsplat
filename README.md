@@ -85,7 +85,7 @@ export ZSPLAT_DATA_ROOT=/path/to/360_v2
 
 ## 静态模型查看器
 
-查看器默认关闭。构建需要 Qt 6 Widgets、Vulkan 开发库和 `glslc`，
+查看器默认关闭。构建需要 Qt 6 Widgets、Qt 6 Network、Vulkan 开发库和 `glslc`，
 运行需要支持 Vulkan 的图形设备。可以打开 Graphdeco 二进制 PLY，选择
 COLMAP 稀疏目录后可显示相机视锥，并从工具栏跳转到数据集相机。
 
@@ -145,6 +145,34 @@ SCENE=/path/to/360_v2/bonsai
 ## 库接口
 
 Qt/Vulkan 查看器的架构和分阶段验收条件见 [训练与模型查看器方案](docs/VIEWER.md)。
+
+### 从 MCP 客户端操作查看器
+
+启动要控制的窗口，在 MCP 客户端添加 Streamable HTTP 地址
+`http://127.0.0.1:45677/mcp`。例如，用 Codex CLI 连接运行中的窗口。
+
+```bash
+./build-viewer/zsplat_viewer --mcp-port 45677
+codex mcp add zsplat --url http://127.0.0.1:45677/mcp
+```
+
+客户端通过 `tools/list` 获取参数。用 `scene.open_ply` 和 `scene.open_colmap`
+打开模型和相机。调用 `camera.list` 查找 COLMAP 图像 ID，再调用
+`camera.jump_to`。相机操作返回后，`viewport.capture` 返回下一帧的 PNG
+和帧 ID。路径按查看器进程的工作目录解析，客户端可直接传绝对路径。
+
+CUDA 查看器还注册 `training.start`、`training.stop` 和 `training.get_status`。
+启动时传入场景、JPEG 和输出路径，可选传入断点以续训。状态分别报告训练迭代和
+显示的模型迭代，最后报告 PLY 与断点路径。
+
+保持查看器窗口可见，可用 Python 标准库集成脚本验证发现、场景、相机和 PNG 捕获。
+在含窗口内训练的构建中，附加 `--training` 还会验证训练、续训和取消。
+
+```bash
+python3 tests/viewer_mcp_check.py 45677 /path/to/model.ply /path/to/scene/sparse/0
+# CUDA 查看器可追加
+# --training /path/to/scene /path/to/scene/images_8 /path/to/new-output
+```
 查看器的 MCP 接入规划及用户操作覆盖要求见
 [原生 AI Agent 操作](docs/VIEWER.md#原生-ai-agent-操作)。
 
