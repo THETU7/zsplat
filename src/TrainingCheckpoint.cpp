@@ -16,6 +16,9 @@ namespace {
 constexpr std::array<char, 8> kMagicV1{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '1'};
 constexpr std::array<char, 8> kMagicV2{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '2'};
 constexpr std::array<char, 8> kMagicV3{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '3'};
+constexpr std::array<char, 8> kMagicV4{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '4'};
+constexpr uint8_t kWarpReduce = 4;
+constexpr uint8_t kSplitTiles = 8;
 constexpr uint8_t kTightTiles = 1;
 constexpr uint8_t kTwoStageSort = 2;
 
@@ -113,10 +116,17 @@ void Trainer::save_checkpoint(const std::string& path) const {
     ZT_CHECK(stream.good(), "could not open checkpoint {} for writing", path);
     const uint8_t mode =
         (options_.render.tight_tile_culling ? kTightTiles : 0) |
-        (options_.render.two_stage_tile_sort ? kTwoStageSort : 0);
-    const auto& magic = options_.render.two_stage_tile_sort  ? kMagicV3
-                        : options_.render.tight_tile_culling ? kMagicV2
-                                                             : kMagicV1;
+        (options_.render.two_stage_tile_sort ? kTwoStageSort : 0) |
+        (options_.render.warp_reduce_gradients ? kWarpReduce : 0) |
+        (options_.render.split_backward_tiles ? kSplitTiles : 0);
+    auto magic = kMagicV1;
+    if (mode & (kWarpReduce | kSplitTiles)) {
+        magic = kMagicV4;
+    } else if (mode & kTwoStageSort) {
+        magic = kMagicV3;
+    } else if (mode & kTightTiles) {
+        magic = kMagicV2;
+    }
     write_value(stream, magic);
     write_value(stream, state_.iteration);
     write_value(stream, static_cast<int32_t>(max_sh_degree_));
@@ -151,7 +161,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
 
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
-    ZT_CHECK(magic == kMagicV1 || magic == kMagicV2 || magic == kMagicV3,
+    ZT_CHECK(magic == kMagicV1 || magic == kMagicV2 || magic == kMagicV3 ||
+                 magic == kMagicV4,
              "unsupported training checkpoint format");
     State state;
     int32_t max_degree = 0;
@@ -173,13 +184,21 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     uint8_t mode = 0;
     if (magic != kMagicV1) {
         read_value(stream, mode);
-        const uint8_t allowed =
-            magic == kMagicV2 ? kTightTiles : kTightTiles | kTwoStageSort;
+        uint8_t allowed = kTightTiles;
+        if (magic != kMagicV2) {
+            allowed |= kTwoStageSort;
+        }
+        if (magic == kMagicV4) {
+            allowed |= kWarpReduce | kSplitTiles;
+        }
         ZT_CHECK((mode & ~allowed) == 0,
                  "invalid raster mode in training checkpoint");
     }
     options.render.tight_tile_culling = (mode & kTightTiles) != 0;
     options.render.two_stage_tile_sort = (mode & kTwoStageSort) != 0;
+
+    options.render.warp_reduce_gradients = (mode & kWarpReduce) != 0;
+    options.render.split_backward_tiles = (mode & kSplitTiles) != 0;
 
     const auto higher = sh_rest_count(max_degree);
     const std::array<std::vector<int64_t>, 6> shapes{{{rows, 3},

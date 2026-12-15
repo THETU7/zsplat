@@ -22,6 +22,10 @@ struct RenderOptions {
     // Sort visible Gaussians by depth before emitting instances, then sort
     // the instances by tile only. Both modes preserve equal-depth order.
     bool two_stage_tile_sort = true;
+    // Combine per-pixel gradients for the same Gaussian within each warp.
+    bool warp_reduce_gradients = true;
+    // Replay each 16x16 tile as four independently scheduled 8x8 blocks.
+    bool split_backward_tiles = true;
 };
 
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the

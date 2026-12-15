@@ -745,6 +745,69 @@ TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
     compare(expected.means2D, actual.means2D, tolerance);
 }
 
+TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
+    // Partial tiles, early termination in the center and more than one
+    // shared-memory batch in the surrounding pixels.
+    constexpr int width = 23;
+    constexpr int height = 19;
+    constexpr int count = 271;
+    const zsplat::PinholeCamera camera({width, height, 30, 27, 11.5F, 9.5F},
+                                       {});
+    CloudSpec spec{};
+    spec.sh_degree = 1;
+    spec.sh_rest.resize(count * 9, 0.02F);
+    std::vector<float> logits(count, -3.0F);
+    for (int i = 0; i < count; ++i) {
+        append_splat(spec,
+                     {0.03F * (i % 7), 0.01F * (i % 5), 2.0F},
+                     0.26F,
+                     {0.1F, 0.6F, 0.8F});
+        spec.log_scales[3 * i] -= 0.3F;
+        spec.rotations[4 * i + 3] = 0.2F;
+    }
+    logits[0] = 9;
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::RenderOptions options;
+    options.background = {0.1F, 0.2F, 0.3F};
+    zsplat::render(make_cloud(spec, logits), camera, options, context, image);
+    ASSERT_GT(context.n_contrib.max().item<int>(), 256);
+    ASSERT_LT(elem_i(context.n_contrib, 9 * width + 11), 256);
+    std::vector<float> seed(3 * width * height);
+    for (size_t i = 0; i < seed.size(); ++i) {
+        seed[i] = 0.01F * (static_cast<int>(i % 13) - 6);
+    }
+    const auto upstream = to_cuda(seed, {3, height, width});
+    zsplat::RenderGradients baseline;
+    context.options.warp_reduce_gradients = false;
+    context.options.split_backward_tiles = false;
+    zsplat::raster_backward(context, upstream, baseline);
+    for (int mode : {1, 2, 3}) {
+        SCOPED_TRACE(mode);
+        context.options.warp_reduce_gradients = (mode & 1) != 0;
+        context.options.split_backward_tiles = (mode & 2) != 0;
+        zsplat::RenderGradients result;
+        zsplat::raster_backward(context, upstream, result);
+        for (auto field : {&zsplat::RenderGradients::means,
+                           &zsplat::RenderGradients::means2D,
+                           &zsplat::RenderGradients::log_scales,
+                           &zsplat::RenderGradients::rotations,
+                           &zsplat::RenderGradients::opacity_logits,
+                           &zsplat::RenderGradients::sh_dc,
+                           &zsplat::RenderGradients::sh_rest}) {
+            const auto expected = (baseline.*field).cpu();
+            const auto actual = (result.*field).cpu();
+            for (int64_t i = 0; i < expected.numel(); ++i) {
+                const float value = expected.data_ptr<float>()[i];
+                ASSERT_NEAR(value,
+                            actual.data_ptr<float>()[i],
+                            1e-5F + 1e-4F * std::abs(value))
+                    << i;
+            }
+        }
+    }
+}
+
 TEST(RasterBackward, ReplaysOcclusionAndBackgroundAcrossSkippedInstances) {
     const zsplat::PinholeCamera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});

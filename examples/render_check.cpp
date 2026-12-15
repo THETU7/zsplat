@@ -49,7 +49,84 @@ std::string scene_path(const std::string& scene) {
     throw std::runtime_error("pass a scene path or set ZSPLAT_DATA_ROOT");
 }
 
-enum class Comparison { None, TileCoverage, TileSort };
+enum class Comparison { None, TileCoverage, TileSort, Backward };
+
+void report_gradient_errors(const zsplat::RenderGradients& reference,
+                            const zsplat::RenderGradients& candidate) {
+    const auto report = [](const char* name,
+                           const zt::Tensor& expected,
+                           const zt::Tensor& actual) {
+        if (expected.numel() == 0) {
+            return;
+        }
+        const auto baseline = expected.cpu();
+        const auto result = actual.cpu();
+        double squared_error = 0;
+        double squared_norm = 0;
+        for (int64_t i = 0; i < baseline.numel(); ++i) {
+            const double value = baseline.data_ptr<float>()[i];
+            const double delta = result.data_ptr<float>()[i] - value;
+            squared_error += delta * delta;
+            squared_norm += value * value;
+        }
+        if (!std::isfinite(squared_error)) {
+            throw std::runtime_error("non-finite gradient");
+        }
+        std::cout << "  " << name << " L2 error " << std::sqrt(squared_error)
+                  << ", relative "
+                  << std::sqrt(squared_error / std::max(squared_norm, 1e-30))
+                  << '\n';
+    };
+    report("means", reference.means, candidate.means);
+    report("log_scales", reference.log_scales, candidate.log_scales);
+    report("rotations", reference.rotations, candidate.rotations);
+    report(
+        "opacity_logits", reference.opacity_logits, candidate.opacity_logits);
+    report("sh_dc", reference.sh_dc, candidate.sh_dc);
+    report("sh_rest", reference.sh_rest, candidate.sh_rest);
+    report("means2D", reference.means2D, candidate.means2D);
+}
+
+void compare_backward(const zsplat::GaussianCloud& cloud,
+                      const zsplat::PinholeCamera& camera) {
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::render(cloud, camera, {}, context, image);
+    const auto stream = zt::cuda::GetStream();
+    ZT_CUDA_CHECK(cudaStreamSynchronize(stream));
+    constexpr int warmups = 3;
+    constexpr int trials = 11;
+    constexpr std::array names{"pixel", "warp", "split", "warp+split"};
+    std::array<std::array<double, trials>, names.size()> timings{};
+    std::array<zsplat::RenderGradients, names.size()> gradients;
+    for (int trial = 0; trial < warmups + trials; ++trial) {
+        for (size_t pass = 0; pass < names.size(); ++pass) {
+            const auto mode = (trial + pass) % names.size();
+            context.options.warp_reduce_gradients = (mode & 1) != 0;
+            context.options.split_backward_tiles = (mode & 2) != 0;
+            // Use the derivative of 0.5 * sum(image^2) for every mode.
+            const auto start = std::chrono::steady_clock::now();
+            zsplat::raster_backward(context, image, gradients[mode]);
+            ZT_CUDA_CHECK(cudaStreamSynchronize(stream));
+            const auto elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start);
+            if (trial >= warmups) {
+                timings[mode][trial - warmups] = elapsed.count();
+            }
+        }
+    }
+    std::cout << context.camera.width << 'x' << context.camera.height << ", "
+              << cloud.size() << " Gaussians, median of " << trials
+              << " backward passes\n";
+    for (size_t mode = 0; mode < names.size(); ++mode) {
+        auto& times = timings[mode];
+        std::sort(times.begin(), times.end());
+        std::cout << names[mode] << ": " << times[trials / 2] << " ms\n";
+        if (mode != 0) {
+            report_gradient_errors(gradients[0], gradients[mode]);
+        }
+    }
+}
 
 void compare_tiles(const zsplat::GaussianCloud& cloud,
                    const zsplat::PinholeCamera& camera,
@@ -172,7 +249,11 @@ void render_scene(const std::string& scene_dir,
                                       host.sh_degree());
     if (comparison != Comparison::None) {
         std::cout << "COLMAP image " << view->id << '\n';
-        compare_tiles(cloud, camera, comparison);
+        if (comparison == Comparison::Backward) {
+            compare_backward(cloud, camera);
+        } else {
+            compare_tiles(cloud, camera, comparison);
+        }
         return;
     }
     zsplat::RenderContext context;
@@ -195,7 +276,8 @@ void render_scene(const std::string& scene_dir,
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: zsplat_render_check <scene> [image_id]"
-                     " [--compare-tiles | --compare-sort] [--ply path]\n";
+                     " [--compare-tiles | --compare-sort | --compare-backward] "
+                     "[--ply path]\n";
         return 1;
     }
     try {
@@ -209,6 +291,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--compare-sort" &&
                        comparison == Comparison::None) {
                 comparison = Comparison::TileSort;
+            } else if (arg == "--compare-backward" &&
+                       comparison == Comparison::None) {
+                comparison = Comparison::Backward;
             } else if (arg == "--ply" && ply_path == nullptr && i + 1 < argc) {
                 ply_path = argv[++i];
             } else if (image_arg == nullptr && arg.substr(0, 2) != "--") {
