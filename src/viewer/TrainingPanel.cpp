@@ -125,6 +125,11 @@ void TrainingPanel::configure() {
     mip->setSingleStep(0.1);
     mip->setValue(config_.mip_variance);
     form->addRow(tr("2D Mip variance (px², 0 = off)"), mip);
+    auto* balanced = new QCheckBox(
+        tr("Pixel-center culling and warp load balancing"), &dialog);
+    balanced->setChecked(config_.stop_the_pop_binning.value_or(
+        RenderOptions{}.stop_the_pop_binning));
+    form->addRow(tr("StopThePop binning"), balanced);
     auto* smooth = new QCheckBox(tr("Smooth using training cameras"), &dialog);
     smooth->setChecked(config_.smooth_3d);
     form->addRow(tr("3D smoothing"), smooth);
@@ -139,6 +144,7 @@ void TrainingPanel::configure() {
     start->setText(tr("Start training"));
     const auto validate = [=] {
         mip->setEnabled(checkpoint->text().trimmed().isEmpty());
+        balanced->setEnabled(mip->isEnabled());
         smooth->setEnabled(mip->isEnabled());
         start->setEnabled(!scene->text().trimmed().isEmpty() &&
                           !images->text().trimmed().isEmpty() &&
@@ -161,6 +167,7 @@ void TrainingPanel::configure() {
                 static_cast<uint64_t>(steps->value())};
             if (config.checkpoint.empty()) {
                 config.mip_variance = static_cast<float>(mip->value());
+                config.stop_the_pop_binning = balanced->isChecked();
                 config.smooth_3d = smooth->isChecked();
             }
             launch(std::move(config), static_cast<uint64_t>(interval->value()));
@@ -176,10 +183,11 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
     if (active()) throw std::runtime_error("Training is already active");
     if (!std::isfinite(config.mip_variance) || config.mip_variance < 0 ||
         (!config.checkpoint.empty() &&
-         (config.mip_variance != 0 || config.smooth_3d)))
+         (config.mip_variance != 0 || config.smooth_3d ||
+          config.stop_the_pop_binning.has_value())))
         throw std::invalid_argument(
             "Use nonnegative Mip variance for new training. Resume restores "
-            "filters from checkpoint.");
+            "raster settings from checkpoint.");
     if (config.scene.empty() || config.images.empty() ||
         config.output.empty() || !config.steps || !publish_every)
         throw std::invalid_argument(

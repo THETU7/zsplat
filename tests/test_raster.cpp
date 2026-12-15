@@ -673,7 +673,7 @@ TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
     }
 }
 
-TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
+void check_tile_gradients(bool balanced) {
     constexpr int width = 141;
     constexpr int height = 119;
     const zsplat::PinholeCamera camera(
@@ -689,6 +689,7 @@ TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
         1};
     const auto cloud = make_cloud(spec, {3.5F, 2.5F, 0.0F, -10.0F});
     zsplat::RenderOptions options;
+    options.stop_the_pop_binning = balanced;
     options.background = {0.1F, 0.25F, 0.4F};
     zsplat::RenderContext reference;
     zsplat::RenderContext tight;
@@ -696,6 +697,7 @@ TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
     zt::Tensor tight_image;
     auto reference_options = options;
     reference_options.tight_tile_culling = false;
+    reference_options.stop_the_pop_binning = false;
     zsplat::render(
         cloud, camera, reference_options, reference, reference_image);
     zsplat::render(cloud, camera, options, tight, tight_image);
@@ -743,6 +745,81 @@ TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
     compare(expected.sh_dc, actual.sh_dc, tolerance);
     compare(expected.sh_rest, actual.sh_rest, tolerance);
     compare(expected.means2D, actual.means2D, tolerance);
+}
+
+TEST(RasterRender, TightTilesPreservePixelsAndGradients) {
+    check_tile_gradients(false);
+}
+
+TEST(RasterRender, StopThePopBinningPreservesPixelsAndGradients) {
+    check_tile_gradients(true);
+}
+
+TEST(RasterRender, StopThePopCullsBetweenPixelCenters) {
+    // The horizontal support ends just beyond x=16, before x=16.5.
+    const zsplat::PinholeCamera camera({32, 16, 16, 16, 14.3F, 8.F}, {});
+    const auto cloud =
+        make_cloud(single_gaussian({0, 0, 2}, {-8, -8, -8}, {1, 0, 0, 0}, 0));
+    zsplat::RenderContext reference, balanced;
+    zsplat::RenderOptions options;
+    zt::Tensor a, b;
+    EXPECT_TRUE(options.stop_the_pop_binning);
+    options.stop_the_pop_binning = false;
+    zsplat::render(cloud, camera, options, reference, a);
+    options.stop_the_pop_binning = true;
+    zsplat::render(cloud, camera, options, balanced, b);
+    EXPECT_EQ(reference.point_list.numel(), 2);
+    EXPECT_EQ(balanced.point_list.numel(), 1);
+    EXPECT_EQ((a - b).abs().max().item<float>(), 0);
+}
+
+TEST(RasterRender, StopThePopSharesLargeAndThinFootprintsAcrossPartialWarps) {
+    // More than 32 strips for the full ellipses, one long span for the
+    // narrow one. The last warp has a single visible equal-depth owner.
+    const zsplat::PinholeCamera camera({1101, 559, 512, 512, 550.5F, 279.5F},
+                                       {});
+    CloudSpec spec;
+    for (int i = 0; i < 33; ++i) {
+        spec.means.insert(spec.means.end(), {0, 0, 2});
+        spec.log_scales.insert(spec.log_scales.end(),
+                               {i == 0 || i == 1 || i == 32 ? 0.F : -5.F,
+                                i == 0 || i == 32 ? 0.F : -8.F,
+                                -5.F});
+        spec.rotations.insert(spec.rotations.end(), {1, 0, 0, 0});
+        spec.sh_dc.insert(spec.sh_dc.end(), {0.02F * i, 0.1F, -0.01F * i});
+    }
+    const auto cloud = make_cloud(spec);
+    for (bool staged : {false, true}) {
+        zsplat::RenderContext reference, balanced;
+        zsplat::RenderOptions options;
+        options.stop_the_pop_binning = false;
+        options.two_stage_tile_sort = staged;
+        options.mip_variance = staged ? 0.1F : 0;
+        zt::Tensor a, b;
+        zsplat::render(cloud, camera, options, reference, a);
+        options.stop_the_pop_binning = true;
+        zsplat::render(cloud, camera, options, balanced, b);
+        EXPECT_EQ((a - b).abs().max().item<float>(), 0);
+        EXPECT_EQ(
+            (reference.final_T - balanced.final_T).abs().max().item<float>(),
+            0);
+        const auto counts = balanced.tiles_touched.cpu();
+        EXPECT_GT(counts.data_ptr<int64_t>()[0], 2000);
+        EXPECT_GE(counts.data_ptr<int64_t>()[1], 64);
+        const auto ids = balanced.point_list.cpu();
+        const auto ranges = balanced.tile_ranges.cpu();
+        const auto* indices = ids.data_ptr<int>();
+        const auto* bounds = ranges.data_ptr<int>();
+        for (int64_t j = 0; j < ranges.numel(); j += 2) {
+            ASSERT_GE(bounds[j], 0);
+            ASSERT_LE(bounds[j + 1], ids.numel());
+            ASSERT_LT(bounds[j], bounds[j + 1]);
+            EXPECT_EQ(indices[bounds[j]], 0);
+            EXPECT_EQ(indices[bounds[j + 1] - 1], 32);
+            for (int k = bounds[j] + 1; k < bounds[j + 1]; ++k)
+                ASSERT_LT(indices[k - 1], indices[k]);
+        }
+    }
 }
 
 TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {

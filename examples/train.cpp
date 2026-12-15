@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 
 #include "ztensor/zt/TensorFactories.h"
@@ -73,7 +74,8 @@ void train_scene(const std::filesystem::path& scene_dir,
                  uint64_t steps,
                  const std::string& checkpoint,
                  float mip_variance,
-                 bool smooth_3d) {
+                 bool smooth_3d,
+                 std::optional<bool> stop_the_pop_binning) {
     zsplat::ColmapTrainingHooks hooks;
     hooks.step = [steps, i = uint64_t{0}](const zsplat::TrainingStep& result,
                                           int64_t image,
@@ -92,6 +94,7 @@ void train_scene(const std::filesystem::path& scene_dir,
         scene_dir, image_dir, output_dir, checkpoint, steps};
     config.mip_variance = mip_variance;
     config.smooth_3d = smooth_3d;
+    config.stop_the_pop_binning = stop_the_pop_binning;
     const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();
     zsplat_example::write_ppm(holdout.rgb,
@@ -114,10 +117,15 @@ int main(int argc, char** argv) {
             std::string checkpoint;
             float mip = 0;
             bool smooth = false;
+            std::optional<bool> balanced;
             for (int i = 6; i < argc; ++i) {
                 const std::string arg = argv[i];
                 if (arg == "--smooth-3d")
                     smooth = true;
+                else if (arg == "--stop-the-pop-binning")
+                    balanced = true;
+                else if (arg == "--no-stop-the-pop-binning")
+                    balanced = false;
                 else if (arg == "--mip-variance" && i + 1 < argc) {
                     const std::string value = argv[++i];
                     size_t end = 0;
@@ -135,13 +143,15 @@ int main(int argc, char** argv) {
                         parse_steps(argv[5]),
                         checkpoint,
                         mip,
-                        smooth);
+                        smooth,
+                        balanced);
             return 0;
         }
         std::cerr << "usage: zsplat_train synthetic [steps]\n"
                   << "       zsplat_train colmap <scene_dir> <image_dir> "
                      "<output_dir> <steps> [checkpoint] [--mip-variance "
-                     "pixels_squared] [--smooth-3d]\n";
+                     "pixels_squared] [--smooth-3d] [--stop-the-pop-binning | "
+                     "--no-stop-the-pop-binning]\n";
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
     }

@@ -74,6 +74,7 @@ QJsonObject training_status(const TrainingTask& task) {
         {"phase", phase},
         {"mip_variance", progress.mip_variance},
         {"smooth_3d", progress.smooth_3d},
+        {"stop_the_pop_binning", progress.stop_the_pop_binning},
         {"stop_requested", task.stopping},
         {"can_stop", task.can_stop},
         {"training_iteration", iteration_value(progress.iteration)},
@@ -567,6 +568,11 @@ void ViewerWindow::register_tools(McpServer& server) {
           "number",
           "New training only. 2D variance in pixels squared (0 = off)",
           false},
+         {"stop_the_pop_binning",
+          "boolean",
+          "New training only. Cull against pixel centers and share large tile "
+          "ranges across a warp (default true)",
+          false},
          {"smooth_3d",
           "boolean",
           "New training only. Smooth using training cameras (default false)",
@@ -586,6 +592,9 @@ void ViewerWindow::register_tools(McpServer& server) {
                 static_cast<uint64_t>(args.value("steps").toInteger(1000))};
             config.mip_variance =
                 static_cast<float>(args.value("mip_variance").toDouble());
+            if (args.contains("stop_the_pop_binning"))
+                config.stop_the_pop_binning =
+                    args.value("stop_the_pop_binning").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();
             const auto id =
                 start_training(std::move(config),

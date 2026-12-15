@@ -66,7 +66,10 @@ __device__ TileRect tile_rect(float2 center,
     };
 }
 
-constexpr float kSupportPadding = 0.25F;
+// A tile spans [0.5, 15.5] in pixel centers. Keep a quarter pixel
+// of slack for floating-point error, including near tile boundaries.
+template<bool PixelCenters>
+constexpr float kSupportPadding = PixelCenters ? -0.25F : 0.25F;
 
 struct TileFootprint {
     TileRect bounds;
@@ -82,6 +85,7 @@ __device__ int rect_area(TileRect bounds) {
 }
 
 // Use the same footprint and span in preprocessing and instance emission.
+template<bool PixelCenters>
 __device__ TileFootprint tile_footprint(TileRect reference,
                                         float2 center,
                                         float4 conic) {
@@ -90,7 +94,7 @@ __device__ TileFootprint tile_footprint(TileRect reference,
         footprint.bounds = {};
         return footprint;
     }
-    if (rect_area(reference) == 1) {
+    if (!PixelCenters && rect_area(reference) == 1) {
         return footprint;
     }
     const float product = conic.x * conic.z;
@@ -110,22 +114,26 @@ __device__ TileFootprint tile_footprint(TileRect reference,
         return footprint;
     }
     TileRect bounds{
-        clamp_tile(floorf((center.x - ex - kSupportPadding) / kTileSize),
-                   reference.x_begin,
-                   reference.x_end),
-        clamp_tile(floorf((center.y - ey - kSupportPadding) / kTileSize),
-                   reference.y_begin,
-                   reference.y_end),
-        clamp_tile(ceilf((center.x + ex + kSupportPadding) / kTileSize),
-                   reference.x_begin,
-                   reference.x_end),
-        clamp_tile(ceilf((center.y + ey + kSupportPadding) / kTileSize),
-                   reference.y_begin,
-                   reference.y_end),
+        clamp_tile(
+            floorf((center.x - ex - kSupportPadding<PixelCenters>) / kTileSize),
+            reference.x_begin,
+            reference.x_end),
+        clamp_tile(
+            floorf((center.y - ey - kSupportPadding<PixelCenters>) / kTileSize),
+            reference.y_begin,
+            reference.y_end),
+        clamp_tile(
+            ceilf((center.x + ex + kSupportPadding<PixelCenters>) / kTileSize),
+            reference.x_begin,
+            reference.x_end),
+        clamp_tile(
+            ceilf((center.y + ey + kSupportPadding<PixelCenters>) / kTileSize),
+            reference.y_begin,
+            reference.y_end),
     };
     const int cols = bounds.x_end - bounds.x_begin;
     const int rows = bounds.y_end - bounds.y_begin;
-    footprint.clip_strips = cols * rows > 4;
+    footprint.clip_strips = cols * rows > (PixelCenters ? 1 : 4);
     footprint.scan_columns = footprint.clip_strips && cols < rows;
     footprint.correlation =
         footprint.clip_strips ? -conic.y / sqrtf(product) : 0.0F;
@@ -139,6 +147,7 @@ __device__ TileFootprint tile_footprint(TileRect reference,
     return footprint;
 }
 
+template<bool PixelCenters>
 __device__ int2 ellipse_span(const TileFootprint& footprint, int strip) {
     const TileRect bounds = footprint.bounds;
     if (!footprint.clip_strips) {
@@ -148,9 +157,10 @@ __device__ int2 ellipse_span(const TileFootprint& footprint, int strip) {
     // If an extremum lies outside the strip, the closest strip edge wins.
     const float origin =
         static_cast<float>(strip * kTileSize) - footprint.center.y;
-    const float lo = (origin - kSupportPadding) / footprint.extent.y;
-    const float hi =
-        (origin + kTileSize + kSupportPadding) / footprint.extent.y;
+    const float lo =
+        (origin - kSupportPadding<PixelCenters>) / footprint.extent.y;
+    const float hi = (origin + kTileSize + kSupportPadding<PixelCenters>) /
+                     footprint.extent.y;
     const float rho = footprint.correlation;
     const float left = fminf(hi, fmaxf(lo, -rho));
     const float right = fminf(hi, fmaxf(lo, rho));
@@ -159,22 +169,24 @@ __device__ int2 ellipse_span(const TileFootprint& footprint, int strip) {
         rho * left - sqrtf(fmaxf(0.0F, variance * (1.0F - left * left)));
     const float x1 =
         rho * right + sqrtf(fmaxf(0.0F, variance * (1.0F - right * right)));
-    const float begin =
-        footprint.center.x + footprint.extent.x * x0 - kSupportPadding;
-    const float end =
-        footprint.center.x + footprint.extent.x * x1 + kSupportPadding;
-    return make_int2(
-        clamp_tile(floorf(begin / kTileSize), bounds.x_begin, bounds.x_end),
-        clamp_tile(ceilf(end / kTileSize), bounds.x_begin, bounds.x_end));
+    const float begin = footprint.center.x + footprint.extent.x * x0 -
+                        kSupportPadding<PixelCenters>;
+    const float end = footprint.center.x + footprint.extent.x * x1 +
+                      kSupportPadding<PixelCenters>;
+    const int first =
+        clamp_tile(floorf(begin / kTileSize), bounds.x_begin, bounds.x_end);
+    return make_int2(first,
+                     clamp_tile(ceilf(end / kTileSize), first, bounds.x_end));
 }
 
+template<bool PixelCenters>
 __device__ int count_tiles(const TileFootprint& footprint) {
     if (!footprint.clip_strips) {
         return rect_area(footprint.bounds);
     }
     int count = 0;
     for (int y = footprint.bounds.y_begin; y < footprint.bounds.y_end; ++y) {
-        const int2 span = ellipse_span(footprint, y);
+        const int2 span = ellipse_span<PixelCenters>(footprint, y);
         count += span.y - span.x;
     }
     return count;
@@ -370,6 +382,7 @@ __device__ void sh_basis(
     grad[15] = make_float3(3 * c3[6] * (xx - yy), -6 * c3[6] * xy, 0);
 }
 
+template<bool Balanced>
 __global__ void preprocess_kernel(int num,
                                   int degree,
                                   int rest_width,
@@ -561,11 +574,94 @@ __global__ void preprocess_kernel(int num,
     out_conic_opacity[idx] = conic;
     out_radii[idx] = radius;
     out_tiles_touched[idx] =
-        tight_tile_culling ? count_tiles(tile_footprint(rect, center, conic))
+        tight_tile_culling ? count_tiles<Balanced>(
+                                 tile_footprint<Balanced>(rect, center, conic))
                            : tile_count;
 }
 
 template<typename Key>
+__device__ void write_span(int2 span,
+                           int strip,
+                           bool columns,
+                           int grid_x,
+                           uint32_t depth_bits,
+                           int idx,
+                           int64_t offset,
+                           Key* keys,
+                           int* points,
+                           int lane = 0,
+                           int stride = 1) {
+    for (int cross = span.x + lane; cross < span.y; cross += stride) {
+        const int x = columns ? strip : cross;
+        const int y = columns ? cross : strip;
+        const int tile = y * grid_x + x;
+        const auto slot = offset + (cross - span.x);
+        if constexpr (std::is_same_v<Key, uint64_t>) {
+            keys[slot] = (static_cast<uint64_t>(tile) << 32) | depth_bits;
+        } else {
+            keys[slot] = static_cast<Key>(tile);
+        }
+        points[slot] = idx;
+    }
+}
+
+constexpr unsigned kWarpMask = 0xffffffffu;
+
+// Long narrow ellipses share one span. Otherwise scan up to 32 strips
+// together. The prefix sum assigns disjoint slices of the original range.
+template<typename Key>
+__device__ void emit_cooperative(const TileFootprint& footprint,
+                                 int grid_x,
+                                 uint32_t depth_bits,
+                                 int idx,
+                                 int64_t offset,
+                                 Key* keys,
+                                 int* points) {
+    const int lane = threadIdx.x % 32;
+    const auto bounds = footprint.bounds;
+    if (bounds.y_end - bounds.y_begin < 8) {
+        for (int y = bounds.y_begin; y < bounds.y_end; ++y) {
+            const int2 span = ellipse_span<true>(footprint, y);
+            write_span(span,
+                       y,
+                       footprint.scan_columns,
+                       grid_x,
+                       depth_bits,
+                       idx,
+                       offset,
+                       keys,
+                       points,
+                       lane,
+                       32);
+            offset += span.y - span.x;
+        }
+        return;
+    }
+    for (int base = bounds.y_begin; base < bounds.y_end; base += 32) {
+        const int y = base + lane;
+        const int2 span = y < bounds.y_end ? ellipse_span<true>(footprint, y)
+                                           : make_int2(0, 0);
+        const int length = span.y - span.x;
+        int prefix = length;
+#pragma unroll
+        for (int delta = 1; delta < 32; delta *= 2) {
+            const int previous = __shfl_up_sync(kWarpMask, prefix, delta);
+            if (lane >= delta) prefix += previous;
+        }
+        write_span(span,
+                   y,
+                   footprint.scan_columns,
+                   grid_x,
+                   depth_bits,
+                   idx,
+                   offset + prefix - length,
+                   keys,
+                   points);
+        offset += __shfl_sync(kWarpMask, prefix, 31);
+    }
+}
+
+template<typename Key, bool Balanced>
 __global__ void emit_instances(int count,
                                int grid_x,
                                int grid_y,
@@ -579,40 +675,57 @@ __global__ void emit_instances(int count,
                                Key* keys,
                                int* points) {
     const int entry = blockIdx.x * blockDim.x + threadIdx.x;
-    if (entry >= count) {
-        return;
+    const int64_t start = entry > 0 && entry < count ? offsets[entry - 1] : 0;
+    const int64_t length = entry < count ? offsets[entry] - start : 0;
+    constexpr int cooperative_threshold = 64;
+    unsigned pending = 0;
+    if constexpr (Balanced) {
+        pending = __ballot_sync(kWarpMask, length >= cooperative_threshold);
     }
-
-    int64_t offset = entry == 0 ? 0 : offsets[entry - 1];
-    if (offset == offsets[entry]) {
-        return;
-    }
-    const int idx = depth_order == nullptr ? entry : depth_order[entry];
-    const float2 center = centers[idx];
-    const TileRect rect = tile_rect(center, radii[idx], grid_x, grid_y);
-    const TileFootprint footprint =
-        tight_tile_culling
-            ? tile_footprint(rect, center, conic_opacity[idx])
-            : TileFootprint{rect, center, {}, 0.0F, false, false};
-    uint32_t depth_bits = 0;
-    if constexpr (std::is_same_v<Key, uint64_t>) {
-        depth_bits = __float_as_uint(depths[idx]);
-    }
-    for (int strip = footprint.bounds.y_begin; strip < footprint.bounds.y_end;
-         ++strip) {
-        const int2 span = ellipse_span(footprint, strip);
-        for (int cross = span.x; cross < span.y; ++cross) {
-            const int x = footprint.scan_columns ? strip : cross;
-            const int y = footprint.scan_columns ? cross : strip;
-            const int tile = y * grid_x + x;
-            if constexpr (std::is_same_v<Key, uint64_t>) {
-                keys[offset] = (static_cast<uint64_t>(tile) << 32) | depth_bits;
+    // First process small footprints independently. All lanes, including
+    // the tail of a partial warp, then help the remaining owners in turn.
+    bool cooperative = false;
+    int work = entry;
+    while (true) {
+        if (cooperative ||
+            (length > 0 && (!Balanced || length < cooperative_threshold))) {
+            int64_t offset =
+                cooperative ? (work == 0 ? 0 : offsets[work - 1]) : start;
+            const int idx = depth_order == nullptr ? work : depth_order[work];
+            const float2 center = centers[idx];
+            const TileRect rect = tile_rect(center, radii[idx], grid_x, grid_y);
+            const TileFootprint footprint =
+                tight_tile_culling
+                    ? tile_footprint<Balanced>(rect, center, conic_opacity[idx])
+                    : TileFootprint{rect, center, {}, 0.F, false, false};
+            uint32_t depth_bits = 0;
+            if constexpr (std::is_same_v<Key, uint64_t>)
+                depth_bits = __float_as_uint(depths[idx]);
+            if (cooperative) {
+                emit_cooperative(
+                    footprint, grid_x, depth_bits, idx, offset, keys, points);
             } else {
-                keys[offset] = static_cast<Key>(tile);
+                for (int y = footprint.bounds.y_begin;
+                     y < footprint.bounds.y_end;
+                     ++y) {
+                    const int2 span = ellipse_span<Balanced>(footprint, y);
+                    write_span(span,
+                               y,
+                               footprint.scan_columns,
+                               grid_x,
+                               depth_bits,
+                               idx,
+                               offset,
+                               keys,
+                               points);
+                    offset += span.y - span.x;
+                }
             }
-            points[offset] = idx;
-            ++offset;
         }
+        if (!pending) return;
+        work = (entry & ~31) + __ffs(pending) - 1;
+        pending &= pending - 1;
+        cooperative = true;
     }
 }
 
@@ -1227,7 +1340,11 @@ void launch_preprocess(const zt::Tensor& means,
     const CameraArgs cam = camera_args(context);
 
     cudaStream_t stream = zt::cuda::GetStream();
-    preprocess_kernel<<<blocks_for(num), kBlockSize, 0, stream>>>(
+    auto kernel = context.options.stop_the_pop_binning &&
+                          context.options.tight_tile_culling
+                      ? preprocess_kernel<true>
+                      : preprocess_kernel<false>;
+    kernel<<<blocks_for(num), kBlockSize, 0, stream>>>(
         num,
         context.sh_degree,
         static_cast<int>(sh_rest.size(1)),
@@ -1308,7 +1425,11 @@ void sort_tile_instances(RenderContext& context,
     auto points = zt::empty({instances}, options.dtype(zt::kInt));
     auto* keys_ptr = static_cast<Key*>(keys.data_ptr());
     auto* sorted_keys_ptr = static_cast<Key*>(sorted_keys.data_ptr());
-    emit_instances<<<blocks_for(count), kBlockSize, 0, stream>>>(
+    auto kernel = context.options.stop_the_pop_binning &&
+                          context.options.tight_tile_culling
+                      ? emit_instances<Key, true>
+                      : emit_instances<Key, false>;
+    kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(
         count,
         static_cast<int>(context.tile_grid_x),
         static_cast<int>(context.tile_grid_y),

@@ -176,3 +176,10 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 新训练可在训练对话框中选择二维方差和三维平滑，或给 `training.start` 传入
 `mip_variance` 和 `smooth_3d`，默认分别为 0 和 false。续训从断点读取两项设置。
 场景加载完成后，`training.get_status` 返回训练实际使用的值，预览自动跟随。
+
+## StopThePop 分箱
+
+新训练默认开启 **StopThePop binning**。可在训练对话框取消勾选，或向
+`training.start` 传入 `"stop_the_pop_binning": false`。加载完成后通过
+`training.get_status` 查询同名字段。续训从断点恢复，不能覆盖。
+该选项只影响 CUDA 训练的分箱工作，Vulkan 预览保留原有路径。

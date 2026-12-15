@@ -29,6 +29,9 @@ struct RenderOptions {
     // Positive variance (pixel squared) enables the compensated 2D Mip
     // filter. Zero selects the original uncompensated 0.3 dilation.
     float mip_variance = 0.0F;
+    // CUDA tight binning: cull against pixel centers and share large
+    // instance ranges across a warp. Does not change depth ordering.
+    bool stop_the_pop_binning = true;
 };
 
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the

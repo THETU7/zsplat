@@ -60,6 +60,10 @@ SCENE=/path/to/360_v2/bicycle
 ./build-cuda/zsplat_render_check "$SCENE" 1 --ply build-cuda/mip/model.ply --mip-variance 0.1
 ```
 
+CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新训练可加
+`--no-stop-the-pop-binning` 关闭，续训保留断点设置。用 `zsplat_render_check "$SCENE" 1 --compare-binning --ply /path/to/model.ply`
+与已有紧致分箱对照，详见[实测与算法](docs/RASTER.md#stopthepop-剔除与负载均衡)。
+
 步数表示本次运行新增的迭代数。输出目录保存完整模型 `model.ply`、留出视图
 `holdout.ppm` 和断点 `training.ckpt`，终端打印留出视图 PSNR。程序每 1000 步
 及本次运行结束时写入断点。恢复时使用同一场景和图像目录。

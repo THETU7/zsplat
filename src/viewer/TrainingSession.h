@@ -23,6 +23,7 @@ enum class TrainingPhase {
 struct TrainingProgress {
     float mip_variance = 0;
     bool smooth_3d = false;
+    bool stop_the_pop_binning = false;
     TrainingPhase phase = TrainingPhase::Loading;
     uint64_t iteration = 0;
     uint64_t target = 0;

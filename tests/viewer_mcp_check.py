@@ -91,6 +91,7 @@ def check_training(client, scene, images, output):
 
     first = start("train", 40, mip_variance=0.1, smooth_3d=True)
     complete = wait_for_task(client, first, "complete")
+    assert complete["stop_the_pop_binning"]
     assert complete["smooth_3d"] and abs(complete["mip_variance"] - 0.1) < 1e-6
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 40
     for artifact in complete["artifacts"].values():
@@ -100,9 +101,13 @@ def check_training(client, scene, images, output):
 
     resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
     complete = wait_for_task(client, resumed, "complete")
+    assert complete["stop_the_pop_binning"]
     assert complete["smooth_3d"] and abs(complete["mip_variance"] - 0.1) < 1e-6
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 50
     assert client.call("training.get_status", task_id=first)["training_iteration"] == 40
+
+    disabled = start("disabled", 1, stop_the_pop_binning=False)
+    assert not wait_for_task(client, disabled, "complete")["stop_the_pop_binning"]
 
     cancelled = start("cancel", 100000)
     blocked = client.call("scene.open_ply", path=str(output / "unused.ply"),

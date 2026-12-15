@@ -49,7 +49,7 @@ std::string scene_path(const std::string& scene) {
     throw std::runtime_error("pass a scene path or set ZSPLAT_DATA_ROOT");
 }
 
-enum class Comparison { None, TileCoverage, TileSort, Backward };
+enum class Comparison { None, TileCoverage, TileSort, StopThePop, Backward };
 
 void report_gradient_errors(const zsplat::RenderGradients& reference,
                             const zsplat::RenderGradients& candidate) {
@@ -138,9 +138,12 @@ void compare_tiles(const zsplat::GaussianCloud& cloud,
     std::array<zt::Tensor, 2> images;
     std::array<zsplat::RenderOptions, 2> options;
     const bool compare_sort = comparison == Comparison::TileSort;
-    options[0].tight_tile_culling = compare_sort;
-    options[0].two_stage_tile_sort = false;
-    options[1].two_stage_tile_sort = compare_sort;
+    const bool compare_binning = comparison == Comparison::StopThePop;
+    options[0].tight_tile_culling = compare_sort || compare_binning;
+    options[0].two_stage_tile_sort = compare_binning;
+    options[1].two_stage_tile_sort = compare_sort || compare_binning;
+    options[0].stop_the_pop_binning = false;
+    options[1].stop_the_pop_binning = compare_binning;
     const auto stream = zt::cuda::GetStream();
     ZT_CUDA_CHECK(cudaStreamSynchronize(stream));
     for (int trial = 0; trial < warmups + trials; ++trial) {
@@ -198,13 +201,20 @@ void compare_tiles(const zsplat::GaussianCloud& cloud,
               << cloud.size() << " Gaussians, median of " << trials
               << " synchronized forward passes per mode (no RGB readback)\n"
               << std::fixed << std::setprecision(3)
-              << (compare_sort ? "packed:    " : "reference: ")
+              << (compare_binning ? "tight:     "
+                  : compare_sort  ? "packed:    "
+                                  : "reference: ")
               << reference_tiles << " tile instances, " << reference_ms
               << " ms\n"
-              << (compare_sort ? "two-stage: " : "tight:     ") << tight_tiles
-              << " tile instances, " << tight_ms << " ms\n"
+              << (compare_binning ? "balanced:  "
+                  : compare_sort  ? "two-stage: "
+                                  : "tight:     ")
+              << tight_tiles << " tile instances, " << tight_ms << " ms\n"
               << "max RGB difference: " << std::defaultfloat << max_error
               << '\n';
+    if (compare_binning && (max_error != 0 || tight_tiles > reference_tiles))
+        throw std::runtime_error(
+            "balanced binning changed pixels or increased the instance count");
 }
 
 void render_scene(const std::string& scene_dir,
@@ -279,7 +289,8 @@ void render_scene(const std::string& scene_dir,
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: zsplat_render_check <scene> [image_id]"
-                     " [--compare-tiles | --compare-sort | --compare-backward] "
+                     " [--compare-tiles | --compare-sort | --compare-backward "
+                     "| --compare-binning] "
                      "[--ply path] [--mip-variance pixels_squared]\n";
         return 1;
     }
@@ -295,6 +306,9 @@ int main(int argc, char** argv) {
             } else if (arg == "--compare-sort" &&
                        comparison == Comparison::None) {
                 comparison = Comparison::TileSort;
+            } else if (arg == "--compare-binning" &&
+                       comparison == Comparison::None) {
+                comparison = Comparison::StopThePop;
             } else if (arg == "--compare-backward" &&
                        comparison == Comparison::None) {
                 comparison = Comparison::Backward;

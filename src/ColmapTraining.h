@@ -18,6 +18,8 @@ struct ColmapTrainingConfig {
     zt::Device device{zt::kCUDA};
     float mip_variance = 0;
     bool smooth_3d = false;
+    // Unset uses RenderOptions for new runs and the saved mode on resume.
+    std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
 
 struct ColmapTrainingView {

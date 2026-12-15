@@ -46,6 +46,7 @@ zsplat::GaussianCloud test_cloud(const zt::Device& device, int degree) {
 TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
     const zt::Device cpu(zt::kCPU);
     zsplat::TrainingOptions options;
+    options.render.stop_the_pop_binning = false;  // v5
     options.render.mip_variance = 0.1F;
     for (float f : {5.F, 10.F})
         options.smoothing_views.emplace_back(
@@ -54,6 +55,7 @@ TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
     const zsplat::Trainer trainer(test_cloud(cpu, 2), options);
     trainer.save_checkpoint(path_.string());
     const auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_FALSE(restored.options().render.stop_the_pop_binning);
     EXPECT_FLOAT_EQ(restored.options().render.mip_variance, 0.1F);
     ASSERT_EQ(restored.options().smoothing_views.size(), 2u);
     const float raw = std::exp(-2.F);
@@ -64,6 +66,22 @@ TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
         EXPECT_NEAR(cloud.opacity_logits().sigmoid().data_ptr<float>()[0],
                     std::pow(raw / filtered, 3) / (1 + std::exp(-1.F)),
                     1e-6);
+    }
+}
+
+TEST_F(TrainingTest, StopThePopBinningCheckpoint) {
+    const zt::Device cpu(zt::kCPU);
+    zsplat::TrainingOptions options;
+    EXPECT_TRUE(options.render.stop_the_pop_binning);
+    for (bool enabled : {false, true}) {
+        options.render.stop_the_pop_binning = enabled;
+        const zsplat::Trainer trainer(test_cloud(cpu, 2), options);
+        trainer.save_checkpoint(path_.string());
+        const auto restored =
+            zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        EXPECT_EQ(restored.options().render.stop_the_pop_binning, enabled);
+        EXPECT_EQ(restored.options().render.mip_variance, 0);
+        EXPECT_TRUE(restored.options().smoothing_views.empty());
     }
 }
 
@@ -104,6 +122,7 @@ TEST_F(TrainingTest, PhotometricGradientMatchesFiniteDifferences) {
 TEST_F(TrainingTest, CheckpointRestoresInitialCloudAndRejectsTruncation) {
     const zt::Device cpu(zt::kCPU);
     zsplat::TrainingOptions options;
+    options.render.stop_the_pop_binning = false;
     options.render.warp_reduce_gradients = false;
     options.render.split_backward_tiles = false;
     options.sh_interval = 0;
@@ -121,6 +140,7 @@ TEST_F(TrainingTest, CheckpointRestoresInitialCloudAndRejectsTruncation) {
             zsplat::Trainer::load_checkpoint(path_.string(), cpu);
         EXPECT_EQ(restored.options().render.tight_tile_culling, version >= 2);
         EXPECT_EQ(restored.options().render.two_stage_tile_sort, version >= 3);
+        EXPECT_FALSE(restored.options().render.stop_the_pop_binning);
         EXPECT_FALSE(restored.options().render.warp_reduce_gradients);
         EXPECT_FALSE(restored.options().render.split_backward_tiles);
         EXPECT_EQ(restored.iteration(), 0U);
