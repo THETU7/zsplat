@@ -50,6 +50,16 @@ SCENE=/path/to/360_v2/bicycle
     build-cuda/bicycle/training.ckpt
 ```
 
+[Mip-Splatting 抗混叠](docs/RASTER.md#mip-splatting-抗混叠) 的两项滤波默认都关闭。
+新训练可单独添加 `--mip-variance 0.1` 或 `--smooth-3d`，也可一起使用。
+续训由断点恢复。3D 平滑已写入 PLY，2D 方差需在渲染时指定相同的值。
+
+```sh
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/mip 600 \
+    --mip-variance 0.1 --smooth-3d
+./build-cuda/zsplat_render_check "$SCENE" 1 --ply build-cuda/mip/model.ply --mip-variance 0.1
+```
+
 步数表示本次运行新增的迭代数。输出目录保存完整模型 `model.ply`、留出视图
 `holdout.ppm` 和断点 `training.ckpt`，终端打印留出视图 PSNR。程序每 1000 步
 及本次运行结束时写入断点。恢复时使用同一场景和图像目录。

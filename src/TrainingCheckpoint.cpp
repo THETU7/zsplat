@@ -17,6 +17,7 @@ constexpr std::array<char, 8> kMagicV1{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '1'};
 constexpr std::array<char, 8> kMagicV2{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '2'};
 constexpr std::array<char, 8> kMagicV3{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '3'};
 constexpr std::array<char, 8> kMagicV4{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '4'};
+constexpr std::array<char, 8> kMagicV5{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '5'};
 constexpr uint8_t kWarpReduce = 4;
 constexpr uint8_t kSplitTiles = 8;
 constexpr uint8_t kTightTiles = 1;
@@ -120,7 +121,9 @@ void Trainer::save_checkpoint(const std::string& path) const {
         (options_.render.warp_reduce_gradients ? kWarpReduce : 0) |
         (options_.render.split_backward_tiles ? kSplitTiles : 0);
     auto magic = kMagicV1;
-    if (mode & (kWarpReduce | kSplitTiles)) {
+    if (options_.render.mip_variance > 0 || !options_.smoothing_views.empty()) {
+        magic = kMagicV5;
+    } else if (mode & (kWarpReduce | kSplitTiles)) {
         magic = kMagicV4;
     } else if (mode & kTwoStageSort) {
         magic = kMagicV3;
@@ -136,6 +139,19 @@ void Trainer::save_checkpoint(const std::string& path) const {
                   [&](const auto& value) { write_value(stream, value); });
     if (magic != kMagicV1) {
         write_value(stream, mode);
+    }
+    if (magic == kMagicV5) {
+        write_value(stream, options_.render.mip_variance);
+        write_value(stream,
+                    static_cast<uint64_t>(options_.smoothing_views.size()));
+        for (const auto& view : options_.smoothing_views) {
+            const auto& k = view.intrinsics();
+            write_value(stream, k.width);
+            write_value(stream, k.height);
+            write_value(stream, std::array<float, 4>{k.fx, k.fy, k.cx, k.cy});
+            write_value(stream, view.pose().rotation_wxyz);
+            write_value(stream, view.pose().translation);
+        }
     }
     for (const auto* group :
          {&state_.parameters, &state_.first, &state_.second}) {
@@ -162,7 +178,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
     ZT_CHECK(magic == kMagicV1 || magic == kMagicV2 || magic == kMagicV3 ||
-                 magic == kMagicV4,
+                 magic == kMagicV4 || magic == kMagicV5,
              "unsupported training checkpoint format");
     State state;
     int32_t max_degree = 0;
@@ -188,7 +204,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         if (magic != kMagicV2) {
             allowed |= kTwoStageSort;
         }
-        if (magic == kMagicV4) {
+        if (magic == kMagicV4 || magic == kMagicV5) {
             allowed |= kWarpReduce | kSplitTiles;
         }
         ZT_CHECK((mode & ~allowed) == 0,
@@ -199,6 +215,29 @@ Trainer Trainer::load_checkpoint(const std::string& path,
 
     options.render.warp_reduce_gradients = (mode & kWarpReduce) != 0;
     options.render.split_backward_tiles = (mode & kSplitTiles) != 0;
+
+    if (magic == kMagicV5) {
+        read_value(stream, options.render.mip_variance);
+        uint64_t count = 0;
+        read_value(stream, count);
+        constexpr auto view_bytes = 2 * sizeof(int64_t) + 11 * sizeof(float);
+        ZT_CHECK(count <= static_cast<uint64_t>(file_length - stream.tellg()) /
+                              view_bytes,
+                 "invalid smoothing camera count");
+        for (uint64_t i = 0; i < count; ++i) {
+            PinholeIntrinsics k;
+            CameraPose pose;
+            read_value(stream, k.width);
+            read_value(stream, k.height);
+            read_value(stream, k.fx);
+            read_value(stream, k.fy);
+            read_value(stream, k.cx);
+            read_value(stream, k.cy);
+            read_value(stream, pose.rotation_wxyz);
+            read_value(stream, pose.translation);
+            options.smoothing_views.emplace_back(k, pose);
+        }
+    }
 
     const auto higher = sh_rest_count(max_degree);
     const std::array<std::vector<int64_t>, 6> shapes{{{rows, 3},

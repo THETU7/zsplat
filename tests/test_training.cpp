@@ -43,6 +43,30 @@ zsplat::GaussianCloud test_cloud(const zt::Device& device, int degree) {
     return {means, scales, rotations, opacity, dc, rest, degree};
 }
 
+TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
+    const zt::Device cpu(zt::kCPU);
+    zsplat::TrainingOptions options;
+    options.render.mip_variance = 0.1F;
+    for (float f : {5.F, 10.F})
+        options.smoothing_views.emplace_back(
+            zsplat::PinholeIntrinsics{16, 16, f, f, 8, 8},
+            zsplat::CameraPose{});
+    const zsplat::Trainer trainer(test_cloud(cpu, 2), options);
+    trainer.save_checkpoint(path_.string());
+    const auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_FLOAT_EQ(restored.options().render.mip_variance, 0.1F);
+    ASSERT_EQ(restored.options().smoothing_views.size(), 2u);
+    const float raw = std::exp(-2.F);
+    const float filtered = std::sqrt(raw * raw + 0.2F * 0.3F * 0.3F);
+    for (const auto& cloud : {trainer.active_cloud(), restored.cloud()}) {
+        EXPECT_NEAR(
+            cloud.log_scales().data_ptr<float>()[0], std::log(filtered), 1e-6);
+        EXPECT_NEAR(cloud.opacity_logits().sigmoid().data_ptr<float>()[0],
+                    std::pow(raw / filtered, 3) / (1 + std::exp(-1.F)),
+                    1e-6);
+    }
+}
+
 TEST_F(TrainingTest, PhotometricGradientMatchesFiniteDifferences) {
     auto prediction = zt::full({3, 7, 9}, 0.4F);
     auto target = zt::full({3, 7, 9}, 0.65F);

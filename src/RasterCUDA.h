@@ -4,6 +4,8 @@
 
 #ifdef BUILD_CUDA_MODULE
 
+#include <vector>
+
 #include "zsplat/Raster.h"
 
 namespace zsplat {
@@ -21,6 +23,9 @@ void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& sh_dc,
                        const zt::Tensor& sh_rest,
                        RenderContext& context);
+
+zt::Tensor smoothing_variance(const zt::Tensor& means,
+                              const std::vector<PinholeCamera>& views);
 
 void bin_and_sort(RenderContext& context);
 void launch_composite(RenderContext& context, zt::Tensor& image);

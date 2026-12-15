@@ -166,3 +166,13 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 [模型输入布局](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/visualizer/rendering/vksplat_input_packer.hpp)
 和
 [训练端读写同步](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/trainer.cpp#L3691)。
+
+## Mip 抗混叠
+
+打开 PLY 后，工具栏的 **Mip…** 和 `viewport.set_mip_variance` 共用同一设置。
+传入 `{"mip_variance": 0.1}` 设置像素方差，0 恢复原版。
+`viewer.get_state` 返回当前值。每次打开 PLY 时重置为 0，训练进行中禁止手动修改。
+
+新训练可在训练对话框中选择二维方差和三维平滑，或给 `training.start` 传入
+`mip_variance` 和 `smooth_3d`，默认分别为 0 和 false。续训从断点读取两项设置。
+场景加载完成后，`training.get_status` 返回训练实际使用的值，预览自动跟随。

@@ -71,7 +71,9 @@ void train_scene(const std::filesystem::path& scene_dir,
                  const std::filesystem::path& image_dir,
                  const std::filesystem::path& output_dir,
                  uint64_t steps,
-                 const std::string& checkpoint) {
+                 const std::string& checkpoint,
+                 float mip_variance,
+                 bool smooth_3d) {
     zsplat::ColmapTrainingHooks hooks;
     hooks.step = [steps, i = uint64_t{0}](const zsplat::TrainingStep& result,
                                           int64_t image,
@@ -86,8 +88,11 @@ void train_scene(const std::filesystem::path& scene_dir,
         }
         ++i;
     };
-    const auto result = zsplat::train_colmap(
-        {scene_dir, image_dir, output_dir, checkpoint, steps}, hooks, true);
+    zsplat::ColmapTrainingConfig config{
+        scene_dir, image_dir, output_dir, checkpoint, steps};
+    config.mip_variance = mip_variance;
+    config.smooth_3d = smooth_3d;
+    const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();
     zsplat_example::write_ppm(holdout.rgb,
                               (output_dir / "holdout.ppm").string());
@@ -105,17 +110,38 @@ int main(int argc, char** argv) {
             train_synthetic(argc == 3 ? parse_steps(argv[2]) : 40);
             return 0;
         }
-        if ((argc == 6 || argc == 7) && std::string(argv[1]) == "colmap") {
+        if (argc >= 6 && std::string(argv[1]) == "colmap") {
+            std::string checkpoint;
+            float mip = 0;
+            bool smooth = false;
+            for (int i = 6; i < argc; ++i) {
+                const std::string arg = argv[i];
+                if (arg == "--smooth-3d")
+                    smooth = true;
+                else if (arg == "--mip-variance" && i + 1 < argc) {
+                    const std::string value = argv[++i];
+                    size_t end = 0;
+                    mip = std::stof(value, &end);
+                    if (end != value.size())
+                        throw std::invalid_argument("invalid Mip variance");
+                } else if (arg.find("--") != 0 && checkpoint.empty())
+                    checkpoint = arg;
+                else
+                    throw std::invalid_argument("unexpected argument " + arg);
+            }
             train_scene(argv[2],
                         argv[3],
                         argv[4],
                         parse_steps(argv[5]),
-                        argc == 7 ? argv[6] : "");
+                        checkpoint,
+                        mip,
+                        smooth);
             return 0;
         }
         std::cerr << "usage: zsplat_train synthetic [steps]\n"
                   << "       zsplat_train colmap <scene_dir> <image_dir> "
-                     "<output_dir> <steps> [checkpoint]\n";
+                     "<output_dir> <steps> [checkpoint] [--mip-variance "
+                     "pixels_squared] [--smooth-3d]\n";
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
     }

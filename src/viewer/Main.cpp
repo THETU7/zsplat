@@ -10,6 +10,7 @@
 #include <QDebug>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QLabel>
 #include <QMainWindow>
@@ -71,6 +72,8 @@ QJsonObject training_status(const TrainingTask& task) {
     QJsonObject result{
         {"task_id", task.id},
         {"phase", phase},
+        {"mip_variance", progress.mip_variance},
+        {"smooth_3d", progress.smooth_3d},
         {"stop_requested", task.stopping},
         {"can_stop", task.can_stop},
         {"training_iteration", iteration_value(progress.iteration)},
@@ -178,6 +181,19 @@ public:
         cameras_->setPlaceholderText(tr("Select COLMAP camera"));
         cameras_->setEnabled(false);
         toolbar->addWidget(cameras_);
+        toolbar->addAction(tr("Mip…"), this, [this] {
+            bool ok = false;
+            const double value =
+                QInputDialog::getDouble(this,
+                                        tr("2D Mip filter"),
+                                        tr("Variance in pixels² (0 = off)"),
+                                        viewport_->mip_variance(),
+                                        0,
+                                        1e6,
+                                        6,
+                                        &ok);
+            if (ok) run([&] { set_mip_variance(static_cast<float>(value)); });
+        });
         connect(cameras_, &QComboBox::activated, this, [this](int index) {
             run([this, index] {
                 jump_to(camera_entries_.at(static_cast<size_t>(index)).id);
@@ -197,6 +213,14 @@ public:
         return training_->launch(std::move(config), publish_every);
     }
 #endif
+
+    QJsonObject set_mip_variance(float value) {
+        require_scene_idle();
+        if (!viewport_->has_model())
+            throw std::runtime_error("Open a model first");
+        viewport_->set_mip_variance(value);
+        return {{"mip_variance", viewport_->mip_variance()}};
+    }
 
     QJsonObject load_model(const QString& path) {
         require_scene_idle();
@@ -358,6 +382,7 @@ QJsonObject ViewerWindow::state() const {
         {"camera_count", static_cast<qint64>(camera_entries_.size())},
         {"camera", camera_state},
         {"guides_visible", viewport_->guides_visible()},
+        {"mip_variance", viewport_->mip_variance()},
         {"viewport_exposed", viewport_->isExposed()},
         {"waiting_for_user", QApplication::activeModalWidget() != nullptr},
         {"closing", closing_}};
@@ -396,6 +421,15 @@ void ViewerWindow::register_tools(McpServer& server) {
                 }
             });
     };
+    add("viewport.set_mip_variance",
+        "Change the loaded model's 2D Mip filter while training is idle.",
+        {{"mip_variance",
+          "number",
+          "Nonnegative variance in pixels squared, 0 disables compensation"}},
+        [this](const auto& args) {
+            return set_mip_variance(
+                static_cast<float>(args.value("mip_variance").toDouble()));
+        });
     add("scene.open_ply",
         "Open a Graphdeco PLY and frame the model. "
         "Available when training is idle.",
@@ -529,6 +563,14 @@ void ViewerWindow::register_tools(McpServer& server) {
         {{"scene_path", "string", "Scene directory containing sparse/0"},
          {"images_path", "string", "Training JPEG directory"},
          {"output_path", "string", "Directory for model.ply and training.ckpt"},
+         {"mip_variance",
+          "number",
+          "New training only. 2D variance in pixels squared (0 = off)",
+          false},
+         {"smooth_3d",
+          "boolean",
+          "New training only. Smooth using training cameras (default false)",
+          false},
          {"checkpoint_path", "string", "Checkpoint to resume from", false},
          {"steps", "integer", "Additional iterations (default 1000)", false},
          {"publish_every", "integer", "Preview interval (default 10)", false}},
@@ -536,14 +578,19 @@ void ViewerWindow::register_tools(McpServer& server) {
             const auto path = [&args](const char* name) {
                 return args.value(name).toString().toStdString();
             };
-            const auto id = start_training(
-                {path("scene_path"),
-                 path("images_path"),
-                 path("output_path"),
-                 path("checkpoint_path"),
-                 static_cast<uint64_t>(args.value("steps").toInteger(1000))},
-                static_cast<uint64_t>(
-                    args.value("publish_every").toInteger(10)));
+            ColmapTrainingConfig config{
+                path("scene_path"),
+                path("images_path"),
+                path("output_path"),
+                path("checkpoint_path"),
+                static_cast<uint64_t>(args.value("steps").toInteger(1000))};
+            config.mip_variance =
+                static_cast<float>(args.value("mip_variance").toDouble());
+            config.smooth_3d = args.value("smooth_3d").toBool();
+            const auto id =
+                start_training(std::move(config),
+                               static_cast<uint64_t>(
+                                   args.value("publish_every").toInteger(10)));
             return training_status(training_->task(id));
         });
     const ToolParameter task_id{

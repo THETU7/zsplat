@@ -8,6 +8,9 @@
 #include <vector>
 
 #include "ztensor/zt/TensorFactories.h"
+#ifdef BUILD_CUDA_MODULE
+#include "RasterCUDA.h"
+#endif
 
 namespace zsplat {
 namespace {
@@ -29,6 +32,20 @@ std::array<float, 6> learning_rates(const TrainingOptions& options) {
 }
 
 void validate_options(const TrainingOptions& options) {
+    ZT_CHECK(std::isfinite(options.render.mip_variance) &&
+                 options.render.mip_variance >= 0,
+             "invalid Mip variance");
+    for (const auto& camera : options.smoothing_views) {
+        const auto& k = camera.intrinsics();
+        ZT_CHECK(k.width > 0 && k.height > 0 && k.fx > 0 && k.fy > 0 &&
+                     std::isfinite(k.fx) && std::isfinite(k.fy) &&
+                     std::isfinite(k.cx) && std::isfinite(k.cy),
+                 "invalid 3D smoothing intrinsics");
+        for (float v : pose_rotation_matrix(camera.pose()))
+            ZT_CHECK(std::isfinite(v), "invalid smoothing rotation");
+        for (float v : camera.pose().translation)
+            ZT_CHECK(std::isfinite(v), "invalid smoothing translation");
+    }
     for (const float rate : learning_rates(options)) {
         ZT_CHECK(std::isfinite(rate) && rate >= 0.0F,
                  "learning rates must be finite and nonnegative");
@@ -55,6 +72,38 @@ void validate_options(const TrainingOptions& options) {
     ZT_CHECK(options.max_screen_radius >= 0 && options.max_gaussians > 0 &&
                  options.max_gaussians <= std::numeric_limits<int>::max(),
              "invalid density-control limits");
+}
+
+// Compute the smallest world-space pixel size across training views.
+// The view selection and sampling scale are detached from the loss.
+zt::Tensor smoothing_variance(const zt::Tensor& means,
+                              const std::vector<PinholeCamera>& views) {
+#ifdef BUILD_CUDA_MODULE
+    if (means.device().is_cuda()) {
+        return raster_cuda::smoothing_variance(means, views);
+    }
+#endif
+    auto best = zt::full({means.size(0), 1},
+                         std::numeric_limits<float>::infinity(),
+                         means.options());
+    for (const auto& camera : views) {
+        const auto& k = camera.intrinsics();
+        const auto xyz = camera.world_to_camera(means);
+        const auto z = xyz.narrow(1, 2, 1);
+        const auto u = xyz.narrow(1, 0, 1) * k.fx + z * k.cx;
+        const auto v = xyz.narrow(1, 1, 1) * k.fy + z * k.cy;
+        const auto visible =
+            (z > 0.2F)
+                .logical_and(u >= 0.0F)
+                .logical_and(v >= 0.0F)
+                .logical_and(u < z * static_cast<float>(k.width))
+                .logical_and(v < z * static_cast<float>(k.height));
+        best = zt::Tensor::where(
+            visible, best.minimum(z / std::max(k.fx, k.fy)), best);
+    }
+    return zt::Tensor::where(best < std::numeric_limits<float>::infinity(),
+                             best * best * 0.2F,
+                             zt::zeros_like(best));
 }
 
 bool scheduled(uint64_t iteration, uint64_t interval) {
@@ -95,13 +144,27 @@ GaussianCloud Trainer::cloud_for(const State& state, int degree) const {
     const auto rest = degree == max_sh_degree_
                           ? p[kShRest]
                           : p[kShRest].slice(1, 0, sh_rest_count(degree));
-    return GaussianCloud(p[kMeans],
-                         p[kLogScales],
-                         p[kRotations],
-                         p[kOpacity],
-                         p[kShDc],
-                         rest,
-                         degree);
+    auto scales = p[kLogScales];
+    auto logits = p[kOpacity];
+    if (!options_.smoothing_views.empty() && p[kMeans].size(0) > 0) {
+        const auto variance =
+            smoothing_variance(p[kMeans], options_.smoothing_views);
+        const auto filtered =
+            ((scales * 2.0F).exp() + variance).maximum(1e-30F).log() * 0.5F;
+        const auto log_ratio = (scales - filtered).sum({1}, true).minimum(0.0F);
+        // logit(sigmoid(l) * rho) = l + log(rho) - log(1 + exp(l)*(1-rho)).
+        // Subtract max(l, 0) before exponentiation for saturated opacities.
+        const auto negative = logits.minimum(0.0F);
+        const auto denominator =
+            (-logits.maximum(0.0F)).exp() - negative.exp() * log_ratio.expm1();
+        const auto corrected =
+            negative + log_ratio - denominator.maximum(1e-38F).log();
+        logits = zt::Tensor::where(
+            (variance > 0.0F).logical_and(log_ratio < 0.0F), corrected, logits);
+        scales = zt::Tensor::where(variance > 0.0F, filtered, scales);
+    }
+    return GaussianCloud(
+        p[kMeans], scales, p[kRotations], logits, p[kShDc], rest, degree);
 }
 
 GaussianCloud Trainer::cloud() const {
@@ -144,11 +207,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
 
     RenderContext context;
     zt::Tensor image;
-    render(cloud_for(next, next.active_sh_degree),
-           camera,
-           options_.render,
-           context,
-           image);
+    const auto active = cloud_for(next, next.active_sh_degree);
+    render(active, camera, options_.render, context, image);
     zt::Tensor image_gradient;
     const auto loss =
         photometric_loss(image, target, options_.dssim_weight, image_gradient);
@@ -156,6 +216,18 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     ZT_CHECK(std::isfinite(loss_value), "training loss is not finite");
     RenderGradients grads;
     raster_backward(context, image_gradient, grads);
+
+    if (!options_.smoothing_views.empty() && active.size() > 0) {
+        const auto ratio =
+            ((next.parameters[kLogScales] - active.log_scales()) * 2.0F).exp();
+        const auto d_log_opacity =
+            grads.opacity_logits /
+            (-active.opacity_logits()).sigmoid().maximum(1e-30F);
+        grads.log_scales =
+            grads.log_scales * ratio + d_log_opacity * (1.0F - ratio);
+        grads.opacity_logits =
+            d_log_opacity * (-next.parameters[kOpacity]).sigmoid();
+    }
 
     const Parameters gradients = {grads.means,
                                   grads.log_scales,

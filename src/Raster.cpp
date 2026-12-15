@@ -1,5 +1,6 @@
 #include "zsplat/Raster.h"
 
+#include <cmath>
 #include <limits>
 #include <utility>
 
@@ -58,6 +59,8 @@ void raster_preprocess(const GaussianCloud& cloud,
                        const PinholeCamera& camera,
                        const RenderOptions& options,
                        RenderContext& context) {
+    ZT_CHECK(std::isfinite(options.mip_variance) && options.mip_variance >= 0,
+             "Mip variance must be finite and nonnegative");
     const zt::Tensor& means = cloud.means();
     ZT_CHECK(means.device().is_cuda(),
              "raster_preprocess requires CUDA tensors, got {}",
@@ -88,6 +91,8 @@ void raster_preprocess(const GaussianCloud& cloud,
     next.cov3D = zt::empty({n, 6}, float_options);
     next.conic = zt::empty({n, 3}, float_options);
     next.conic_opacity = zt::empty({n, 4}, float_options);
+    if (options.mip_variance > 0)
+        next.mip_state = zt::zeros({n, 4}, float_options);
     next.rgb = zt::empty({n, 3}, float_options);
     const auto device_options = zt::TensorOptions().device(means.device());
     next.clamped = zt::empty({n, 3}, device_options.dtype(zt::kBool));

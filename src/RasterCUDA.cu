@@ -3,12 +3,15 @@
 // splatting (Zwicker et al., 2002); the reference rasterizer is used only to
 // cross-check behavior, see docs/RASTER.md.
 
+#include <math_constants.h>
+
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
 #include "ztensor/zt/cuda/Exception.h"
+#include "ztensor/zt/cuda/Guard.h"
 #include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
@@ -185,6 +188,7 @@ struct CameraArgs {
     float fy;
     float cx;
     float cy;
+    float mip_variance;
     float tan_fovx;
     float tan_fovy;
     float view[9];    // row-major world-to-camera rotation
@@ -197,6 +201,7 @@ struct CameraArgs {
 CameraArgs camera_args(const RenderContext& context) {
     const RenderCamera& camera = context.camera;
     CameraArgs cam;
+    cam.mip_variance = context.options.mip_variance;
     cam.fx = camera.fx;
     cam.fy = camera.fy;
     cam.cx = camera.cx;
@@ -382,6 +387,7 @@ __global__ void preprocess_kernel(int num,
                                   float* out_cov3d,
                                   float* out_conic,
                                   float4* out_conic_opacity,
+                                  float4* mip_state,
                                   float* out_rgb,
                                   bool* out_clamped,
                                   int* out_radii,
@@ -472,13 +478,15 @@ __global__ void preprocess_kernel(int num,
         }
     }
 
-    // Screen covariance J * Sigma_c * J^T plus the 0.3 low-pass dilation.
-    const float cxx = jx * jx * sc[0][0] + 2.0F * jx * jxz * sc[0][2] +
-                      jxz * jxz * sc[2][2] + kLowPassVariance;
+    const float raw_xx =
+        jx * jx * sc[0][0] + 2.0F * jx * jxz * sc[0][2] + jxz * jxz * sc[2][2];
     const float cxy = jx * jy * sc[0][1] + jx * jyz * sc[0][2] +
                       jxz * jy * sc[1][2] + jxz * jyz * sc[2][2];
-    const float cyy = jy * jy * sc[1][1] + 2.0F * jy * jyz * sc[1][2] +
-                      jyz * jyz * sc[2][2] + kLowPassVariance;
+    const float raw_yy =
+        jy * jy * sc[1][1] + 2.0F * jy * jyz * sc[1][2] + jyz * jyz * sc[2][2];
+    const float variance = mip_state ? cam.mip_variance : kLowPassVariance;
+    const float cxx = raw_xx + variance;
+    const float cyy = raw_yy + variance;
 
     // Conic (inverse covariance) and the 3-sigma screen radius from the
     // larger eigenvalue, with the reference's discriminant floor.
@@ -531,7 +539,20 @@ __global__ void preprocess_kernel(int num,
     out_cov3d[6 * idx + 3] = sigma[1][1];
     out_cov3d[6 * idx + 4] = sigma[1][2];
     out_cov3d[6 * idx + 5] = sigma[2][2];
-    const float opacity = 1.0F / (1.0F + expf(-opacity_logits[idx]));
+    const float raw_opacity = 1.0F / (1.0F + expf(-opacity_logits[idx]));
+    float opacity = raw_opacity;
+    if (mip_state) {
+        const float raw_det = raw_xx * raw_yy - cxy * cxy;
+        opacity *= sqrtf(fmaxf(0.0F, raw_det / det));
+        // d log(rho)/dC = (inv(C) - inv(C + variance I)) / 2.
+        if (opacity >= kMinAlpha) {
+            const float inv = 1.0F / raw_det;
+            mip_state[idx] = make_float4(0.5F * (raw_yy * inv - cyy * det_inv),
+                                         0.5F * cxy * (det_inv - inv),
+                                         0.5F * (raw_xx * inv - cxx * det_inv),
+                                         raw_opacity);
+        }
+    }
     const float4 conic =
         make_float4(cyy * det_inv, -cxy * det_inv, cxx * det_inv, opacity);
     out_conic[3 * idx + 0] = conic.x;
@@ -888,6 +909,7 @@ __device__ float3 screen_covariance_backward(const CameraArgs& cam,
                                              const float* cov3d,
                                              float4 conic,
                                              float4 conic_grad,
+                                             float4 mip,
                                              float (&cov3d_grad)[3][3]) {
     const float sigma[3][3] = {{cov3d[0], cov3d[1], cov3d[2]},
                                {cov3d[1], cov3d[3], cov3d[4]},
@@ -899,11 +921,12 @@ __device__ float3 screen_covariance_backward(const CameraArgs& cam,
     const float qg01 = conic.x * b + conic.y * conic_grad.z;
     const float qg10 = conic.y * conic_grad.x + conic.z * b;
     const float qg11 = conic.y * b + conic.z * conic_grad.z;
-    const float g00 = -(qg00 * conic.x + qg01 * conic.y);
-    const float g01 = -(qg00 * conic.y + qg01 * conic.z);
-    const float g11 = -(qg10 * conic.y + qg11 * conic.z);
+    const float d_log_rho = conic.w * conic_grad.w;
+    const float g00 = -(qg00 * conic.x + qg01 * conic.y) + d_log_rho * mip.x;
+    const float g01 = -(qg00 * conic.y + qg01 * conic.z) + d_log_rho * mip.y;
+    const float g11 = -(qg10 * conic.y + qg11 * conic.z) + d_log_rho * mip.z;
 
-    // With A = J * W, C = A * Sigma * A^T + 0.3 I.
+    // With A = J * W, C = A * Sigma * A^T + variance I.
     // dSigma = A^T * dC * A, dA = 2 * dC * A * Sigma, dJ = dA * W^T.
     float a[2][3];
     for (int k = 0; k < 3; ++k) {
@@ -1060,6 +1083,7 @@ __global__ void preprocess_backward(int count,
                                     const int* radii,
                                     const float* cov3d,
                                     const float4* conic_opacity,
+                                    const float4* mip_state,
                                     const bool* clamped,
                                     CompositeGradients screen_grads,
                                     ParameterGradients grads) {
@@ -1069,14 +1093,16 @@ __global__ void preprocess_backward(int count,
     }
     const float4 conic = conic_opacity[idx];
     const float4 conic_grad = screen_grads.conic_opacity[idx];
-    grads.opacity_logits[idx] = conic_grad.w * conic.w * (1.0F - conic.w);
+    const float4 mip =
+        mip_state ? mip_state[idx] : make_float4(0, 0, 0, conic.w);
+    grads.opacity_logits[idx] = conic_grad.w * conic.w * (1.0F - mip.w);
 
     const float* mean = means + 3 * idx;
     const float3 t = camera_point(cam, mean[0], mean[1], mean[2]);
     const ScreenJacobian jacobian = screen_jacobian(cam, t);
     float sigma_grad[3][3];
     float3 dt = screen_covariance_backward(
-        cam, t, jacobian, cov3d + 6 * idx, conic, conic_grad, sigma_grad);
+        cam, t, jacobian, cov3d + 6 * idx, conic, conic_grad, mip, sigma_grad);
     world_covariance_backward(sigma_grad,
                               scale_modifier,
                               log_scales + 3 * idx,
@@ -1113,7 +1139,78 @@ __global__ void preprocess_backward(int count,
                                cam.view[8] * dt.z + sh_mean_grad.z;
 }
 
+struct SamplingView {
+    float3 rows[3];
+    float3 translation;
+    float fx, fy, cx, cy, width, height;
+};
+
+__global__ void sampling_kernel(int64_t count,
+                                const float3* means,
+                                const SamplingView* views,
+                                int64_t n_views,
+                                float* variance) {
+    const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const float3 point = means[idx];
+    float best = CUDART_INF_F;
+    for (int64_t i = 0; i < n_views; ++i) {
+        const auto& view = views[i];
+        const float z = dot(view.rows[2], point) + view.translation.z;
+        if (!(z > kNearPlane)) continue;
+        const float x = dot(view.rows[0], point) + view.translation.x;
+        const float y = dot(view.rows[1], point) + view.translation.y;
+        const float u = x * view.fx + z * view.cx;
+        const float v = y * view.fy + z * view.cy;
+        if (u >= 0 && v >= 0 && u < z * view.width && v < z * view.height)
+            best = fminf(best, z / fmaxf(view.fx, view.fy));
+    }
+    variance[idx] = isfinite(best) ? 0.2F * best * best : 0;
+}
+
 }  // namespace
+
+zt::Tensor smoothing_variance(const zt::Tensor& means,
+                              const std::vector<PinholeCamera>& views) {
+    const zt::CUDAScopedDevice guard(means.device());
+    ZT_CHECK(means.size(0) <= std::numeric_limits<int>::max(),
+             "smoothing cloud too large");
+    std::vector<SamplingView> packed;
+    packed.reserve(views.size());
+    for (const auto& camera : views) {
+        const auto r = pose_rotation_matrix(camera.pose());
+        const auto& t = camera.pose().translation;
+        const auto& k = camera.intrinsics();
+        packed.push_back(
+            {{{r[0], r[1], r[2]}, {r[3], r[4], r[5]}, {r[6], r[7], r[8]}},
+             {t[0], t[1], t[2]},
+             k.fx,
+             k.fy,
+             k.cx,
+             k.cy,
+             static_cast<float>(k.width),
+             static_cast<float>(k.height)});
+    }
+    const auto bytes =
+        static_cast<int64_t>(packed.size() * sizeof(SamplingView));
+    const auto cameras =
+        zt::from_blob(
+            packed.data(), {bytes}, zt::TensorOptions().dtype(zt::kByte))
+            .to(means.device());
+    auto result = zt::empty({means.size(0), 1}, means.options());
+    const auto points = means.contiguous();
+    sampling_kernel<<<blocks_for(static_cast<int>(means.size(0))),
+                      kBlockSize,
+                      0,
+                      zt::cuda::GetStream()>>>(
+        means.size(0),
+        static_cast<const float3*>(points.data_ptr()),
+        static_cast<const SamplingView*>(cameras.data_ptr()),
+        views.size(),
+        result.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("zsplat sampling kernel launch");
+    return result;
+}
 
 void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& log_scales,
@@ -1150,6 +1247,9 @@ void launch_preprocess(const zt::Tensor& means,
         static_cast<float*>(context.cov3D.data_ptr()),
         static_cast<float*>(context.conic.data_ptr()),
         static_cast<float4*>(context.conic_opacity.data_ptr()),
+        context.mip_state.defined()
+            ? static_cast<float4*>(context.mip_state.data_ptr())
+            : nullptr,
         static_cast<float*>(context.rgb.data_ptr()),
         static_cast<bool*>(context.clamped.data_ptr()),
         static_cast<int*>(context.radii.data_ptr()),
@@ -1460,6 +1560,9 @@ void launch_backward(const RenderContext& context,
         context.radii.data_ptr<int>(),
         context.cov3D.data_ptr<float>(),
         static_cast<const float4*>(context.conic_opacity.data_ptr()),
+        context.mip_state.defined()
+            ? static_cast<const float4*>(context.mip_state.data_ptr())
+            : nullptr,
         context.clamped.data_ptr<bool>(),
         screen_grads,
         param_grads);

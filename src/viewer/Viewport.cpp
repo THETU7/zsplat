@@ -433,6 +433,14 @@ Viewport::Viewport(QVulkanInstance& instance) {
 
 Viewport::~Viewport() = default;
 
+void Viewport::set_mip_variance(float value) {
+    if (!std::isfinite(value) || value < 0)
+        throw std::invalid_argument(
+            "Mip variance must be finite and nonnegative");
+    render_options_.mip_variance = value;
+    requestUpdate();
+}
+
 void Viewport::set_model(GaussianCloud cloud) {
     if (presenter_) presenter_->raster().set_cloud(cloud);
 #ifdef ZSPLAT_VIEWER_TRAINING

@@ -92,9 +92,16 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     vec2 slope = focal / p.z;
     vec3 dx = vec3(slope.x, 0, -slope.x*ratio.x) * transform;
     vec3 dy = vec3(0, slope.y, -slope.y*ratio.y) * transform;
-    float xx = dot(dx, dx) + 0.3, xy = dot(dx, dy), yy = dot(dy, dy) + 0.3;
+    float mip = camera.eye.w;
+    float variance = mip > 0 ? mip : 0.3;
+    float raw_xx = dot(dx, dx), xy = dot(dx, dy), raw_yy = dot(dy, dy);
+    float xx = raw_xx + variance, yy = raw_yy + variance;
     float det = xx*yy - xy*xy;
     if (!(det > 0) || isinf(det)) return false;
+    if (mip > 0) {
+        opacity *= sqrt(max(0.0, (raw_xx * raw_yy - xy*xy) / det));
+        if (!(opacity >= min_alpha)) return false;
+    }
     float mid = (xx + yy) * 0.5;
     float radius = ceil(3 * sqrt(mid + sqrt(max(0.1, mid*mid - det))));
     if (!(radius > 0 && radius < 2147483648.0)) return false;

@@ -75,6 +75,9 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
             {
                 const std::lock_guard<std::mutex> lock(mutex_);
                 scene_ = TrainingScene{views, points, trainer.options().render};
+                progress_.mip_variance = trainer.options().render.mip_variance;
+                progress_.smooth_3d =
+                    !trainer.options().smoothing_views.empty();
                 progress_.phase = TrainingPhase::Running;
                 progress_.iteration = trainer.iteration();
                 progress_.target = target;

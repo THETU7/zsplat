@@ -210,7 +210,8 @@ void compare_tiles(const zsplat::GaussianCloud& cloud,
 void render_scene(const std::string& scene_dir,
                   const char* image_arg,
                   const char* ply_path,
-                  Comparison comparison) {
+                  Comparison comparison,
+                  float mip_variance) {
     const zsplat::Scene scene =
         zsplat::load_colmap_sparse({scene_dir + "/sparse/0", ""});
     if (scene.images.empty()) {
@@ -259,7 +260,9 @@ void render_scene(const std::string& scene_dir,
     zsplat::RenderContext context;
     zt::Tensor image;
     const auto start = std::chrono::steady_clock::now();
-    zsplat::render(cloud, camera, {}, context, image);
+    zsplat::RenderOptions options;
+    options.mip_variance = mip_variance;
+    zsplat::render(cloud, camera, options, context, image);
     const zt::Tensor host_image = image.cpu();
     const auto elapsed = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start);
@@ -277,12 +280,13 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: zsplat_render_check <scene> [image_id]"
                      " [--compare-tiles | --compare-sort | --compare-backward] "
-                     "[--ply path]\n";
+                     "[--ply path] [--mip-variance pixels_squared]\n";
         return 1;
     }
     try {
         const char* image_arg = nullptr;
         const char* ply_path = nullptr;
+        float mip = 0;
         auto comparison = Comparison::None;
         for (int i = 2; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -294,6 +298,12 @@ int main(int argc, char** argv) {
             } else if (arg == "--compare-backward" &&
                        comparison == Comparison::None) {
                 comparison = Comparison::Backward;
+            } else if (arg == "--mip-variance" && i + 1 < argc) {
+                const std::string value = argv[++i];
+                size_t end = 0;
+                mip = std::stof(value, &end);
+                if (end != value.size())
+                    throw std::invalid_argument("invalid Mip variance");
             } else if (arg == "--ply" && ply_path == nullptr && i + 1 < argc) {
                 ply_path = argv[++i];
             } else if (image_arg == nullptr && arg.substr(0, 2) != "--") {
@@ -303,7 +313,10 @@ int main(int argc, char** argv) {
                                          std::string(arg));
             }
         }
-        render_scene(scene_path(argv[1]), image_arg, ply_path, comparison);
+        if (comparison != Comparison::None && mip != 0)
+            throw std::invalid_argument(
+                "comparison benchmarks use the original filter");
+        render_scene(scene_path(argv[1]), image_arg, ply_path, comparison, mip);
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

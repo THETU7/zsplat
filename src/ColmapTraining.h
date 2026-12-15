@@ -16,6 +16,8 @@ struct ColmapTrainingConfig {
     std::filesystem::path checkpoint;
     uint64_t steps = 0;
     zt::Device device{zt::kCUDA};
+    float mip_variance = 0;
+    bool smooth_3d = false;
 };
 
 struct ColmapTrainingView {

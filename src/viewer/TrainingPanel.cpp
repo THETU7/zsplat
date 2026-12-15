@@ -1,10 +1,13 @@
 #include "TrainingPanel.h"
 
 #include <algorithm>
+#include <cmath>
+#include <QCheckBox>
 #include <QDebug>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -116,6 +119,15 @@ void TrainingPanel::configure() {
     steps->setValue(static_cast<int>(
         std::min<uint64_t>(config_.steps ? config_.steps : 1000, 1000000000)));
     form->addRow(tr("Additional iterations"), steps);
+    auto* mip = new QDoubleSpinBox(&dialog);
+    mip->setDecimals(6);
+    mip->setRange(0, 1e6);
+    mip->setSingleStep(0.1);
+    mip->setValue(config_.mip_variance);
+    form->addRow(tr("2D Mip variance (px², 0 = off)"), mip);
+    auto* smooth = new QCheckBox(tr("Smooth using training cameras"), &dialog);
+    smooth->setChecked(config_.smooth_3d);
+    form->addRow(tr("3D smoothing"), smooth);
     auto* interval = new QSpinBox(&dialog);
     interval->setRange(1, 1000000000);
     interval->setValue(
@@ -126,11 +138,13 @@ void TrainingPanel::configure() {
     auto* start = buttons->button(QDialogButtonBox::Ok);
     start->setText(tr("Start training"));
     const auto validate = [=] {
+        mip->setEnabled(checkpoint->text().trimmed().isEmpty());
+        smooth->setEnabled(mip->isEnabled());
         start->setEnabled(!scene->text().trimmed().isEmpty() &&
                           !images->text().trimmed().isEmpty() &&
                           !output->text().trimmed().isEmpty());
     };
-    for (auto* edit : {scene, images, output})
+    for (auto* edit : {scene, images, output, checkpoint})
         connect(edit, &QLineEdit::textChanged, &dialog, validate);
     validate();
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -139,12 +153,17 @@ void TrainingPanel::configure() {
     dialog.resize(560, dialog.sizeHint().height());
     if (dialog.exec() == QDialog::Accepted) {
         try {
-            launch({scene->text().trimmed().toStdString(),
-                    images->text().trimmed().toStdString(),
-                    output->text().trimmed().toStdString(),
-                    checkpoint->text().trimmed().toStdString(),
-                    static_cast<uint64_t>(steps->value())},
-                   static_cast<uint64_t>(interval->value()));
+            ColmapTrainingConfig config{
+                scene->text().trimmed().toStdString(),
+                images->text().trimmed().toStdString(),
+                output->text().trimmed().toStdString(),
+                checkpoint->text().trimmed().toStdString(),
+                static_cast<uint64_t>(steps->value())};
+            if (config.checkpoint.empty()) {
+                config.mip_variance = static_cast<float>(mip->value());
+                config.smooth_3d = smooth->isChecked();
+            }
+            launch(std::move(config), static_cast<uint64_t>(interval->value()));
         } catch (const std::exception& error) {
             QMessageBox::warning(
                 this, tr("Training"), QString::fromUtf8(error.what()));
@@ -155,6 +174,12 @@ void TrainingPanel::configure() {
 QString TrainingPanel::launch(ColmapTrainingConfig config,
                               uint64_t publish_every) {
     if (active()) throw std::runtime_error("Training is already active");
+    if (!std::isfinite(config.mip_variance) || config.mip_variance < 0 ||
+        (!config.checkpoint.empty() &&
+         (config.mip_variance != 0 || config.smooth_3d)))
+        throw std::invalid_argument(
+            "Use nonnegative Mip variance for new training. Resume restores "
+            "filters from checkpoint.");
     if (config.scene.empty() || config.images.empty() ||
         config.output.empty() || !config.steps || !publish_every)
         throw std::invalid_argument(

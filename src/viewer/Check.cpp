@@ -181,6 +181,9 @@ void check_cuda(GaussianRaster& raster,
     if (argc == 2) {
         const auto cloud = make_cloud(sample_points());
         compare_cuda(raster, cloud, PinholeCamera(kCamera, {}), options);
+        auto mip = options;
+        mip.mip_variance = 0.1F;
+        compare_cuda(raster, cloud, PinholeCamera(kCamera, {}), mip);
         const PinholeIntrinsics resized{
             119, 79, 88.94F, 71.48F, 39.46F, 21.94F};
         const CameraPose pose{{0.99F, 0.07F, 0.02F, 0.06F},

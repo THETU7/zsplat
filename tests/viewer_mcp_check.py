@@ -89,8 +89,9 @@ def check_training(client, scene, images, output):
             "training.start", output_path=str(output / name), steps=steps, **args, **extra
         )["task_id"]
 
-    first = start("train", 40)
+    first = start("train", 40, mip_variance=0.1, smooth_3d=True)
     complete = wait_for_task(client, first, "complete")
+    assert complete["smooth_3d"] and abs(complete["mip_variance"] - 0.1) < 1e-6
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 40
     for artifact in complete["artifacts"].values():
         assert Path(artifact).stat().st_size > 0
@@ -99,6 +100,7 @@ def check_training(client, scene, images, output):
 
     resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
     complete = wait_for_task(client, resumed, "complete")
+    assert complete["smooth_3d"] and abs(complete["mip_variance"] - 0.1) < 1e-6
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 50
     assert client.call("training.get_status", task_id=first)["training_iteration"] == 40
 
@@ -146,6 +148,11 @@ def main():
             "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
             "viewer.get_state", "viewport.set_guides", "viewport.capture"} <= tools
     client.call("scene.open_ply", path=str(args.ply.resolve()))
+    assert client.call("viewer.get_state")["mip_variance"] == 0
+    client.call("viewport.set_mip_variance", mip_variance=-1, error="invalid_argument")
+    client.call("viewport.set_mip_variance", mip_variance=0.1)
+    assert abs(client.call("viewer.get_state")["mip_variance"] - 0.1) < 1e-6
+    client.call("viewport.set_mip_variance", mip_variance=0)
     client.call("scene.open_colmap", path=str(args.sparse.resolve()))
     cameras = client.call("camera.list")["cameras"]
     camera_id = cameras[0]["camera_id"]

@@ -890,7 +890,67 @@ TEST(RasterBackward, ReturnsScreenCenterDerivativeInPixelUnits) {
     EXPECT_NEAR(elem_f(grads.means, 0), 8.0 * expected, 1e-5);
 }
 
-TEST(RasterBackward, MatchesFiniteDifferencesForAllRawParameters) {
+TEST(RasterRender, MipKeepsThinLinesStableAcrossResolutions) {
+    // A scanline through 32 white vertical Gaussians on black.
+    CloudSpec spec;
+    for (int i = 0; i < 32; ++i) {
+        spec.means.insert(spec.means.end(),
+                          {static_cast<float>(i) - 15.5F, 0, 2});
+        spec.log_scales.insert(
+            spec.log_scales.end(),
+            {std::log(0.1F), std::log(128.F), std::log(0.0001F)});
+        spec.rotations.insert(spec.rotations.end(), {1, 0, 0, 0});
+        spec.sh_dc.insert(spec.sh_dc.end(), 3, 1.77245385F);
+    }
+    const auto cloud = make_cloud(spec, std::vector<float>(32, std::log(4.F)));
+    const auto brightness = [&](int width, float variance) {
+        const float focal = static_cast<float>(width) / 16;
+        const zsplat::PinholeCamera camera(
+            {width, 1, focal, focal, 8 * focal, 0.5F}, {});
+        zsplat::RenderOptions options;
+        options.mip_variance = variance;
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        zsplat::render(cloud, camera, options, context, image);
+        const auto rgb = image.cpu();
+        double sum = 0;
+        for (int x = 0; x < width; ++x) sum += rgb.data_ptr<float>()[x];
+        return sum / width;
+    };
+    EXPECT_GT(brightness(64, 0), 2 * brightness(1024, 0));
+    for (int width : {1024, 256, 128, 64}) {
+        SCOPED_TRACE(width);
+        EXPECT_NEAR(brightness(width, 0.3F), 0.20, 0.005);
+        EXPECT_NEAR(brightness(width, 0.1F), 0.20, 0.03);
+    }
+}
+
+TEST(RasterRender, MipCompensatesSubpixelOpacityAcrossZoomLevels) {
+    const auto scale = std::log(0.04F);
+    const auto cloud = make_cloud(
+        single_gaussian({0, 0, 2}, {scale, scale, scale}, {1, 0, 0, 0}, 0),
+        {std::log(4.0F)});
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    for (float focal : {10.F, 100.F}) {
+        const zsplat::PinholeCamera camera({1, 1, focal, focal, 0.5F, 0.5F},
+                                           {});
+        const float sigma = focal * 0.04F / 2;
+        zsplat::RenderOptions options;
+        for (float variance : {0.F, 0.1F, 0.3F}) {
+            options.mip_variance = variance;
+            zsplat::render(cloud, camera, options, context, image);
+            EXPECT_NEAR(1 - elem_f(context.final_T, 0),
+                        0.8F * sigma * sigma / (sigma * sigma + variance),
+                        1e-6);
+        }
+        options.mip_variance = -1;
+        EXPECT_ANY_THROW(
+            zsplat::render(cloud, camera, options, context, image));
+    }
+}
+
+void check_parameter_gradients(float variance) {
     constexpr int64_t width = 16;
     constexpr int64_t height = 16;
     const zsplat::PinholeCamera camera(
@@ -899,6 +959,7 @@ TEST(RasterBackward, MatchesFiniteDifferencesForAllRawParameters) {
                            {0.13F, -0.17F, 0.22F}});
     zsplat::RenderOptions options;
     options.background = {0.13F, 0.28F, 0.07F};
+    options.mip_variance = variance;
     options.scale_modifier = 1.15F;
 
     CloudSpec spec{};
@@ -1001,6 +1062,13 @@ TEST(RasterBackward, MatchesFiniteDifferencesForAllRawParameters) {
     check("opacity_logits", cloud.opacity_logits(), grads.opacity_logits);
     check("sh_dc", cloud.sh_dc(), grads.sh_dc);
     check("sh_rest", cloud.sh_rest(), grads.sh_rest);
+}
+
+TEST(RasterBackward, MatchesFiniteDifferencesForAllRawParameters) {
+    check_parameter_gradients(0);
+}
+TEST(RasterBackward, MipMatchesFiniteDifferences) {
+    check_parameter_gradients(0.3F);
 }
 
 TEST(RasterBackward, DifferentiatesDepthWithClampedEwaCoordinates) {

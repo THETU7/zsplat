@@ -29,6 +29,8 @@ public:
     explicit Viewport(QVulkanInstance& instance);
     ~Viewport() override;
 
+    float mip_variance() const { return render_options_.mip_variance; }
+    void set_mip_variance(float value);
     void set_model(GaussianCloud cloud);
     void set_cameras(std::vector<PinholeCamera> cameras);
     void jump_to(size_t index);

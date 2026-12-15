@@ -169,6 +169,14 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     };
     if (stopped()) return {};
     TrainingOptions settings;
+    ZT_CHECK(config.checkpoint.empty() ||
+                 (config.mip_variance == 0 && !config.smooth_3d),
+             "resume uses the checkpoint filter settings");
+    settings.render.mip_variance = config.mip_variance;
+    if (config.smooth_3d) {
+        for (size_t i = 1; i < views.size(); ++i)
+            settings.smoothing_views.push_back(views[i].camera);
+    }
     settings.scene_extent = camera_extent(views);
     settings.means_lr *= settings.scene_extent;
     auto trainer =

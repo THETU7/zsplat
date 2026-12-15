@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "zsplat/Raster.h"
 
@@ -33,6 +34,9 @@ struct TrainingOptions {
     float reset_opacity = 0.01F;
     int64_t max_screen_radius = 0;    // zero disables screen-size pruning
     int64_t max_gaussians = 1000000;  // upper bound for growth
+    // Nonempty training views enable 3D smoothing. Each step estimates
+    // sampling distance at the current means and holds it fixed for backward.
+    std::vector<PinholeCamera> smoothing_views{};
 };
 
 struct TrainingStep {
@@ -61,7 +65,8 @@ public:
                      TrainingOptions options = {});
 
     // Snapshots share storage with the trainer. Treat their tensors as
-    // read-only. cloud() retains all coefficients for PLY export.
+    // read-only. cloud() retains all coefficients for PLY export. With
+    // smoothing, scale and opacity are freshly allocated, fused values.
     GaussianCloud cloud() const;
     GaussianCloud active_cloud() const;
     const TrainingOptions& options() const { return options_; }

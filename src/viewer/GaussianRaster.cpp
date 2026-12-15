@@ -54,6 +54,7 @@ CameraData camera_data(const PinholeCamera& camera,
     std::copy(options.background.begin(),
               options.background.end(),
               data.background.begin());
+    data.eye[3] = options.mip_variance;
     data.background[3] = options.scale_modifier;
     return data;
 }
@@ -452,8 +453,10 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
                  intrinsics.width <= std::numeric_limits<int32_t>::max() &&
                  intrinsics.height <= std::numeric_limits<int32_t>::max() &&
                  intrinsics.fx > 0 && intrinsics.fy > 0 &&
-                 std::isfinite(options.scale_modifier),
-             "Invalid viewer camera or scale modifier");
+                 std::isfinite(options.scale_modifier) &&
+                 std::isfinite(options.mip_variance) &&
+                 options.mip_variance >= 0,
+             "Invalid viewer camera, scale modifier or Mip variance");
     const VkExtent2D next{static_cast<uint32_t>(intrinsics.width),
                           static_cast<uint32_t>(intrinsics.height)};
     if (next.width != extent_.width || next.height != extent_.height) {

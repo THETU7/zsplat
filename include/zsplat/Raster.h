@@ -26,6 +26,9 @@ struct RenderOptions {
     bool warp_reduce_gradients = true;
     // Replay each 16x16 tile as four independently scheduled 8x8 blocks.
     bool split_backward_tiles = true;
+    // Positive variance (pixel squared) enables the compensated 2D Mip
+    // filter. Zero selects the original uncompensated 0.3 dilation.
+    float mip_variance = 0.0F;
 };
 
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the
@@ -81,8 +84,11 @@ struct RenderContext {
         cov3D;  // [N, 6] world covariance upper triangle xx xy xz yy yz zz
     zt::Tensor conic;  // [N, 3] inverse screen covariance (a, b, c) of [[a, b],
                        // [b, c]]
-    zt::Tensor conic_opacity;  // [N, 4] packed (a, b, c, sigmoid(logit))
-    zt::Tensor rgb;            // [N, 3] view-dependent SH colors, clamped at 0
+    zt::Tensor conic_opacity;  // [N, 4] packed (a, b, c, effective opacity)
+    // [N,4] log compensation derivatives (xx, xy matrix entry, yy)
+    // and unfiltered opacity. Defined only for compensated filtering.
+    zt::Tensor mip_state;
+    zt::Tensor rgb;  // [N, 3] view-dependent SH colors, clamped at 0
     zt::Tensor
         clamped;       // [N, 3] Bool: color channel was clamped in the forward
     zt::Tensor radii;  // [N] Int32 screen extent in pixels; 0 when culled
@@ -120,8 +126,8 @@ private:
 // Runs the per-Gaussian preprocessing stage of the rasterizer on the cloud's
 // device: world-to-camera transform with near-plane culling, full-intrinsics
 // projection of the centers, the world covariance built from the raw
-// scale/rotation activations, the EWA screen covariance with the 0.3
-// low-pass dilation and its inverse (conic), the 3-sigma screen radius with
+// scale/rotation activations, the EWA screen covariance with the chosen
+// low-pass filter and its inverse (conic), the 3-sigma screen radius with
 // optional tight tile culling, and the spherical-harmonics color for the
 // view direction (clamped at 0, with flags recorded for the backward).
 //
