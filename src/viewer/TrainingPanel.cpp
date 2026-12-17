@@ -368,6 +368,15 @@ void TrainingPanel::tick() {
                                      .arg(progress.refilled)
                                      .arg(progress.appended)
                                      .arg(progress.retired));
+            if (progress.igs_target)
+                density_->setToolTip(
+                    density_->toolTip() +
+                    tr("\nIGS+ target %1, recovery %2, edge fallback %3, "
+                       "uniform fallback %4")
+                        .arg(progress.igs_target)
+                        .arg(progress.igs_recovery ? tr("yes") : tr("no"))
+                        .arg(progress.edge_fallback)
+                        .arg(progress.uniform_fallback));
         }
         switch (progress.phase) {
             case TrainingPhase::Loading:

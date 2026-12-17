@@ -111,6 +111,12 @@ Adam 动量，新行从零动量开始。断点包含训练设置、采样种子
 V11 保存采样方式、噪声开关和误差峰值。单独传 `--density-policy mcmc` 沿用旧版单副本行为。
 详见 [2C 实现和验证](docs/DENSIFICATION_ROADMAP.md#2c--mcmc)。
 
+`--preset igs+` 按高误差和边缘联合评分无放回分裂。默认容量 400 万，按初始行数和
+实际增长轮次生成二次预算曲线。日志中的 `igs_target` 是本轮目标，`gaussians` 是实际点数。
+每 3000 步把不透明度上限重置为 0.1，下一轮暂停低不透明度裁剪。V12 保存初始行数和评分窗口。
+旧断点和单独指定 `--density-policy igs+` 保留原有评分与 5% 增长规则。
+详见 [2D 实现和验证](docs/DENSIFICATION_ROADMAP.md#2d--igs)。
+
 C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配置，
 用 `training_schedule(options, iteration, max_sh_degree)` 查看从 1 开始的绝对步调度。
 从稀疏点初始化时将配置中的 `init_scale`、`init_opacity` 传给 `init_from_points`。

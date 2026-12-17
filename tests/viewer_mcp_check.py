@@ -114,6 +114,14 @@ def check_training(client, scene, images, output):
     assert state["density_policy"] == "mrnf" and state["position_noise"]
     assert state["max_gaussians"] == 58000 and state["exchanged"] == 0
     assert state["training_views"] == state["retired"] == 0
+    igs = start("igs", 2, preset="igs+", total_steps=8, max_gaussians=58000)
+    state = wait_for_task(client, igs, "complete")
+    assert state["igs_budget"] and state["preset"] == state["density_policy"] == "igs+"
+    assert state["igs_target"] == state["gaussians"] and state["igs_recovery"]
+    assert state["edge_fallback"] + state["uniform_fallback"] <= state["split"]
+    resumed = start("igs-resume", 2, checkpoint_path=state["artifacts"]["training_checkpoint"])
+    state = wait_for_task(client, resumed, "complete")
+    assert state["igs_target"] == state["gaussians"] == 58000
     mcmc = start("mcmc", 2, preset="mcmc", mcmc_sampling="opacity", total_steps=8,
                  position_noise=False, max_gaussians=58000)
     state = wait_for_task(client, mcmc, "complete")

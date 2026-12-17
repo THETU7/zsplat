@@ -213,6 +213,13 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 关闭每步协方差扰动。状态返回实际采样方式，未启用多副本时为 `legacy`。
 多副本模式下 `relocated` 等于 `refilled`，仅 `appended` 增加点数。
 
+在 **Training preset** 选择 `igs+` 并保留默认策略，或向 `training.start` 传
+`{"preset":"igs+","total_steps":30000,"max_gaussians":4000000}`。
+`training.get_status` 的 `igs_budget` 表示是否启用 2D。训练期间悬停在增密计数上，
+可查看本任务最近一次调整的目标点数 `igs_target`（尚未调整时为 0）、是否处于重置恢复期
+`igs_recovery`，以及本任务累计的边缘回退 `edge_fallback` 和均匀回退 `uniform_fallback` 数量。
+`candidates` 只统计高误差预筛后的正分候选，`split` 包含回退选中的供体。
+
 `training.get_status` 返回生效的配置、当前活跃数 `gaussians` 以及本任务累计的
 `candidates`、`pruned`、`exchanged`、`refilled`、`appended`、`relocated`。
 训练面板悬停在增密计数上可查看候选、交换、回填、追加和贡献淘汰量。

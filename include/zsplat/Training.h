@@ -43,7 +43,14 @@ struct TrainingOptions {
                density_policy == DensityPolicy::Mcmc &&
                mcmc_sampling != McmcSampling::Legacy;
     }
+    // Old checkpoints and policy-only runs retain the six-column scorer.
+    bool igs_budget = false;
+    bool scheduled_igs() const {
+        return igs_budget && preset == TrainingPreset::Igs &&
+               density_policy == DensityPolicy::Igs;
+    }
     int window_width() const {
+        if (scheduled_igs()) return 2;
         return adaptive_mrnf() ? 11 : (multi_mcmc() ? 1 : 6);
     }
     bool position_noise = false;
@@ -102,6 +109,9 @@ struct TrainingStep {
     int64_t retired = 0;  // subset of pruned
     int64_t candidates = 0, exchanged = 0, refilled = 0, appended = 0,
             relocated = 0;
+    // IGS+ target for this Refine (zero otherwise), and fallback draws.
+    int64_t igs_target = 0, edge_fallback = 0, uniform_fallback = 0;
+    bool igs_recovery = false;
 };
 
 // Mean (1-weight)*L1 + weight*(1-SSIM)/2, with a zero-padded 11x11
@@ -153,7 +163,10 @@ private:
         Parameters second;
         // Window: error, edge, weight, peak, views, age. Adaptive MRNF
         // adds historical weight/views, error views, renders and max share.
+        // Scheduled IGS+ stores peak error and accumulated normalized edge.
         zt::Tensor window;
+        // Fixed origin of the IGS+ budget curve across checkpoints.
+        int64_t initial_rows = 0;
         uint64_t first_cap = 0;
         zt::Tensor gradient_sum;
         zt::Tensor observations;

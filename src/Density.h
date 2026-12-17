@@ -18,6 +18,8 @@ void apply_density_plan(const DensityPlan& plan,
                         DensityParameters& first,
                         DensityParameters& second);
 
+// One-based scheduled Refine. The last growth round targets the cap.
+int64_t igs_target(const TrainingOptions&, int64_t initial, uint64_t iteration);
 namespace raster_cuda {
 zt::Tensor density_maps(const zt::Tensor& image,
                         const zt::Tensor& target,
@@ -47,7 +49,8 @@ DensityPlan refine(const TrainingOptions&,
                    const zt::Tensor& radius,
                    TrainingStep&,
                    bool grow = true,
-                   uint64_t first_cap = 0);
+                   uint64_t first_cap = 0,
+                   int64_t initial_rows = -1);
 
 DensityPlan plan_density(const TrainingOptions& config,
                          const zt::Tensor& alpha,

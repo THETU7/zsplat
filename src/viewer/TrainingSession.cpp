@@ -89,6 +89,7 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 const auto& settings = trainer.options();
                 progress_.preset =
                     preset_names.at(static_cast<size_t>(settings.preset));
+                progress_.igs_budget = settings.scheduled_igs();
                 progress_.total_steps = settings.total_steps;
                 progress_.grow_until = settings.total_steps
                                            ? settings.grow_until
@@ -120,6 +121,12 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.split += step.split;
                 progress_.pruned += step.pruned;
                 progress_.candidates += step.candidates;
+                if (step.igs_target) {
+                    progress_.igs_target = step.igs_target;
+                    progress_.igs_recovery = step.igs_recovery;
+                    progress_.edge_fallback += step.edge_fallback;
+                    progress_.uniform_fallback += step.uniform_fallback;
+                }
                 progress_.retired += step.retired;
                 progress_.exchanged += step.exchanged;
                 progress_.refilled += step.refilled;

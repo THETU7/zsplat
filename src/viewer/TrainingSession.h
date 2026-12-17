@@ -33,6 +33,8 @@ struct TrainingProgress {
     bool position_noise = false;
     int64_t max_gaussians = 0;
     int64_t candidates = 0;
+    int64_t igs_target = 0, edge_fallback = 0, uniform_fallback = 0;
+    bool igs_budget = false, igs_recovery = false;
     int64_t retired = 0, training_views = 0;
     int64_t exchanged = 0;
     int64_t refilled = 0;

@@ -77,7 +77,7 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                                           const zsplat::Trainer&) mutable {
         if (i == 0 || i == steps - 1 || result.iteration % 100 == 0 ||
             result.retired || result.exchanged || result.relocated ||
-            result.appended) {
+            result.appended || result.igs_target) {
             std::cout << "iteration " << result.iteration << ", image " << image
                       << ", loss " << result.loss << ", gaussians "
                       << result.gaussians << ", cloned " << result.cloned
@@ -86,8 +86,13 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                       << ", candidates " << result.candidates << ", exchanged "
                       << result.exchanged << ", refilled " << result.refilled
                       << ", appended " << result.appended << ", relocated "
-                      << result.relocated << '\n'
-                      << std::flush;
+                      << result.relocated;
+            if (result.igs_target)
+                std::cout << ", igs_target " << result.igs_target
+                          << ", igs_recovery " << result.igs_recovery
+                          << ", edge_fallback " << result.edge_fallback
+                          << ", uniform_fallback " << result.uniform_fallback;
+            std::cout << '\n' << std::flush;
         }
         ++i;
     };
@@ -102,19 +107,25 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
             << zsplat::sampling_names.at(static_cast<size_t>(o.mcmc_sampling))
             << ", noise " << o.position_noise << ", total " << o.total_steps
             << ", cap " << o.max_gaussians << ", extent " << o.scene_extent
-            << ", init " << o.init_scale << " " << o.init_opacity
-            << ", growth fraction " << o.grow_fraction << ", SH interval "
-            << o.sh_interval << ", refine " << o.densify_from << " "
-            << o.densify_interval << ", grow until "
-            << (o.total_steps ? o.grow_until : o.densify_until)
-            << ", refine until " << o.densify_until << ", reset "
-            << o.opacity_reset_interval << ", DSSIM " << o.dssim_weight
-            << ", late factor " << o.late_factor << ", rates " << o.means_lr
-            << " " << o.log_scales_lr << " " << o.rotations_lr << " "
-            << o.opacity_lr << " " << o.sh_dc_lr << " " << o.sh_rest_lr
-            << ", final means/scale "
-            << (o.total_steps ? o.means_lr_end : o.means_lr) << " "
-            << (o.total_steps ? o.log_scales_lr_end : o.log_scales_lr) << '\n';
+            << ", init " << o.init_scale << " " << o.init_opacity;
+        if (o.scheduled_igs())
+            std::cout << ", quadratic IGS+ budget, reset opacity "
+                      << o.reset_opacity;
+        else
+            std::cout << ", growth fraction " << o.grow_fraction;
+        std::cout << ", SH interval " << o.sh_interval << ", refine "
+                  << o.densify_from << " " << o.densify_interval
+                  << ", grow until "
+                  << (o.total_steps ? o.grow_until : o.densify_until)
+                  << ", refine until " << o.densify_until << ", reset "
+                  << o.opacity_reset_interval << ", DSSIM " << o.dssim_weight
+                  << ", late factor " << o.late_factor << ", rates "
+                  << o.means_lr << " " << o.log_scales_lr << " "
+                  << o.rotations_lr << " " << o.opacity_lr << " " << o.sh_dc_lr
+                  << " " << o.sh_rest_lr << ", final means/scale "
+                  << (o.total_steps ? o.means_lr_end : o.means_lr) << " "
+                  << (o.total_steps ? o.log_scales_lr_end : o.log_scales_lr)
+                  << '\n';
     };
     const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();

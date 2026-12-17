@@ -201,6 +201,8 @@ TrainingOptions training_preset(TrainingPreset preset,
         }
         case TrainingPreset::Igs:
             o.density_policy = DensityPolicy::Igs;
+            o.igs_budget = true;
+            o.reset_opacity = .1F;
             o.max_gaussians = 4000000;
             o.init_opacity = .1F;
             o.sh_dc_lr = .005F;
@@ -285,9 +287,31 @@ TrainingSchedule training_schedule(const TrainingOptions& o,
                  (iteration < o.densify_until && iteration < o.total_steps))};
 }
 
+int64_t igs_target(const TrainingOptions& o,
+                   int64_t initial,
+                   uint64_t iteration) {
+    initial = std::min(initial, o.max_gaussians);
+    const auto interval = o.densify_interval;
+    if (!interval || !o.grow_until || !iteration) return initial;
+    const auto before = o.densify_from ? (o.densify_from - 1) / interval : 0;
+    const auto last = (o.grow_until - 1) / interval;
+    const auto current = std::min(iteration / interval, last);
+    if (current <= before) return initial;
+    // LichtFeld skips the first entry of the concave quadratic. Count
+    // actual events here because zsplat's growth deadline is exclusive.
+    const auto d = static_cast<int64_t>(last - before + 1);
+    const auto k = static_cast<int64_t>(current - before + 1);
+    // floor(delta * k * (2d-k) / d²). Split the first product into
+    // quotient and remainder to keep all intermediates within int64.
+    const auto x = (o.max_gaussians - initial) * k;
+    const auto y = 2 * d - k;
+    return initial + ((x / d) * y + (x % d) * y / d) / d;
+}
+
 Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
     : options_(options), max_sh_degree_(initial.sh_degree()) {
     validate_options(options_);
+    state_.initial_rows = initial.size();
     state_.parameters = {initial.means().clone(),
                          initial.log_scales().clone(),
                          initial.rotations().clone(),
@@ -392,7 +416,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                             context.size > 0;
     const bool adaptive = collecting && options_.adaptive_mrnf();
     const bool peak_error =
-        collecting && options_.mcmc_sampling == McmcSampling::Error;
+        collecting && (options_.mcmc_sampling == McmcSampling::Error ||
+                       options_.scheduled_igs());
     const auto loss =
         photometric_loss(image,
                          target,
@@ -589,7 +614,8 @@ void Trainer::update_density(State& next,
                                    next.max_radius,
                                    result,
                                    grow,
-                                   next.first_cap);
+                                   next.first_cap,
+                                   next.initial_rows);
         next.first_cap = plan.first_cap;
         next.window = plan.window;
     } else

@@ -1956,12 +1956,67 @@ __global__ void pixel_maps(int n,
     out[i] = error / 3;
     out[i + n] = edge / 6;
 }
+// Zeros (including inactive rows) sort before all positive observations.
+__global__ void igs_values(
+    int n, const float* scores, int column, const int* dead, float* values) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = scores[2 * i + column];
+    values[i] = (!dead || !dead[i]) && isfinite(v) && v > 0 ? v : 0;
+}
+__global__ void igs_statistics(
+    int n, const float* sorted, int top, float* median, float* cutoff) {
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (sorted[mid] > 0)
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    *median = lo < n ? fmaxf(1e-9F, sorted[lo + (n - lo) / 2]) : 1;
+    if (cutoff) *cutoff = top ? sorted[n - top] : CUDART_INF_F;
+}
+void igs_statistics_for(const zt::Tensor& scores,
+                        int column,
+                        const int* dead,
+                        float* median,
+                        int top = 0,
+                        float* cutoff = nullptr) {
+    int n = int(scores.size(0));
+    auto stream = zt::cuda::GetStream();
+    auto values = zt::empty({n}, scores.options()),
+         sorted = zt::empty_like(values);
+    igs_values<<<blocks_for(n), kBlockSize, 0, stream>>>(
+        n, scores.data_ptr<float>(), column, dead, values.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("IGS+ values");
+    size_t bytes = 0;
+    auto sort = [&](void* scratch) {
+        ZT_CUDA_CHECK(cub::DeviceRadixSort::SortKeys(scratch,
+                                                     bytes,
+                                                     values.data_ptr<float>(),
+                                                     sorted.data_ptr<float>(),
+                                                     n,
+                                                     0,
+                                                     32,
+                                                     stream));
+    };
+    sort(nullptr);
+    auto scratch =
+        zt::empty({int64_t(bytes)}, scores.options().dtype(zt::kByte));
+    sort(scratch.data_ptr());
+    igs_statistics<<<1, 1, 0, stream>>>(
+        n, sorted.data_ptr<float>(), top, median, cutoff);
+    ZT_CUDA_GET_LAST_ERROR("IGS+ statistics");
+}
+
 __global__ void fold_views(int n,
                            const float* old,
                            const float* stats,
                            const float* scores,
                            int stride,
                            const int* radius,
+                           const float* edge_median,
                            float diameter_scale,
                            float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1969,6 +2024,13 @@ __global__ void fold_views(int n,
     // MCMC only needs the largest per-view blended error since Refine.
     if (stride == 1) {
         out[i] = fmaxf(old[i], scores[2 * i]);
+        return;
+    }
+    if (stride == 2) {
+        float e = scores[2 * i], b = scores[2 * i + 1];
+        out[2 * i] = isfinite(e) ? fmaxf(old[2 * i], e) : old[2 * i];
+        out[2 * i + 1] =
+            old[2 * i + 1] + (isfinite(b) && b > 0 ? b / *edge_median : 0);
         return;
     }
     auto w = out + stride * i;
@@ -2016,6 +2078,42 @@ __device__ bool covered(Inputs in, int i) {
            w[3] < .1F * opacity(in.logits[i]) &&
            expf(s[longest(s)]) >= in.large;
 }
+__global__ void classify_igs(
+    int n, Inputs in, bool recovery, int* ids, int* dead, int* counts) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    ids[i] = i;
+    bool low = opacity(in.logits[i]) < in.threshold;
+    dead[i] = (!recovery && low) ||
+              (in.radius_limit > 0 && in.radius[i] > in.radius_limit);
+    if (dead[i]) atomicAdd(counts, 1);
+}
+
+// Disjoint key ranges preserve all successful draws when the next tier
+// has to fill a shortfall. Each surviving row enters exactly one race.
+__global__ void rank_igs(int n,
+                         Inputs in,
+                         const int* dead,
+                         const float* stats,
+                         double* keys,
+                         int* counts) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    keys[i] = CUDART_INF;
+    if (dead[i]) return;
+    float e = in.window[2 * i], b = in.window[2 * i + 1];
+    double edge = isfinite(b) && b > 0 ? double(b) / stats[1] : 0;
+    double score = isfinite(e) && e > 0 && e >= stats[2]
+                       ? double(e) / stats[0] * (1 + .25 * edge)
+                       : 0;
+    int tier = score > 0 ? 0 : edge > 0 ? 1 : 2;
+    if (tier < 2) atomicAdd(counts + tier + 1, 1);
+    double weight = tier == 0 ? score : tier == 1 ? edge : 1;
+    // log of the exponential race is monotonic and stays well within
+    // +/- 512 for finite float inputs, including subnormal values.
+    keys[i] = 1024. * tier + log(race(i, in.seed, 1)) - log(weight);
+}
+
 // A row can donate one child. Zero scores never enter the race.
 __global__ void rank_sources(
     int n, Inputs in, int* ids, double* keys, int* counts, int* dead) {
@@ -2058,8 +2156,8 @@ __global__ void rank_victims(int n,
     double cost = CUDART_INF;
     if (dead[i])
         cost = -1;
-    else if (rank >= protected_count && w[5] >= in.warmup && !covered(in, i) &&
-             (in.stride != 11 || w[9] >= 30)) {
+    else if (in.stride != 2 && rank >= protected_count && w[5] >= in.warmup &&
+             !covered(in, i) && (in.stride != 11 || w[9] >= 30)) {
         if (retire)
             cost = (w[3] < .01F ? 0. : 1.) +
                    fminf(1, w[3] / fmaxf(1e-12F, opacity(in.logits[i])));
@@ -2337,7 +2435,9 @@ __global__ void emit_rows(int n,
             shrink -= .847085F * logf(w[10] / .586511F) * reach;
     }
     bool relocate = in.policy == DensityPolicy::Mcmc;
-    bool conserve = split && (full || relocate);
+    bool igs_split = split && in.stride == 2;
+    if (igs_split) adjusted *= .6F;
+    bool conserve = split && !igs_split && (full || relocate);
     if (conserve) adjusted = adjusted / (1 + sqrtf(1 - adjusted));
     float q[4] = {}, r[3][3];
     normalize_quaternion(in.rotations + 4 * i, q);
@@ -2349,7 +2449,7 @@ __global__ void emit_rows(int n,
         out.index[dst] = i;
         out.keep[dst] = !split;
         auto next = out.window + dst * in.stride;
-        if (!split) {
+        if (!split && in.stride != 2) {
             next[5] = w[5] + 1;
             if (in.stride == 11) {
                 next[3] = w[3];
@@ -2360,7 +2460,7 @@ __global__ void emit_rows(int n,
         }
         float p = fminf(.99999994F, fmaxf(1e-12F, adjusted));
         out.logits[dst] =
-            (decay || conserve) ? logf(p / (1 - p)) : in.logits[i];
+            (decay || conserve || igs_split) ? logf(p / (1 - p)) : in.logits[i];
         for (int j = 0; j < 3; j++) {
             float delta = 0,
                   scale = in.stride == 11 ? shrink : (decay ? logf(.998F) : 0);
@@ -2370,7 +2470,9 @@ __global__ void emit_rows(int n,
                     // copies.
                     scale += logf(alpha / (2 * p - p * p * .70710678F));
                 } else {
-                    if (full && in.stride == 11) {
+                    if (igs_split)
+                        scale += logf(j == a ? .5F : .85F);
+                    else if (full && in.stride == 11) {
                         int b = (a + 1) % 3, c = (a + 2) % 3;
                         if (j == a || j == (s[b] < s[c] ? b : c))
                             scale += logf(.7F);
@@ -2467,6 +2569,11 @@ zt::Tensor accumulate(const zt::Tensor& previous,
                      radius.scalar_type() == zt::kInt,
                  "MRNF requires projected radii");
     auto out = zt::empty_like(previous);
+    zt::Tensor median;
+    if (previous.size(1) == 2) {
+        median = zt::empty({1}, previous.options());
+        igs_statistics_for(scores, 1, nullptr, median.data_ptr<float>());
+    }
     fold_views<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
         n,
         previous.data_ptr<float>(),
@@ -2474,6 +2581,7 @@ zt::Tensor accumulate(const zt::Tensor& previous,
         scores.data_ptr<float>(),
         static_cast<int>(previous.size(1)),
         radius.defined() ? radius.data_ptr<int>() : nullptr,
+        median.defined() ? median.data_ptr<float>() : nullptr,
         diameter_scale,
         out.data_ptr<float>());
     ZT_CUDA_GET_LAST_ERROR("fold views");
@@ -2487,7 +2595,8 @@ DensityPlan refine(const TrainingOptions& config,
                    const zt::Tensor& radius,
                    TrainingStep& step,
                    bool grow,
-                   uint64_t first_cap) {
+                   uint64_t first_cap,
+                   int64_t initial_rows) {
     const zt::CUDAScopedDevice guard(logits.device());
     auto stream = zt::cuda::GetStream();
     auto opt = logits.options();
@@ -2552,17 +2661,61 @@ DensityPlan refine(const TrainingOptions& config,
         in.large = 6 * std::exp(float(sorted[n / 2].item<double>()));
         in.mean_error = std::max(1e-12F, errors.mean().item<float>());
     }
-    rank_sources<<<blocks, kBlockSize, 0, stream>>>(n,
+    const bool igs = config.scheduled_igs();
+    int requested = 0;
+    if (igs) {
+        const auto period = config.opacity_reset_interval;
+        // A reset is applied after the Refine on the same step.
+        const auto elapsed =
+            period && step.iteration ? (step.iteration - 1) % period + 1 : 0;
+        step.igs_recovery = elapsed && step.iteration > elapsed &&
+                            elapsed <= config.densify_interval;
+        classify_igs<<<blocks, kBlockSize, 0, stream>>>(n,
+                                                        in,
+                                                        step.igs_recovery,
+                                                        ids.data_ptr<int>(),
+                                                        dead.data_ptr<int>(),
+                                                        counts.data_ptr<int>());
+        ZT_CUDA_GET_LAST_ERROR("classify IGS+");
+        int live = n - counts[0].item<int>();
+        step.igs_target = grow ? igs_target(config,
+                                            initial_rows < 0 ? n : initial_rows,
+                                            step.iteration)
+                               : live;
+        requested = int(std::clamp<int64_t>(step.igs_target - live, 0, live));
+        auto stats = zt::empty({3}, opt);
+        auto ptr = stats.data_ptr<float>();
+        igs_statistics_for(window,
+                           0,
+                           dead.data_ptr<int>(),
+                           ptr,
+                           int(std::min<int64_t>(n, 4LL * requested)),
+                           ptr + 2);
+        igs_statistics_for(window, 1, dead.data_ptr<int>(), ptr + 1);
+        rank_igs<<<blocks, kBlockSize, 0, stream>>>(n,
                                                     in,
-                                                    ids.data_ptr<int>(),
+                                                    dead.data_ptr<int>(),
+                                                    ptr,
                                                     keys.data_ptr<double>(),
-                                                    counts.data_ptr<int>(),
-                                                    dead.data_ptr<int>());
+                                                    counts.data_ptr<int>());
+    } else
+        rank_sources<<<blocks, kBlockSize, 0, stream>>>(n,
+                                                        in,
+                                                        ids.data_ptr<int>(),
+                                                        keys.data_ptr<double>(),
+                                                        counts.data_ptr<int>(),
+                                                        dead.data_ptr<int>());
     ZT_CUDA_GET_LAST_ERROR("rank sources");
     sort(order);
     auto host = counts.cpu();
     int removed = host.data_ptr<int>()[0], candidates = host.data_ptr<int>()[1];
     step.candidates = candidates;
+    if (igs) {
+        int missing = std::max(0, requested - candidates);
+        step.edge_fallback = std::min(missing, host.data_ptr<int>()[2]);
+        step.uniform_fallback = missing - step.edge_fallback;
+        candidates = n - removed;
+    }
     const int cap = grow ? static_cast<int>(config.max_gaussians) : 0;
     const bool near_cap = adaptive && grow && n <= cap && n >= .98 * cap;
     if (near_cap && !first_cap) first_cap = step.iteration;
@@ -2624,7 +2777,7 @@ DensityPlan refine(const TrainingOptions& config,
         }
     }
     step.pruned = removed;
-    const int growth = growth_count(removed);
+    const int growth = igs ? requested : growth_count(removed);
     int quota = exchange_budget(removed);
     if (!adaptive && config.density_policy == DensityPolicy::Mrnf && n == cap) {
         quota = std::max(0, std::max(1, n / 100) - removed);
