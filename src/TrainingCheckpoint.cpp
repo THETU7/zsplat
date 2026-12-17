@@ -23,6 +23,7 @@ constexpr std::array<char, 8> kMagicV7{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '7'};
 constexpr std::array<char, 8> kMagicV8{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '8'};
 constexpr std::array<char, 8> kMagicV9{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '9'};
 constexpr std::array<char, 8> kMagicV10{'Z', 'S', 'T', 'R', 'A', 'I', '1', '0'};
+constexpr std::array<char, 8> kMagicV11{'Z', 'S', 'T', 'R', 'A', 'I', '1', '1'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -159,7 +160,10 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
-    write_value(stream, options_.adaptive_mrnf() ? kMagicV10 : magic);
+    write_value(stream,
+                options_.multi_mcmc()      ? kMagicV11
+                : options_.adaptive_mrnf() ? kMagicV10
+                                           : magic);
     write_value(stream, state_.iteration);
     write_value(stream, static_cast<int32_t>(max_sh_degree_));
     write_value(stream, static_cast<int32_t>(state_.active_sh_degree));
@@ -168,6 +172,7 @@ void Trainer::save_checkpoint(const std::string& path) const {
                   [&](const auto& value) { write_value(stream, value); });
     if (magic != kMagicV1) {
         write_value(stream, mode);
+        if (options_.multi_mcmc()) write_value(stream, options_.mcmc_sampling);
         if (options_.adaptive_mrnf()) {
             write_value(stream, options_.training_views);
             write_value(stream, state_.first_cap);
@@ -223,7 +228,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
     const bool adaptive = magic == kMagicV10;
-    if (adaptive) magic = kMagicV9;
+    const bool multi = magic == kMagicV11;
+    if (adaptive || multi) magic = kMagicV9;
     ZT_CHECK(magic == kMagicV1 || magic == kMagicV2 || magic == kMagicV3 ||
                  magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6 ||
                  magic == kMagicV7 || magic == kMagicV8 || magic == kMagicV9,
@@ -248,6 +254,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     uint8_t mode = 0;
     if (magic != kMagicV1) {
         read_value(stream, mode);
+        if (multi) read_value(stream, options.mcmc_sampling);
         if (adaptive) {
             read_value(stream, options.training_views);
             read_value(stream, state.first_cap);
@@ -321,6 +328,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         }
     }
 
+    ZT_CHECK(multi == options.multi_mcmc(), "invalid MCMC checkpoint");
     ZT_CHECK(adaptive == options.adaptive_mrnf(), "invalid MRNF checkpoint");
     const auto higher = sh_rest_count(max_degree);
     const std::array<std::vector<int64_t>, 6> shapes{{{rows, 3},

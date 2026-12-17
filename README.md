@@ -105,6 +105,12 @@ Adam 动量，新行从零动量开始。断点包含训练设置、采样种子
 直接使用 C++ MRNF 预设时请将 `training_views` 设为实际训练视角数，COLMAP 入口自动计算。
 详见 [2B 实现和验证](docs/DENSIFICATION_ROADMAP.md#2b--mrnf)。
 
+`--preset mcmc` 默认按窗口内单视角混合误差峰值有放回采样（`--mcmc-sampling error`）。
+改用 `--mcmc-sampling opacity` 可按存活行不透明度采样。两者默认每步施加协方差噪声，
+可用 `--no-position-noise` 关闭。`relocated` 只计失活行回填，`appended` 是净增长。
+V11 保存采样方式、噪声开关和误差峰值。单独传 `--density-policy mcmc` 沿用旧版单副本行为。
+详见 [2C 实现和验证](docs/DENSIFICATION_ROADMAP.md#2c--mcmc)。
+
 C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配置，
 用 `training_schedule(options, iteration, max_sh_degree)` 查看从 1 开始的绝对步调度。
 从稀疏点初始化时将配置中的 `init_scale`、`init_opacity` 传给 `init_from_points`。

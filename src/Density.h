@@ -27,6 +27,12 @@ zt::Tensor accumulate(const zt::Tensor& previous,
                       const zt::Tensor& scores,
                       const zt::Tensor& radius = {},
                       float diameter_scale = 0);
+zt::Tensor mcmc_noise(const zt::Tensor& means,
+                      const zt::Tensor& logits,
+                      const zt::Tensor& scales,
+                      const zt::Tensor& rotations,
+                      float lr,
+                      uint64_t seed);
 zt::Tensor perturb(const zt::Tensor& means,
                    const zt::Tensor& logits,
                    const zt::Tensor& scales,

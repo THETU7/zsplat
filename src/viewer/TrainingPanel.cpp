@@ -146,8 +146,14 @@ void TrainingPanel::configure() {
     auto* policy = new QComboBox(&dialog);
     policy->addItem(tr("Preset default"));
     for (auto name : policy_names) policy->addItem(QString::fromLatin1(name));
-    auto* noise = new QCheckBox(tr("Jitter new pairs"), &dialog);
-    noise->setChecked(config_.position_noise);
+    auto* sampling = new QComboBox(&dialog);
+    sampling->addItems({"error", "opacity"});
+    sampling->setCurrentText(QString::fromStdString(config_.mcmc_sampling));
+    form->addRow(tr("MCMC sampling"), sampling);
+    auto* noise = new QComboBox(&dialog);
+    noise->addItems({tr("Preset default"), tr("On"), tr("Off")});
+    if (config_.position_noise)
+        noise->setCurrentIndex(*config_.position_noise ? 1 : 2);
     auto* cap = new QSpinBox(&dialog);
     cap->setRange(0, 2147483647);
     cap->setSpecialValueText(tr("Preset default"));
@@ -176,10 +182,13 @@ void TrainingPanel::configure() {
         preset->setEnabled(mip->isEnabled());
         auto kind = parse_preset(preset->currentText().toStdString());
         total->setEnabled(mip->isEnabled() && kind != TrainingPreset::Legacy);
-        bool maps = uses_maps(
-            policy->currentIndex()
-                ? parse_density_policy(policy->currentText().toStdString())
-                : training_preset(kind).density_policy);
+        auto effective =
+            (policy->currentIndex()
+                 ? parse_density_policy(policy->currentText().toStdString())
+                 : training_preset(kind).density_policy);
+        bool maps = uses_maps(effective);
+        sampling->setEnabled(mip->isEnabled() && kind == TrainingPreset::Mcmc &&
+                             effective == DensityPolicy::Mcmc);
         abs_gradient->setEnabled(mip->isEnabled() && !maps);
         noise->setEnabled(mip->isEnabled() && maps);
         cap->setEnabled(mip->isEnabled());
@@ -215,8 +224,11 @@ void TrainingPanel::configure() {
                     config.density_policy = policy->currentText().toStdString();
                 config.abs_gradient =
                     abs_gradient->isEnabled() && abs_gradient->isChecked();
-                config.position_noise =
-                    noise->isEnabled() && noise->isChecked();
+                if (sampling->isEnabled())
+                    config.mcmc_sampling =
+                        sampling->currentText().toStdString();
+                if (noise->isEnabled() && noise->currentIndex())
+                    config.position_noise = noise->currentIndex() == 1;
                 if (cap->value()) config.max_gaussians = cap->value();
             }
             launch(std::move(config), static_cast<uint64_t>(interval->value()));

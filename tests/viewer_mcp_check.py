@@ -114,6 +114,14 @@ def check_training(client, scene, images, output):
     assert state["density_policy"] == "mrnf" and state["position_noise"]
     assert state["max_gaussians"] == 58000 and state["exchanged"] == 0
     assert state["training_views"] == state["retired"] == 0
+    mcmc = start("mcmc", 2, preset="mcmc", mcmc_sampling="opacity", total_steps=8,
+                 position_noise=False, max_gaussians=58000)
+    state = wait_for_task(client, mcmc, "complete")
+    assert state["mcmc_sampling"] == "opacity" and not state["position_noise"]
+    assert state["appended"] > 0 and state["relocated"] == state["refilled"]
+    resumed = start("mcmc-resume", 1, checkpoint_path=state["artifacts"]["training_checkpoint"])
+    state = wait_for_task(client, resumed, "complete")
+    assert state["mcmc_sampling"] == "opacity" and not state["position_noise"]
     planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000)
     state = wait_for_task(client, planned, "complete")
     assert state["preset"] == state["density_policy"] == "mrnf"

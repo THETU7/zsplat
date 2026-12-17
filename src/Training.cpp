@@ -84,6 +84,13 @@ void validate_options(const TrainingOptions& options) {
             (!options.position_noise || uses_maps(options.density_policy)) &&
             !(options.abs_gradient && uses_maps(options.density_policy)),
         "invalid density policy");
+    ZT_CHECK(options.mcmc_sampling <= McmcSampling::Error &&
+                 (options.mcmc_sampling == McmcSampling::Legacy ||
+                  options.multi_mcmc()),
+             "invalid MCMC sampling");
+    ZT_CHECK(options.scale_regularization == 0 &&
+                 options.opacity_regularization == 0,
+             "regularization is not implemented");
     ZT_CHECK(std::isfinite(options.render.scale_modifier) &&
                  options.render.scale_modifier > 0.0F,
              "render scale modifier must be finite and positive");
@@ -206,6 +213,8 @@ TrainingOptions training_preset(TrainingPreset preset,
             break;
         case TrainingPreset::Mcmc:
             o.density_policy = DensityPolicy::Mcmc;
+            o.mcmc_sampling = McmcSampling::Error;
+            o.position_noise = true;
             o.densify_until = 25000;
             break;
         case TrainingPreset::Vanilla:
@@ -378,23 +387,25 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const auto active = cloud_for(next, next.active_sh_degree);
     render(active, camera, options_.render, context, image);
     zt::Tensor image_gradient, contrast;
-    const bool adaptive = options_.adaptive_mrnf() &&
-                          options_.densify_interval && context.size > 0 &&
-                          next.iteration < options_.densify_until;
-    const auto loss = photometric_loss(image,
-                                       target,
-                                       options_.dssim_weight,
-                                       image_gradient,
-                                       adaptive ? &contrast : nullptr);
-    const float loss_value = loss.item<float>();
-    ZT_CHECK(std::isfinite(loss_value), "training loss is not finite");
-    RenderGradients grads;
     const bool collecting = options_.densify_interval &&
                             next.iteration < options_.densify_until &&
                             context.size > 0;
+    const bool adaptive = collecting && options_.adaptive_mrnf();
+    const bool peak_error =
+        collecting && options_.mcmc_sampling == McmcSampling::Error;
+    const auto loss =
+        photometric_loss(image,
+                         target,
+                         options_.dssim_weight,
+                         image_gradient,
+                         (adaptive || peak_error) ? &contrast : nullptr);
+    const float loss_value = loss.item<float>();
+    ZT_CHECK(std::isfinite(loss_value), "training loss is not finite");
+    RenderGradients grads;
     zt::Tensor maps;
 #ifdef BUILD_CUDA_MODULE
-    if (collecting && uses_maps(options_.density_policy)) {
+    if (collecting && uses_maps(options_.density_policy) &&
+        options_.mcmc_sampling != McmcSampling::Opacity) {
         maps = raster_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
@@ -483,7 +494,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     TrainingStep result{next.iteration, loss_value, context.size, 0, 0, 0};
     if (collecting) {
         const auto radius = context.radii.to(zt::kFloat);
-        if (!maps.defined()) {
+        if (!uses_maps(options_.density_policy)) {
             const auto& screen =
                 options_.abs_gradient ? grads.density_stats : grads.means2D;
             const auto dx = screen.slice(1, 0, 1).reshape({context.size}) *
@@ -500,6 +511,16 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
             update_density(next, result, schedule.grow);
         }
     }
+#ifdef BUILD_CUDA_MODULE
+    if (options_.multi_mcmc() && options_.position_noise)
+        next.parameters[kMeans] =
+            raster_cuda::mcmc_noise(next.parameters[kMeans],
+                                    next.parameters[kOpacity],
+                                    next.parameters[kLogScales],
+                                    next.parameters[kRotations],
+                                    schedule.rates[kMeans],
+                                    options_.seed + next.iteration);
+#endif
     if (schedule.reset) {
         const float ceiling =
             std::log(options_.reset_opacity / (1.0F - options_.reset_opacity));

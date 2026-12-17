@@ -205,8 +205,14 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 续训省略这些选项，沿用断点设置。见[命令行与评分规则](../README.md#致密化策略)。
 
 **Growth cap** 对应 `max_gaussians`（默认跟随预设），**Position noise** 对应
-`position_noise`（默认 false）。前三种策略可选 AbsGS，后五种可选位置噪声。
+`position_noise`（跟随预设，MCMC 默认开启，其他默认关闭）。前三种策略可选 AbsGS，后五种可选位置噪声。
 例如向 `training.start` 额外传入 `{"density_policy":"mrnf","max_gaussians":58000}`。
+当训练预设和策略均为 `mcmc` 时，**MCMC sampling** 对应 `mcmc_sampling`。
+选 `error`（默认）按窗口误差峰值采样，选 `opacity` 按不透明度采样。
+例如 `{"preset":"mcmc","mcmc_sampling":"opacity","position_noise":false}`
+关闭每步协方差扰动。状态返回实际采样方式，未启用多副本时为 `legacy`。
+多副本模式下 `relocated` 等于 `refilled`，仅 `appended` 增加点数。
+
 `training.get_status` 返回生效的配置、当前活跃数 `gaussians` 以及本任务累计的
 `candidates`、`pruned`、`exchanged`、`refilled`、`appended`、`relocated`。
 训练面板悬停在增密计数上可查看候选、交换、回填、追加和贡献淘汰量。

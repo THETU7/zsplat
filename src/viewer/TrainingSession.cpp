@@ -81,6 +81,8 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.abs_gradient = trainer.options().abs_gradient;
                 progress_.density_policy = policy_names.at(
                     static_cast<size_t>(trainer.options().density_policy));
+                progress_.mcmc_sampling = sampling_names.at(
+                    static_cast<size_t>(trainer.options().mcmc_sampling));
                 progress_.position_noise = trainer.options().position_noise;
                 progress_.training_views = trainer.options().training_views;
                 progress_.max_gaussians = trainer.options().max_gaussians;

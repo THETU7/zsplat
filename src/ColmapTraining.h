@@ -25,6 +25,8 @@ inline TrainingPreset parse_preset(const std::string& name) {
         if (name == preset_names[i]) return static_cast<TrainingPreset>(i);
     throw std::invalid_argument("unknown preset: " + name);
 }
+inline constexpr std::array<const char*, 3> sampling_names{
+    "legacy", "opacity", "error"};
 struct ColmapTrainingConfig {
     std::filesystem::path scene;
     std::filesystem::path images;
@@ -38,7 +40,8 @@ struct ColmapTrainingConfig {
     std::string preset = "legacy";
     uint64_t total_steps = 0;
     bool abs_gradient = false;
-    bool position_noise = false;
+    std::optional<bool> position_noise{};
+    std::string mcmc_sampling{};
     std::optional<int64_t> max_gaussians{};
     // Unset uses RenderOptions for new runs and the saved mode on resume.
     std::optional<bool> stop_the_pop_binning = std::nullopt;
@@ -47,8 +50,9 @@ struct ColmapTrainingConfig {
 inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                                         float extent) {
     if (!c.checkpoint.empty() &&
-        (c.position_noise || c.max_gaussians || !c.density_policy.empty() ||
-         c.abs_gradient || c.total_steps || c.preset != "legacy"))
+        (c.position_noise || !c.mcmc_sampling.empty() || c.max_gaussians ||
+         !c.density_policy.empty() || c.abs_gradient || c.total_steps ||
+         c.preset != "legacy"))
         throw std::invalid_argument("resume restores training plan");
     if (c.max_gaussians && *c.max_gaussians < 1)
         throw std::invalid_argument("invalid max_gaussians");
@@ -61,11 +65,20 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
     if (!c.density_policy.empty())
         o.density_policy = parse_density_policy(c.density_policy);
     bool maps = uses_maps(o.density_policy);
-    if ((maps && c.abs_gradient) || (!maps && c.position_noise))
+    if ((maps && c.abs_gradient) || (!maps && c.position_noise.value_or(false)))
         throw std::invalid_argument(
             "abs_gradient requires gradient scoring and position_noise "
             "requires a map policy");
-    o.position_noise = c.position_noise;
+    if (!o.multi_mcmc()) {
+        o.mcmc_sampling = McmcSampling::Legacy;
+        if (!c.mcmc_sampling.empty())
+            throw std::invalid_argument(
+                "mcmc_sampling requires MCMC preset and policy");
+    } else if (c.mcmc_sampling == "opacity")
+        o.mcmc_sampling = McmcSampling::Opacity;
+    else if (!c.mcmc_sampling.empty() && c.mcmc_sampling != "error")
+        throw std::invalid_argument("mcmc_sampling must be error or opacity");
+    o.position_noise = c.position_noise.value_or(o.multi_mcmc());
     o.abs_gradient = c.abs_gradient;
     return o;
 }

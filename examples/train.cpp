@@ -76,7 +76,8 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                                           int64_t image,
                                           const zsplat::Trainer&) mutable {
         if (i == 0 || i == steps - 1 || result.iteration % 100 == 0 ||
-            result.retired || result.exchanged) {
+            result.retired || result.exchanged || result.relocated ||
+            result.appended) {
             std::cout << "iteration " << result.iteration << ", image " << image
                       << ", loss " << result.loss << ", gaussians "
                       << result.gaussians << ", cloned " << result.cloned
@@ -92,27 +93,28 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
     };
     hooks.ready = [](const auto&, const auto&, const auto& trainer) {
         const auto& o = trainer.options();
-        std::cout << "preset "
-                  << zsplat::preset_names.at(static_cast<size_t>(o.preset))
-                  << ", density "
-                  << zsplat::policy_names.at(
-                         static_cast<size_t>(o.density_policy))
-                  << ", total " << o.total_steps << ", cap " << o.max_gaussians
-                  << ", extent " << o.scene_extent << ", init " << o.init_scale
-                  << " " << o.init_opacity << ", growth fraction "
-                  << o.grow_fraction << ", SH interval " << o.sh_interval
-                  << ", refine " << o.densify_from << " " << o.densify_interval
-                  << ", grow until "
-                  << (o.total_steps ? o.grow_until : o.densify_until)
-                  << ", refine until " << o.densify_until << ", reset "
-                  << o.opacity_reset_interval << ", DSSIM " << o.dssim_weight
-                  << ", late factor " << o.late_factor << ", rates "
-                  << o.means_lr << " " << o.log_scales_lr << " "
-                  << o.rotations_lr << " " << o.opacity_lr << " " << o.sh_dc_lr
-                  << " " << o.sh_rest_lr << ", final means/scale "
-                  << (o.total_steps ? o.means_lr_end : o.means_lr) << " "
-                  << (o.total_steps ? o.log_scales_lr_end : o.log_scales_lr)
-                  << '\n';
+        std::cout
+            << "preset "
+            << zsplat::preset_names.at(static_cast<size_t>(o.preset))
+            << ", density "
+            << zsplat::policy_names.at(static_cast<size_t>(o.density_policy))
+            << ", sampling "
+            << zsplat::sampling_names.at(static_cast<size_t>(o.mcmc_sampling))
+            << ", noise " << o.position_noise << ", total " << o.total_steps
+            << ", cap " << o.max_gaussians << ", extent " << o.scene_extent
+            << ", init " << o.init_scale << " " << o.init_opacity
+            << ", growth fraction " << o.grow_fraction << ", SH interval "
+            << o.sh_interval << ", refine " << o.densify_from << " "
+            << o.densify_interval << ", grow until "
+            << (o.total_steps ? o.grow_until : o.densify_until)
+            << ", refine until " << o.densify_until << ", reset "
+            << o.opacity_reset_interval << ", DSSIM " << o.dssim_weight
+            << ", late factor " << o.late_factor << ", rates " << o.means_lr
+            << " " << o.log_scales_lr << " " << o.rotations_lr << " "
+            << o.opacity_lr << " " << o.sh_dc_lr << " " << o.sh_rest_lr
+            << ", final means/scale "
+            << (o.total_steps ? o.means_lr_end : o.means_lr) << " "
+            << (o.total_steps ? o.log_scales_lr_end : o.log_scales_lr) << '\n';
     };
     const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();
@@ -143,6 +145,10 @@ int main(int argc, char** argv) {
                     config.total_steps = parse_steps(argv[++i]);
                 else if (arg == "--density-policy" && i + 1 < argc)
                     config.density_policy = argv[++i];
+                else if (arg == "--mcmc-sampling" && i + 1 < argc)
+                    config.mcmc_sampling = argv[++i];
+                else if (arg == "--no-position-noise")
+                    config.position_noise = false;
                 else if (arg == "--position-noise")
                     config.position_noise = true;
                 else if (arg == "--max-gaussians" && i + 1 < argc) {
@@ -179,7 +185,8 @@ int main(int argc, char** argv) {
                      "[--mip-variance "
                      "pixels_squared] [--smooth-3d] [--density-policy "
                      "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
-                     "[--position-noise] [--max-gaussians N] [--abs-gradient] "
+                     "[--position-noise|--no-position-noise] [--mcmc-sampling "
+                     "error|opacity] [--max-gaussians N] [--abs-gradient] "
                      "[--stop-the-pop-binning | "
                      "--no-stop-the-pop-binning]\n";
     } catch (const std::exception& error) {

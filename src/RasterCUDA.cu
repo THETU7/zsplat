@@ -1966,6 +1966,11 @@ __global__ void fold_views(int n,
                            float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    // MCMC only needs the largest per-view blended error since Refine.
+    if (stride == 1) {
+        out[i] = fmaxf(old[i], scores[2 * i]);
+        return;
+    }
     auto w = out + stride * i;
     for (int j = 0; j < stride; j++) w[j] = old[stride * i + j];
     if (stride == 11) w[3] *= exp2f(-1.F / 800);
@@ -2097,6 +2102,11 @@ __global__ void mark_retired(int n, const int* victims, int* dead) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dead[victims[i]] = 1;
 }
+__device__ double normal_draw(int i, int axis, uint64_t seed) {
+    uint64_t key = seed + uint64_t(2 * axis + 1) * 0xd1342543de82ef95ULL;
+    return sqrt(2 * race(i, key, 1)) *
+           cos(2 * CUDART_PI * exp(-race(i, key + 0xd1342543de82ef95ULL, 1)));
+}
 __global__ void diffuse(int n,
                         float* points,
                         const float* logits,
@@ -2111,11 +2121,181 @@ __global__ void diffuse(int n,
     auto s = scales + 3 * i;
     float bound = expf(s[longest(s)]);
     for (int j = 0; j < 3; j++) {
-        uint64_t key = seed + uint64_t(2 * j + 1) * 0xd1342543de82ef95ULL;
-        double normal =
-            sqrt(2 * race(i, key, 1)) *
-            cos(2 * CUDART_PI * exp(-race(i, key + 0xd1342543de82ef95ULL, 1)));
+        double normal = normal_draw(i, j, seed);
         points[3 * i + j] += fminf(bound, fmaxf(-bound, float(normal) * sigma));
+    }
+}
+
+__global__ void mcmc_weights(
+    int n, Inputs in, bool error, int64_t* dead, float* weights) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float alpha = opacity(in.logits[i]);
+    dead[i] = !(alpha >= in.threshold) ||
+              (in.radius_limit > 0 && in.radius[i] > in.radius_limit);
+    float w = error ? in.window[i] : alpha;
+    weights[i] = !dead[i] && isfinite(w) && w > 0 ? w : 0;
+}
+
+// ztensor scans int64 on device. Bound the total even for INT_MAX rows.
+__global__ void quantize_weights(int n,
+                                 const float* weights,
+                                 const float* peak,
+                                 const int64_t* dead,
+                                 int64_t* mass) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (*peak == 0)
+        mass[i] = 1 - dead[i];
+    else
+        mass[i] = weights[i] > 0
+                      ? 1 + int64_t(double(weights[i]) / *peak * 0xffffffffU)
+                      : 0;
+}
+
+__global__ void sample_mcmc(int n,
+                            int size,
+                            const int64_t* dead,
+                            const int64_t* cdf,
+                            uint64_t seed,
+                            int64_t* index,
+                            int* hits) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    if (i < n && !dead[i]) {
+        index[i] = i;
+        return;
+    }
+    // Each destination gets an independent draw from the pre-refine rows.
+    double u = exp(-race(i, seed, 1));
+    int64_t target = min(int64_t(u * double(cdf[n - 1])), cdf[n - 1] - 1);
+    int lo = 0, hi = n;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (cdf[mid] <= target)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    index[i] = lo;
+    atomicAdd(hits + lo, 1);
+}
+
+__global__ void correct_mcmc(int size,
+                             const float* logits,
+                             const int64_t* index,
+                             const int* hits,
+                             bool* keep,
+                             float* adjusted,
+                             float* shrink) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) return;
+    int src = int(index[i]), copies = 1 + hits[src];
+    keep[i] = copies == 1;
+    adjusted[i] = logits[src];
+    shrink[i] = 0;
+    if (copies == 1) return;
+    // Integral of 1-(1-p exp(-x²/2))^copies in units of sqrt(2 pi).
+    // Bound optical depth at float saturation to limit cancellation.
+    double alpha = fmin(1. - 0x1p-24, 1. / (1. + exp(-double(logits[src]))));
+    if (alpha == 0) return;
+    double p = -expm1(log1p(-alpha) / copies);
+    double term = copies * p, integral = term;
+    for (int k = 2; k <= copies; ++k) {
+        term *= -p * (copies - k + 1) / k;
+        integral += term / sqrt(double(k));
+        if (fabs(term) < 1e-14 * alpha) break;
+    }
+    adjusted[i] = float(log(p / (1 - p)));
+    shrink[i] = float(log(alpha / integral));
+}
+
+DensityPlan refine_mcmc(const TrainingOptions& config,
+                        Inputs in,
+                        const zt::Tensor& logits,
+                        TrainingStep& step,
+                        bool grow) {
+    auto opt = logits.options();
+    auto stream = zt::cuda::GetStream();
+    int n = int(logits.numel());
+    auto dead = zt::empty({n}, opt.dtype(zt::kLong));
+    auto weights = zt::empty({n}, opt);
+    mcmc_weights<<<blocks_for(n), kBlockSize, 0, stream>>>(
+        n,
+        in,
+        config.mcmc_sampling == McmcSampling::Error,
+        dead.data_ptr<int64_t>(),
+        weights.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("MCMC weights");
+    int removed = int(dead.sum().item<int64_t>());
+    DensityPlan plan;
+    step.candidates = weights.gt(0).to(zt::kLong).sum().item<int64_t>();
+    if (!step.candidates) step.candidates = n - removed;
+    int extra =
+        grow ? std::min(std::max(1, int(double(n) * config.grow_fraction)),
+                        std::max(0, int(config.max_gaussians) - n))
+             : 0;
+    if (removed == n) extra = 0;
+    int size = n + extra;
+    plan.window = zt::zeros({size, in.stride}, opt);
+    if (removed == n || (!extra && !removed)) return plan;
+    auto peak = weights.max();
+    step.pruned = step.refilled = step.relocated = removed;
+    step.appended = extra;
+    auto mass = zt::empty_like(dead);
+    quantize_weights<<<blocks_for(n), kBlockSize, 0, stream>>>(
+        n,
+        weights.data_ptr<float>(),
+        peak.data_ptr<float>(),
+        dead.data_ptr<int64_t>(),
+        mass.data_ptr<int64_t>());
+    ZT_CUDA_GET_LAST_ERROR("MCMC distribution");
+    auto cdf = mass.cumsum(0);
+    auto hits = zt::zeros({n}, opt.dtype(zt::kInt));
+    plan.index = zt::empty({size}, opt.dtype(zt::kLong));
+    plan.keep = zt::empty({size, 1}, opt.dtype(zt::kBool));
+    plan.shrink = zt::empty({size, 1}, opt);
+    plan.logits = zt::empty({size, 1}, opt);
+    sample_mcmc<<<blocks_for(size), kBlockSize, 0, stream>>>(
+        n,
+        size,
+        dead.data_ptr<int64_t>(),
+        cdf.data_ptr<int64_t>(),
+        in.seed,
+        plan.index.data_ptr<int64_t>(),
+        hits.data_ptr<int>());
+    ZT_CUDA_GET_LAST_ERROR("MCMC sampling");
+    correct_mcmc<<<blocks_for(size), kBlockSize, 0, stream>>>(
+        size,
+        in.logits,
+        plan.index.data_ptr<int64_t>(),
+        hits.data_ptr<int>(),
+        plan.keep.data_ptr<bool>(),
+        plan.logits.data_ptr<float>(),
+        plan.shrink.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("MCMC correction");
+    return plan;
+}
+
+__global__ void covariance_noise(int n,
+                                 float* means,
+                                 const float* logits,
+                                 const float* scales,
+                                 const float* rotations,
+                                 float lr,
+                                 uint64_t seed) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float factor = 5e5F * lr / (1 + expf(100 * opacity(logits[i]) - .5F));
+    if (!factor) return;
+    float q[4] = {}, r[3][3];
+    if (!normalize_quaternion(rotations + 4 * i, q)) return;
+    quaternion_matrix(q, r);
+    // Rotate independent standard normals scaled by the eigenvalues of Sigma.
+    for (int j = 0; j < 3; ++j) {
+        double z = normal_draw(i, j, seed);
+        float delta = factor * expf(2 * scales[3 * i + j]) * float(z);
+        for (int k = 0; k < 3; ++k) means[3 * i + k] += r[k][j] * delta;
     }
 }
 
@@ -2210,6 +2390,30 @@ __global__ void emit_rows(int n,
     }
 }
 }  // namespace
+zt::Tensor mcmc_noise(const zt::Tensor& means,
+                      const zt::Tensor& logits,
+                      const zt::Tensor& scales,
+                      const zt::Tensor& rotations,
+                      float lr,
+                      uint64_t seed) {
+    const zt::CUDAScopedDevice guard(means.device());
+    auto out = means.clone();
+    int n = int(means.size(0));
+    if (n) {
+        covariance_noise<<<blocks_for(n),
+                           kBlockSize,
+                           0,
+                           zt::cuda::GetStream()>>>(n,
+                                                    out.data_ptr<float>(),
+                                                    logits.data_ptr<float>(),
+                                                    scales.data_ptr<float>(),
+                                                    rotations.data_ptr<float>(),
+                                                    lr,
+                                                    seed);
+        ZT_CUDA_GET_LAST_ERROR("MCMC noise");
+    }
+    return out;
+}
 zt::Tensor perturb(const zt::Tensor& means,
                    const zt::Tensor& logits,
                    const zt::Tensor& scales,
@@ -2289,13 +2493,6 @@ DensityPlan refine(const TrainingOptions& config,
     auto opt = logits.options();
     int n = static_cast<int>(logits.numel());
     if (!n) return {};
-    auto ints = opt.dtype(zt::kInt);
-    auto ids = zt::empty({n}, ints), order = zt::empty_like(ids),
-         dead = zt::empty_like(ids), victims = zt::empty_like(ids),
-         donor = zt::empty_like(ids);
-    auto keys = zt::empty({n}, opt.dtype(zt::kDouble)),
-         sorted = zt::empty_like(keys);
-    auto counts = zt::zeros({3}, ints);
     const bool adaptive = config.adaptive_mrnf();
     ZT_CHECK(window.size(1) == config.window_width(),
              "unexpected density history width");
@@ -2319,6 +2516,14 @@ DensityPlan refine(const TrainingOptions& config,
         1,
         2,
         !grow};
+    if (config.multi_mcmc()) return refine_mcmc(config, in, logits, step, grow);
+    auto ints = opt.dtype(zt::kInt);
+    auto ids = zt::empty({n}, ints), order = zt::empty_like(ids),
+         dead = zt::empty_like(ids), victims = zt::empty_like(ids),
+         donor = zt::empty_like(ids);
+    auto keys = zt::empty({n}, opt.dtype(zt::kDouble)),
+         sorted = zt::empty_like(keys);
+    auto counts = zt::zeros({3}, ints);
     int blocks = blocks_for(n);
     auto sort = [&](zt::Tensor& dest) {
         stable_radix_sort(opt,

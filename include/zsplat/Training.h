@@ -22,6 +22,7 @@ enum class DensityPolicy : uint8_t {
 };
 inline bool uses_maps(DensityPolicy p) { return p >= DensityPolicy::Error; }
 enum class TrainingPreset : uint8_t { Legacy, Vanilla, Mrnf, Mcmc, Igs };
+enum class McmcSampling : uint8_t { Legacy, Opacity, Error };
 struct TrainingOptions {
     // Resolved values. Legacy keeps the original unlimited constant schedule.
     TrainingPreset preset = TrainingPreset::Legacy;
@@ -34,7 +35,17 @@ struct TrainingOptions {
         return preset == TrainingPreset::Mrnf &&
                density_policy == DensityPolicy::Mrnf && training_views > 0;
     }
-    int window_width() const { return adaptive_mrnf() ? 11 : 6; }
+    McmcSampling mcmc_sampling = McmcSampling::Legacy;
+    // Reserved for 2E. Nonzero weights are not supported yet.
+    float scale_regularization = 0, opacity_regularization = 0;
+    bool multi_mcmc() const {
+        return preset == TrainingPreset::Mcmc &&
+               density_policy == DensityPolicy::Mcmc &&
+               mcmc_sampling != McmcSampling::Legacy;
+    }
+    int window_width() const {
+        return adaptive_mrnf() ? 11 : (multi_mcmc() ? 1 : 6);
+    }
     bool position_noise = false;
     DensityPolicy density_policy = DensityPolicy::Legacy;
     bool abs_gradient = false;

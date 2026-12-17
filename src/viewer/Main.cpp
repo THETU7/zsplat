@@ -88,6 +88,7 @@ QJsonObject training_status(const TrainingTask& task) {
                      {"sh_rest", progress.rates[5]}}},
         {"density_policy", QString::fromStdString(progress.density_policy)},
         {"abs_gradient", progress.abs_gradient},
+        {"mcmc_sampling", QString::fromStdString(progress.mcmc_sampling)},
         {"position_noise", progress.position_noise},
         {"candidates", static_cast<qint64>(progress.candidates)},
         {"retired", static_cast<qint64>(progress.retired)},
@@ -610,7 +611,15 @@ void ViewerWindow::register_tools(McpServer& server) {
           "New training: legacy (default), topk, weighted, error, edge, igs+, "
           "mcmc, mrnf",
           false},
-         {"position_noise", "boolean", "Jitter new map-policy pairs", false},
+         {"mcmc_sampling",
+          "string",
+          "MCMC preset and policy only: error (default) or opacity",
+          false},
+         {"position_noise",
+          "boolean",
+          "Continuous covariance noise (MCMC preset, default on) or jitter new "
+          "map-policy pairs (default off)",
+          false},
          {"max_gaussians",
           "integer",
           "New training growth cap (preset default)",
@@ -652,7 +661,10 @@ void ViewerWindow::register_tools(McpServer& server) {
             }
             if (args.contains("max_gaussians"))
                 config.max_gaussians = args.value("max_gaussians").toInteger();
-            config.position_noise = args.value("position_noise").toBool();
+            if (args.contains("mcmc_sampling"))
+                config.mcmc_sampling = path("mcmc_sampling");
+            if (args.contains("position_noise"))
+                config.position_noise = args.value("position_noise").toBool();
             config.abs_gradient = args.value("abs_gradient").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();
             const auto id =

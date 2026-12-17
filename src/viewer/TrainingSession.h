@@ -29,6 +29,7 @@ struct TrainingProgress {
     bool smooth_3d = false;
     std::string density_policy = "legacy";
     bool abs_gradient = false;
+    std::string mcmc_sampling{};
     bool position_noise = false;
     int64_t max_gaussians = 0;
     int64_t candidates = 0;
