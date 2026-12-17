@@ -94,7 +94,14 @@ TEST_F(TrainingTest, PhotometricGradientMatchesFiniteDifferences) {
     target[2][4][4].fill_(0.3F);
     for (const float weight : {0.0F, 0.2F, 1.0F}) {
         zt::Tensor gradient;
-        zsplat::photometric_loss(prediction, target, weight, gradient);
+        auto loss =
+            zsplat::photometric_loss(prediction, target, weight, gradient);
+        zt::Tensor selected_gradient, contrast;
+        auto selected = zsplat::photometric_loss(
+            prediction, target, weight, selected_gradient, &contrast);
+        EXPECT_FLOAT_EQ(loss.item<float>(), selected.item<float>());
+        EXPECT_EQ((gradient - selected_gradient).abs().sum().item<float>(), 0);
+        EXPECT_GT(contrast[0][1][1].item<float>(), 0);
         const auto* analytic = gradient.data_ptr<float>();
         auto* pixels = prediction.data_ptr<float>();
         constexpr float epsilon = 2e-3F;
@@ -196,7 +203,352 @@ TEST_F(TrainingTest, TopologyReordersMomentsAndAppendsIndependentSeeds) {
     }
 }
 
+using Preset = zsplat::TrainingPreset;
+using Policy = zsplat::DensityPolicy;
+
+TEST_F(TrainingTest, PresetSnapshotsAndCheckpoint) {
+    struct Expected {
+        Preset preset;
+        Policy policy;
+        int64_t cap;
+        uint64_t from, interval, grow, stop, reset, sh;
+        float init_scale, opacity, means, scale, rotation, alpha, dc, end,
+            scale_end;
+    };
+    const Expected snapshots[] = {{Preset::Vanilla,
+                                   Policy::Legacy,
+                                   1000000,
+                                   500,
+                                   100,
+                                   15000,
+                                   15000,
+                                   3000,
+                                   1000,
+                                   1,
+                                   .1F,
+                                   .00016F,
+                                   .005F,
+                                   .001F,
+                                   .05F,
+                                   .0025F,
+                                   .0000016F,
+                                   .005F},
+                                  {Preset::Mrnf,
+                                   Policy::Mrnf,
+                                   5000000,
+                                   0,
+                                   163,
+                                   27500,
+                                   28500,
+                                   0,
+                                   1,
+                                   .1F,
+                                   .5F,
+                                   .0000217871F,
+                                   .00828016F,
+                                   .0015F,
+                                   .025F,
+                                   .005F / std::sqrt(5.F),
+                                   .0000002F,
+                                   .005F},
+                                  {Preset::Mcmc,
+                                   Policy::Mcmc,
+                                   1000000,
+                                   500,
+                                   100,
+                                   25000,
+                                   25000,
+                                   0,
+                                   1000,
+                                   .1F,
+                                   .5F,
+                                   .000016F,
+                                   .005F,
+                                   .001F,
+                                   .025F,
+                                   .0025F,
+                                   .00000016F,
+                                   .005F},
+                                  {Preset::Igs,
+                                   Policy::Igs,
+                                   4000000,
+                                   500,
+                                   500,
+                                   15000,
+                                   15000,
+                                   3000,
+                                   1000,
+                                   .1F,
+                                   .1F,
+                                   .000016F,
+                                   .02F,
+                                   .0015F,
+                                   .025F,
+                                   .005F,
+                                   .0000016F,
+                                   .002F}};
+    const zt::Device cpu(zt::kCPU);
+    for (auto x : snapshots) {
+        SCOPED_TRACE(static_cast<int>(x.preset));
+        auto o = zsplat::training_preset(x.preset, 2);
+        zsplat::Trainer(test_cloud(cpu, 3), o).save_checkpoint(path_.string());
+        const auto restored =
+            zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        const auto& r = restored.options();
+        EXPECT_EQ(r.preset, x.preset);
+        EXPECT_EQ(r.density_policy, x.policy);
+        EXPECT_EQ(r.total_steps, 30000u);
+        EXPECT_EQ(r.max_gaussians, x.cap);
+        EXPECT_EQ(r.densify_from, x.from);
+        EXPECT_EQ(r.densify_interval, x.interval);
+        EXPECT_EQ(r.grow_until, x.grow);
+        EXPECT_EQ(r.densify_until, x.stop);
+        EXPECT_EQ(r.opacity_reset_interval, x.reset);
+        EXPECT_EQ(r.sh_interval, x.sh);
+        EXPECT_FLOAT_EQ(r.init_scale, x.init_scale);
+        EXPECT_FLOAT_EQ(r.init_opacity, x.opacity);
+        auto first = training_schedule(r, 1, 3),
+             last = training_schedule(r, 30000, 3);
+        EXPECT_FLOAT_EQ(first.rates[0], x.means * 2);
+        EXPECT_FLOAT_EQ(first.rates[1], x.scale);
+        EXPECT_FLOAT_EQ(first.rates[2], x.rotation);
+        EXPECT_FLOAT_EQ(first.rates[3], x.alpha);
+        EXPECT_FLOAT_EQ(first.rates[4], x.dc);
+        EXPECT_FLOAT_EQ(first.rates[5], x.dc / 20);
+        EXPECT_FLOAT_EQ(last.rates[0], x.end * 2);
+        EXPECT_FLOAT_EQ(last.rates[1], x.scale_end);
+        float late = x.preset == Preset::Mrnf ? .3F : 1.F;
+        EXPECT_FLOAT_EQ(last.rates[3], late * x.alpha);
+        EXPECT_FLOAT_EQ(last.rates[4], late * x.dc);
+        EXPECT_FLOAT_EQ(last.rates[5], late * (x.dc / 20));
+        EXPECT_FALSE(last.reset);
+        EXPECT_FALSE(last.refine);
+        EXPECT_ANY_THROW(training_schedule(r, 30001, 3));
+        for (uint64_t i = 1; i <= 30000; i++) {
+            auto at = training_schedule(r, i, 3);
+            ASSERT_EQ(at.sh_degree,
+                      static_cast<int>(std::min<uint64_t>(3, i / x.sh)));
+            bool due = i >= x.from && i < x.stop && i % x.interval == 0;
+            ASSERT_EQ(at.refine, due);
+            ASSERT_EQ(at.grow, due && i < x.grow);
+            ASSERT_EQ(at.reset, x.reset && i % x.reset == 0 && i < x.stop);
+        }
+    }
+}
+
+TEST(TrainingSchedule, ScalesOnceAndSeparatesGrowthFromPruning) {
+    auto o = zsplat::training_preset(Preset::Mrnf, 1, 15000, 1000000);
+    EXPECT_FLOAT_EQ(o.grow_fraction, .0758F);
+    EXPECT_FLOAT_EQ(o.sh_dc_lr, .005F);
+    EXPECT_EQ(o.densify_interval, 82u);
+    EXPECT_EQ(o.grow_until, 13750u);
+    EXPECT_EQ(o.densify_until, 14250u);
+    EXPECT_EQ(o.sh_interval, 1u);
+    EXPECT_TRUE(training_schedule(o, 13776, 3).refine);
+    EXPECT_FALSE(training_schedule(o, 13776, 3).grow);
+    EXPECT_FLOAT_EQ(training_schedule(o, 13750, 3).rates[3], o.opacity_lr);
+    EXPECT_LT(training_schedule(o, 13751, 3).rates[3], o.opacity_lr);
+    EXPECT_FLOAT_EQ(zsplat::training_preset(Preset::Mrnf).grow_fraction, .12F);
+    auto legacy = zsplat::training_preset(Preset::Legacy, 2);
+    EXPECT_TRUE(training_schedule(legacy, 33000, 3).reset);
+    EXPECT_EQ(training_schedule(legacy, 1, 3).rates,
+              training_schedule(legacy, 40000, 3).rates);
+    EXPECT_ANY_THROW(zsplat::training_preset(Preset::Legacy, 1, 99));
+    EXPECT_ANY_THROW(zsplat::training_preset(Preset::Mrnf, -1));
+}
+
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, MrnfViewScoresAndNoise) {
+    const auto device = zt::Device(zt::kCUDA);
+    auto opt = test_cloud(device, 0).means().options();
+    auto stats = zt::zeros({2, 5}, opt);
+    stats[0][3].fill_(2);
+    stats[0][4].fill_(.5F);
+    auto scores = zt::ones({2, 2}, opt);
+    scores[0][0].fill_(32);
+    auto w = zt::zeros({2, 11}, opt);
+    auto fold = [&] {
+        w = zsplat::raster_cuda::accumulate(
+            w, stats, scores, zt::ones({2}, opt.dtype(zt::kInt)), .1F);
+    };
+    fold();
+    stats.zero_();
+    stats[1][3].fill_(1);
+    fold();
+    auto h = w.cpu();
+    EXPECT_NEAR(h[0][0].item<float>(), 2, 1e-5);
+    EXPECT_FLOAT_EQ(h[0][1].item<float>(), .5F);
+    EXPECT_NEAR(h[0][3].item<float>(), .5 * std::exp2(-1. / 800), 1e-6);
+    EXPECT_FLOAT_EQ(h[0][8].item<float>(), 1);
+    EXPECT_FLOAT_EQ(h[1][0].item<float>(), 1);
+    EXPECT_FLOAT_EQ(h[1][9].item<float>(), 1);
+    EXPECT_FLOAT_EQ(h[1][10].item<float>(), .1F);
+    auto p = zt::zeros({2, 3}, opt), l = zt::zeros({2, 1}, opt);
+    l[0].fill_(-6);
+    auto noise = [&] {
+        return zsplat::raster_cuda::perturb(p, l, p, w, .001F, 42);
+    };
+    auto a = noise();
+    EXPECT_GT(a[0].abs().sum().item<float>(), 0);
+    EXPECT_EQ(a[1].abs().sum().item<float>(), 0);
+    EXPECT_EQ((a - noise()).abs().sum().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {
+    const auto device = zt::Device(zt::kCUDA);
+    auto opt = test_cloud(device, 0).means().options();
+    constexpr int n = 200;
+    auto o = training_preset(Preset::Mrnf, 1, 30000, n);
+    o.training_views = 326;
+    std::vector<float> data(n * 11);
+    for (int i = 0; i < n; ++i) {
+        auto w = data.data() + 11 * i;
+        w[0] = w[8] = i < 40 ? 1 : 0;
+        w[2] = w[4] = 1;
+        w[3] = .4F;
+        w[5] = 3;
+        w[9] = 40;
+    }
+    data[199 * 11 + 3] = data[197 * 11 + 3] = .001F;
+    data[198 * 11 + 5] = 0;
+    data[196 * 11 + 2] = .001F;
+    data[195 * 11 + 6] = 4;
+    data[195 * 11 + 7] = 2;
+    data[195 * 11 + 10] = 1;
+    auto l = zt::zeros({n, 1}, opt), s = zt::zeros({n, 3}, opt),
+         q = zt::zeros({n, 4}, opt);
+    s[199][0].fill_(3);
+    q.slice(1, 0, 1).fill_(1);
+    zsplat::TrainingStep step{};
+    auto run = [&](int cap, int iter, bool grow, uint64_t first = 0) {
+        o.max_gaussians = cap;
+        step = {};
+        step.iteration = iter;
+        return zsplat::raster_cuda::refine(
+            o,
+            zt::from_blob(data.data(), {n, 11}).to(device),
+            l,
+            s,
+            q,
+            zt::zeros({n}, opt),
+            step,
+            grow,
+            first);
+    };
+    auto full = run(n, 1000, true);
+    EXPECT_EQ(full.first_cap, 1000);
+    EXPECT_EQ(step.retired, 3);
+    EXPECT_EQ(step.pruned, 3);
+    EXPECT_EQ(step.exchanged, 8);
+    EXPECT_EQ(step.refilled, 11);
+    auto ids = full.index.cpu();
+    ASSERT_EQ(ids.numel(), n);
+    for (int i = 0; i < n; i++) {
+        EXPECT_GE(ids[i].item<int64_t>(), 0);
+        EXPECT_LT(ids[i].item<int64_t>(), n);
+    }
+    EXPECT_EQ(ids[199].item<int64_t>(), 199);
+    EXPECT_EQ(ids[198].item<int64_t>(), 198);
+    EXPECT_LT(ids[197].item<int64_t>(), 40);
+    EXPECT_LT(ids[196].item<int64_t>(), 40);
+    EXPECT_EQ(full.window[197].sum().item<float>(), 0);
+    EXPECT_FLOAT_EQ(full.window[195][6].item<float>(), 3);
+    EXPECT_FLOAT_EQ(full.window[195][7].item<float>(), 2);
+    auto alpha = 1 / (1 + std::exp(-full.logits[197].item<float>()));
+    EXPECT_NEAR(
+        2 * alpha - alpha * alpha, .5 - .004 * (1 - 1000. / 30000), 1e-6);
+    EXPECT_NEAR((full.shrink[197][0] - full.shrink[197][1]).item<float>(),
+                std::log(.7),
+                1e-6);
+    run(201, 1000, true);
+    EXPECT_EQ(step.exchanged, 8);
+    // All three growth slots were consumed by retirement.
+    EXPECT_EQ(step.appended, 0);
+    run(300, 1000, true);
+    EXPECT_EQ(step.appended, 3);
+    EXPECT_EQ(step.exchanged, 0);
+    run(n, 27499, true, 1000);
+    EXPECT_EQ(step.exchanged + step.retired, 0);
+    l[199].fill_(-12);
+    auto late = run(n, 28000, false, 1000);
+    EXPECT_EQ(step.pruned, 1);
+    EXPECT_EQ(step.split + step.exchanged, 0);
+    EXPECT_LT(late.shrink[195][0].item<float>(), -.1F);
+}
+
+TEST_F(TrainingTest, VanillaSplitUsesSeededLocalSamples) {
+    const auto cloud = test_cloud(zt::Device(zt::kCUDA), 0);
+    const auto ones = zt::ones({3}, cloud.means().options());
+    auto o = training_preset(Preset::Vanilla);
+    auto sample = [&](uint64_t seed) {
+        o.seed = seed;
+        zsplat::TrainingStep result{};
+        return zsplat::raster_cuda::plan_density(o,
+                                                 ones,
+                                                 cloud.log_scales(),
+                                                 cloud.rotations(),
+                                                 ones,
+                                                 ones,
+                                                 ones,
+                                                 result)
+            .offsets;
+    };
+    auto first = sample(123);
+    EXPECT_EQ((first - sample(123)).abs().max().item<float>(), 0);
+    EXPECT_GT((first - sample(124)).abs().max().item<float>(), 0);
+    EXPECT_GT(first.slice(1, 1, 3).abs().max().item<float>(), 0);
+    o = training_preset(Preset::Legacy);
+    EXPECT_EQ(sample(123).slice(1, 1, 3).abs().max().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, PlannedResumeAcrossRefineAndReset) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
+    target.slice(1, 0, 8).fill_(.9F);
+    for (auto preset :
+         {Preset::Vanilla, Preset::Igs, Preset::Mrnf, Preset::Mcmc}) {
+        SCOPED_TRACE(static_cast<int>(preset));
+        auto o = training_preset(preset, 1, 10, 6);
+        o.densify_from = 2;
+        o.densify_interval = 2;
+        o.grow_until = 4;
+        o.densify_until = 8;
+        o.opacity_reset_interval = 3;
+        o.densify_grad_threshold = 0;
+        o.sh_interval = 2;
+        zsplat::Trainer a(test_cloud(cuda, 2), o);
+        a.step(camera, target);
+        a.save_checkpoint(path_.string());
+        auto b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        for (int i = 2; i <= 10; i++) {
+            if (i == 4 || i == 7) {
+                b.save_checkpoint(path_.string());
+                b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+            }
+            auto x = a.step(camera, target), y = b.step(camera, target);
+            EXPECT_EQ(x.gaussians, y.gaussians);
+            EXPECT_EQ(x.split, y.split);
+            EXPECT_EQ(x.pruned, y.pruned);
+            EXPECT_EQ(a.active_sh_degree(), std::min(i / 2, 2));
+            EXPECT_EQ(a.active_sh_degree(), b.active_sh_degree());
+            if (i == 2) EXPECT_GT(x.split + x.relocated, 0);
+            if (i >= 4)
+                EXPECT_EQ(x.split + x.cloned + x.relocated + x.exchanged, 0);
+            if (i == 3 || i == 6)
+                EXPECT_LE(
+                    b.cloud().opacity_logits().sigmoid().max().item<float>(),
+                    .010001F);
+            EXPECT_LT((a.cloud().means() - b.cloud().means())
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      1e-5F);
+        }
+        EXPECT_ANY_THROW(b.step(camera, target));
+        EXPECT_EQ(b.iteration(), 10u);
+    }
+}
 
 TEST_F(TrainingTest, OptimizesSingleViewAndFreezesZeroRateParameters) {
     const auto initial = test_cloud(zt::Device(zt::kCUDA), 0);
@@ -544,6 +896,8 @@ TEST_F(TrainingTest, WeightedAbsResumesInsideWindow) {
     zsplat::Trainer trainer(test_cloud(cuda, 0), options);
     const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
     auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
+    // Avoid a cancelling vertical gradient amplified by Adam near zero.
+    target.slice(1, 0, 8).fill_(.9F);
     trainer.step(camera, target);
     trainer.save_checkpoint(path_.string());
     auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cuda);

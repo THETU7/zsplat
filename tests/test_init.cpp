@@ -28,6 +28,15 @@ zsplat::SparsePoints make_points(const std::vector<float>& xyz,
     return points;
 }
 
+TEST(InitTest, AppliesPresetScaleAndOpacity) {
+    auto points = make_points({0, 0, 0, 2, 0, 0}, {0, 0, 0, 0, 0, 0});
+    auto cloud = zsplat::init_from_points(points, 3, .1F, .5F);
+    EXPECT_NEAR(cloud.log_scales().exp().data_ptr<float>()[0], .2F, 1e-6);
+    EXPECT_FLOAT_EQ(cloud.opacity_logits().data_ptr<float>()[0], 0);
+    EXPECT_ANY_THROW(zsplat::init_from_points(points, 3, 0, .5F));
+    EXPECT_ANY_THROW(zsplat::init_from_points(points, 3, 1, 1));
+}
+
 TEST(InitTest, CopiesCentersAndConvertsColors) {
     const zsplat::SparsePoints points =
         make_points({1, -2, 3, 4, 5, -6}, {0, 128, 255, 255, 0, 0});

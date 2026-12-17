@@ -82,7 +82,17 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.density_policy = policy_names.at(
                     static_cast<size_t>(trainer.options().density_policy));
                 progress_.position_noise = trainer.options().position_noise;
+                progress_.training_views = trainer.options().training_views;
                 progress_.max_gaussians = trainer.options().max_gaussians;
+                const auto& settings = trainer.options();
+                progress_.preset =
+                    preset_names.at(static_cast<size_t>(settings.preset));
+                progress_.total_steps = settings.total_steps;
+                progress_.grow_until = settings.total_steps
+                                           ? settings.grow_until
+                                           : settings.densify_until;
+                progress_.refine_until = settings.densify_until;
+                progress_.degree = trainer.active_sh_degree();
                 progress_.smooth_3d =
                     !trainer.options().smoothing_views.empty();
                 progress_.phase = TrainingPhase::Running;
@@ -98,12 +108,17 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
             {
                 const std::lock_guard<std::mutex> lock(mutex_);
                 progress_.iteration = step.iteration;
+                progress_.degree = trainer.active_sh_degree();
+                progress_.rates =
+                    training_schedule(trainer.options(), step.iteration, 3)
+                        .rates;
                 progress_.gaussians = step.gaussians;
                 progress_.loss = step.loss;
                 progress_.cloned += step.cloned;
                 progress_.split += step.split;
                 progress_.pruned += step.pruned;
                 progress_.candidates += step.candidates;
+                progress_.retired += step.retired;
                 progress_.exchanged += step.exchanged;
                 progress_.refilled += step.refilled;
                 progress_.appended += step.appended;

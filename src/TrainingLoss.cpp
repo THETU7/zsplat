@@ -54,7 +54,8 @@ zt::Tensor blur(const zt::Tensor& image) {
 zt::Tensor photometric_loss(const zt::Tensor& prediction,
                             const zt::Tensor& target,
                             float dssim_weight,
-                            zt::Tensor& image_gradient) {
+                            zt::Tensor& image_gradient,
+                            zt::Tensor* contrast_error) {
     ZT_CHECK(prediction.defined() && target.defined() &&
                  prediction.scalar_type() == zt::kFloat &&
                  target.scalar_type() == zt::kFloat && prediction.dim() == 3 &&
@@ -71,7 +72,7 @@ zt::Tensor photometric_loss(const zt::Tensor& prediction,
     const float inv_size = 1.0F / static_cast<float>(diff.numel());
     auto l1 = diff.abs().mean();
     auto gradient = diff.sign() * ((1.0F - dssim_weight) * inv_size);
-    if (dssim_weight == 0.0F) {
+    if (!contrast_error && dssim_weight == 0.0F) {
         image_gradient = std::move(gradient);
         return l1;
     }
@@ -93,6 +94,14 @@ zt::Tensor photometric_loss(const zt::Tensor& prediction,
     const auto b = 2.0F * (xy - x * y) + c2;
     const auto c = x * x + y * y + c1;
     const auto d = xx - x * x + yy - y * y + c2;
+    // Detached selection signal, never part of the loss derivative.
+    if (contrast_error) {
+        *contrast_error = (1.F - b / d).clamp(zt::Scalar(0.F), zt::Scalar(2.F));
+        if (dssim_weight == 0) {
+            image_gradient = std::move(gradient);
+            return l1;
+        }
+    }
     const auto ssim = (a / c) * (b / d);
 
     // The symmetric, zero-padded blur is its own transpose. Differentiate

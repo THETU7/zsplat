@@ -74,10 +74,24 @@ QJsonObject training_status(const TrainingTask& task) {
         {"phase", phase},
         {"mip_variance", progress.mip_variance},
         {"smooth_3d", progress.smooth_3d},
+        {"preset", QString::fromStdString(progress.preset)},
+        {"total_steps", iteration_value(progress.total_steps)},
+        {"grow_until", iteration_value(progress.grow_until)},
+        {"refine_until", iteration_value(progress.refine_until)},
+        {"active_sh_degree", progress.degree},
+        {"learning_rates",
+         QJsonObject{{"means", progress.rates[0]},
+                     {"log_scales", progress.rates[1]},
+                     {"rotations", progress.rates[2]},
+                     {"opacity", progress.rates[3]},
+                     {"sh_dc", progress.rates[4]},
+                     {"sh_rest", progress.rates[5]}}},
         {"density_policy", QString::fromStdString(progress.density_policy)},
         {"abs_gradient", progress.abs_gradient},
         {"position_noise", progress.position_noise},
         {"candidates", static_cast<qint64>(progress.candidates)},
+        {"retired", static_cast<qint64>(progress.retired)},
+        {"training_views", static_cast<qint64>(progress.training_views)},
         {"exchanged", static_cast<qint64>(progress.exchanged)},
         {"refilled", static_cast<qint64>(progress.refilled)},
         {"appended", static_cast<qint64>(progress.appended)},
@@ -582,6 +596,15 @@ void ViewerWindow::register_tools(McpServer& server) {
           "New training only. Cull against pixel centers and share large tile "
           "ranges across a warp (default true)",
           false},
+         {"preset",
+          "string",
+          "New training: legacy (default), vanilla, mrnf, mcmc or igs+",
+          false},
+         {"total_steps",
+          "integer",
+          "Full non-legacy plan length (default 30000), steps is the "
+          "additional run length",
+          false},
          {"density_policy",
           "string",
           "New training: legacy (default), topk, weighted, error, edge, igs+, "
@@ -590,7 +613,7 @@ void ViewerWindow::register_tools(McpServer& server) {
          {"position_noise", "boolean", "Jitter new map-policy pairs", false},
          {"max_gaussians",
           "integer",
-          "New training growth cap (default 1000000)",
+          "New training growth cap (preset default)",
           false},
          {"abs_gradient",
           "boolean",
@@ -620,8 +643,15 @@ void ViewerWindow::register_tools(McpServer& server) {
                     args.value("stop_the_pop_binning").toBool();
             if (args.contains("density_policy"))
                 config.density_policy = path("density_policy");
-            config.max_gaussians =
-                args.value("max_gaussians").toInteger(1000000);
+            if (args.contains("preset")) config.preset = path("preset");
+            if (args.contains("total_steps")) {
+                auto total = args.value("total_steps").toInteger();
+                if (total < 1)
+                    throw std::invalid_argument("total_steps must be positive");
+                config.total_steps = static_cast<uint64_t>(total);
+            }
+            if (args.contains("max_gaussians"))
+                config.max_gaussians = args.value("max_gaussians").toInteger();
             config.position_noise = args.value("position_noise").toBool();
             config.abs_gradient = args.value("abs_gradient").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();

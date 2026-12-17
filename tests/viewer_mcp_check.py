@@ -113,6 +113,17 @@ def check_training(client, scene, images, output):
     state = wait_for_task(client, mapped, "complete")
     assert state["density_policy"] == "mrnf" and state["position_noise"]
     assert state["max_gaussians"] == 58000 and state["exchanged"] == 0
+    assert state["training_views"] == state["retired"] == 0
+    planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000)
+    state = wait_for_task(client, planned, "complete")
+    assert state["preset"] == state["density_policy"] == "mrnf"
+    assert state["total_steps"] == 8 and state["active_sh_degree"] == 2
+    resumed = start("planned-resume", 6, checkpoint_path=state["artifacts"]["training_checkpoint"])
+    final = wait_for_task(client, resumed, "complete")
+    assert final["training_iteration"] == final["total_steps"] == 8
+    assert final["training_views"] == state["training_views"] > 1
+    assert final["learning_rates"]["means"] < state["learning_rates"]["means"]
+    assert abs(final["learning_rates"]["opacity"] - 0.0075) < 1e-6
     disabled = start("disabled", 1, stop_the_pop_binning=False)
     assert not wait_for_task(client, disabled, "complete")["stop_the_pop_binning"]
 

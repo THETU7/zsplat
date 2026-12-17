@@ -21,7 +21,20 @@ enum class DensityPolicy : uint8_t {
     Mrnf
 };
 inline bool uses_maps(DensityPolicy p) { return p >= DensityPolicy::Error; }
+enum class TrainingPreset : uint8_t { Legacy, Vanilla, Mrnf, Mcmc, Igs };
 struct TrainingOptions {
+    // Resolved values. Legacy keeps the original unlimited constant schedule.
+    TrainingPreset preset = TrainingPreset::Legacy;
+    uint64_t total_steps = 0, grow_until = 0;
+    float means_lr_end = 0, log_scales_lr_end = 0, late_factor = 1;
+    float init_scale = 1, init_opacity = .1F, grow_fraction = .05F;
+    // Zero preserves the original six-column MRNF checkpoint policy.
+    uint64_t training_views = 0;
+    bool adaptive_mrnf() const {
+        return preset == TrainingPreset::Mrnf &&
+               density_policy == DensityPolicy::Mrnf && training_views > 0;
+    }
+    int window_width() const { return adaptive_mrnf() ? 11 : 6; }
     bool position_noise = false;
     DensityPolicy density_policy = DensityPolicy::Legacy;
     bool abs_gradient = false;
@@ -53,13 +66,29 @@ struct TrainingOptions {
     std::vector<PinholeCamera> smoothing_views{};
 };
 
+// Resolve once for a new run. Zero steps/cap choose preset defaults.
+TrainingOptions training_preset(TrainingPreset preset,
+                                float scene_extent = 1,
+                                uint64_t total_steps = 0,
+                                int64_t cap = 0);
+struct TrainingSchedule {
+    // means, log scales, rotations, opacity, SH DC, SH rest
+    std::array<float, 6> rates;
+    int sh_degree;
+    bool refine, grow, reset;
+};
+// One-based absolute update number.
+TrainingSchedule training_schedule(const TrainingOptions&,
+                                   uint64_t iteration,
+                                   int max_sh_degree);
 struct TrainingStep {
     uint64_t iteration;
     float loss;
     int64_t gaussians;
     int64_t cloned;
-    int64_t split;   // replaced parents (two children each)
-    int64_t pruned;  // ordinary removals, excluding exchanges
+    int64_t split;        // replaced parents (two children each)
+    int64_t pruned;       // ordinary removals, excluding exchanges
+    int64_t retired = 0;  // subset of pruned
     int64_t candidates = 0, exchanged = 0, refilled = 0, appended = 0,
             relocated = 0;
 };
@@ -71,7 +100,8 @@ struct TrainingStep {
 zt::Tensor photometric_loss(const zt::Tensor& prediction,
                             const zt::Tensor& target,
                             float dssim_weight,
-                            zt::Tensor& image_gradient);
+                            zt::Tensor& image_gradient,
+                            zt::Tensor* contrast_error = nullptr);
 
 class Trainer {
 public:
@@ -110,8 +140,10 @@ private:
         Parameters parameters;
         Parameters first;
         Parameters second;
-        zt::Tensor
-            window;  // [N,6]: error, edge, weight, peak, views, age in windows
+        // Window: error, edge, weight, peak, views, age. Adaptive MRNF
+        // adds historical weight/views, error views, renders and max share.
+        zt::Tensor window;
+        uint64_t first_cap = 0;
         zt::Tensor gradient_sum;
         zt::Tensor observations;
         zt::Tensor max_radius;
@@ -121,7 +153,7 @@ private:
 
     Trainer(TrainingOptions options, int max_sh_degree, State state);
     GaussianCloud cloud_for(const State& state, int degree) const;
-    void update_density(State& next, TrainingStep& result) const;
+    void update_density(State& next, TrainingStep& result, bool grow) const;
 
     TrainingOptions options_;
     int max_sh_degree_;

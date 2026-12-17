@@ -21,6 +21,10 @@ enum class TrainingPhase {
 };
 
 struct TrainingProgress {
+    std::string preset = "legacy";
+    uint64_t total_steps = 0, grow_until = 0, refine_until = 0;
+    int degree = 0;
+    std::array<float, 6> rates{};
     float mip_variance = 0;
     bool smooth_3d = false;
     std::string density_policy = "legacy";
@@ -28,6 +32,7 @@ struct TrainingProgress {
     bool position_noise = false;
     int64_t max_gaussians = 0;
     int64_t candidates = 0;
+    int64_t retired = 0, training_views = 0;
     int64_t exchanged = 0;
     int64_t refilled = 0;
     int64_t appended = 0;

@@ -134,13 +134,24 @@ void TrainingPanel::configure() {
     auto* smooth = new QCheckBox(tr("Smooth using training cameras"), &dialog);
     smooth->setChecked(config_.smooth_3d);
     form->addRow(tr("3D smoothing"), smooth);
+    auto* preset = new QComboBox(&dialog);
+    for (auto name : preset_names) preset->addItem(QString::fromLatin1(name));
+    preset->setCurrentText(QString::fromStdString(config_.preset));
+    form->addRow(tr("Training preset"), preset);
+    auto* total = new QSpinBox(&dialog);
+    total->setRange(1, 2147483647);
+    total->setValue(config_.total_steps ? static_cast<int>(config_.total_steps)
+                                        : 30000);
+    form->addRow(tr("Total plan steps"), total);
     auto* policy = new QComboBox(&dialog);
+    policy->addItem(tr("Preset default"));
     for (auto name : policy_names) policy->addItem(QString::fromLatin1(name));
     auto* noise = new QCheckBox(tr("Jitter new pairs"), &dialog);
     noise->setChecked(config_.position_noise);
     auto* cap = new QSpinBox(&dialog);
-    cap->setRange(1, 2147483647);
-    cap->setValue(static_cast<int>(config_.max_gaussians));
+    cap->setRange(0, 2147483647);
+    cap->setSpecialValueText(tr("Preset default"));
+    cap->setValue(static_cast<int>(config_.max_gaussians.value_or(0)));
     form->addRow(tr("Growth cap"), cap);
     form->addRow(tr("Position noise"), noise);
     policy->setCurrentText(QString::fromStdString(config_.density_policy));
@@ -162,8 +173,13 @@ void TrainingPanel::configure() {
         balanced->setEnabled(mip->isEnabled());
         smooth->setEnabled(mip->isEnabled());
         policy->setEnabled(mip->isEnabled());
+        preset->setEnabled(mip->isEnabled());
+        auto kind = parse_preset(preset->currentText().toStdString());
+        total->setEnabled(mip->isEnabled() && kind != TrainingPreset::Legacy);
         bool maps = uses_maps(
-            parse_density_policy(policy->currentText().toStdString()));
+            policy->currentIndex()
+                ? parse_density_policy(policy->currentText().toStdString())
+                : training_preset(kind).density_policy);
         abs_gradient->setEnabled(mip->isEnabled() && !maps);
         noise->setEnabled(mip->isEnabled() && maps);
         cap->setEnabled(mip->isEnabled());
@@ -173,6 +189,7 @@ void TrainingPanel::configure() {
     };
     for (auto* edit : {scene, images, output, checkpoint})
         connect(edit, &QLineEdit::textChanged, &dialog, validate);
+    connect(preset, &QComboBox::currentIndexChanged, &dialog, validate);
     connect(policy, &QComboBox::currentIndexChanged, &dialog, validate);
     validate();
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -191,12 +208,16 @@ void TrainingPanel::configure() {
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
                 config.smooth_3d = smooth->isChecked();
-                config.density_policy = policy->currentText().toStdString();
+                config.preset = preset->currentText().toStdString();
+                if (total->isEnabled())
+                    config.total_steps = static_cast<uint64_t>(total->value());
+                if (policy->currentIndex())
+                    config.density_policy = policy->currentText().toStdString();
                 config.abs_gradient =
                     abs_gradient->isEnabled() && abs_gradient->isChecked();
                 config.position_noise =
                     noise->isEnabled() && noise->isChecked();
-                config.max_gaussians = cap->value();
+                if (cap->value()) config.max_gaussians = cap->value();
             }
             launch(std::move(config), static_cast<uint64_t>(interval->value()));
         } catch (const std::exception& error) {
@@ -209,7 +230,7 @@ void TrainingPanel::configure() {
 QString TrainingPanel::launch(ColmapTrainingConfig config,
                               uint64_t publish_every) {
     if (active()) throw std::runtime_error("Training is already active");
-    validate_density(config);
+    resolve_training(config, 1);
     if (!std::isfinite(config.mip_variance) || config.mip_variance < 0 ||
         (!config.checkpoint.empty() &&
          (config.mip_variance != 0 || config.smooth_3d ||
@@ -328,12 +349,13 @@ void TrainingPanel::tick() {
                                   .arg(progress.split)
                                   .arg(progress.pruned)
                                   .arg(progress.relocated));
-            density_->setToolTip(
-                tr("Candidates %1, exchanged %2, refilled %3, appended %4")
-                    .arg(progress.candidates)
-                    .arg(progress.exchanged)
-                    .arg(progress.refilled)
-                    .arg(progress.appended));
+            density_->setToolTip(tr("Candidates %1, exchanged %2, refilled %3, "
+                                    "appended %4, retired %5")
+                                     .arg(progress.candidates)
+                                     .arg(progress.exchanged)
+                                     .arg(progress.refilled)
+                                     .arg(progress.appended)
+                                     .arg(progress.retired));
         }
         switch (progress.phase) {
             case TrainingPhase::Loading:

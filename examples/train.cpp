@@ -68,44 +68,52 @@ void train_synthetic(uint64_t steps) {
               << " -> " << last << '\n';
 }
 
-void train_scene(const std::filesystem::path& scene_dir,
-                 const std::filesystem::path& image_dir,
-                 const std::filesystem::path& output_dir,
-                 uint64_t steps,
-                 const std::string& checkpoint,
-                 float mip_variance,
-                 bool smooth_3d,
-                 std::string policy,
-                 bool abs_gradient,
-                 bool noise,
-                 int64_t cap,
-                 std::optional<bool> stop_the_pop_binning) {
+void train_scene(const zsplat::ColmapTrainingConfig& config) {
+    const auto& output_dir = config.output;
+    const auto steps = config.steps;
     zsplat::ColmapTrainingHooks hooks;
     hooks.step = [steps, i = uint64_t{0}](const zsplat::TrainingStep& result,
                                           int64_t image,
                                           const zsplat::Trainer&) mutable {
-        if (i == 0 || i == steps - 1 || result.iteration % 100 == 0) {
+        if (i == 0 || i == steps - 1 || result.iteration % 100 == 0 ||
+            result.retired || result.exchanged) {
             std::cout << "iteration " << result.iteration << ", image " << image
                       << ", loss " << result.loss << ", gaussians "
                       << result.gaussians << ", cloned " << result.cloned
                       << ", split " << result.split << ", pruned "
-                      << result.pruned << ", candidates " << result.candidates
-                      << ", exchanged " << result.exchanged << ", refilled "
-                      << result.refilled << ", appended " << result.appended
-                      << ", relocated " << result.relocated << '\n'
+                      << result.pruned << ", retired " << result.retired
+                      << ", candidates " << result.candidates << ", exchanged "
+                      << result.exchanged << ", refilled " << result.refilled
+                      << ", appended " << result.appended << ", relocated "
+                      << result.relocated << '\n'
                       << std::flush;
         }
         ++i;
     };
-    zsplat::ColmapTrainingConfig config{
-        scene_dir, image_dir, output_dir, checkpoint, steps};
-    config.mip_variance = mip_variance;
-    config.smooth_3d = smooth_3d;
-    config.density_policy = policy;
-    config.abs_gradient = abs_gradient;
-    config.position_noise = noise;
-    config.max_gaussians = cap;
-    config.stop_the_pop_binning = stop_the_pop_binning;
+    hooks.ready = [](const auto&, const auto&, const auto& trainer) {
+        const auto& o = trainer.options();
+        std::cout << "preset "
+                  << zsplat::preset_names.at(static_cast<size_t>(o.preset))
+                  << ", density "
+                  << zsplat::policy_names.at(
+                         static_cast<size_t>(o.density_policy))
+                  << ", total " << o.total_steps << ", cap " << o.max_gaussians
+                  << ", extent " << o.scene_extent << ", init " << o.init_scale
+                  << " " << o.init_opacity << ", growth fraction "
+                  << o.grow_fraction << ", SH interval " << o.sh_interval
+                  << ", refine " << o.densify_from << " " << o.densify_interval
+                  << ", grow until "
+                  << (o.total_steps ? o.grow_until : o.densify_until)
+                  << ", refine until " << o.densify_until << ", reset "
+                  << o.opacity_reset_interval << ", DSSIM " << o.dssim_weight
+                  << ", late factor " << o.late_factor << ", rates "
+                  << o.means_lr << " " << o.log_scales_lr << " "
+                  << o.rotations_lr << " " << o.opacity_lr << " " << o.sh_dc_lr
+                  << " " << o.sh_rest_lr << ", final means/scale "
+                  << (o.total_steps ? o.means_lr_end : o.means_lr) << " "
+                  << (o.total_steps ? o.log_scales_lr_end : o.log_scales_lr)
+                  << '\n';
+    };
     const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();
     zsplat_example::write_ppm(holdout.rgb,
@@ -125,61 +133,50 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc >= 6 && std::string(argv[1]) == "colmap") {
-            std::string checkpoint;
-            float mip = 0;
-            bool smooth = false;
-            std::string policy = "legacy";
-            bool abs_gradient = false;
-            bool noise = false;
-            int64_t cap = 1000000;
-            std::optional<bool> balanced;
+            zsplat::ColmapTrainingConfig config{
+                argv[2], argv[3], argv[4], {}, parse_steps(argv[5])};
             for (int i = 6; i < argc; ++i) {
                 const std::string arg = argv[i];
-                if (arg == "--density-policy" && i + 1 < argc)
-                    policy = argv[++i];
+                if (arg == "--preset" && i + 1 < argc)
+                    config.preset = argv[++i];
+                else if (arg == "--total-steps" && i + 1 < argc)
+                    config.total_steps = parse_steps(argv[++i]);
+                else if (arg == "--density-policy" && i + 1 < argc)
+                    config.density_policy = argv[++i];
                 else if (arg == "--position-noise")
-                    noise = true;
+                    config.position_noise = true;
                 else if (arg == "--max-gaussians" && i + 1 < argc) {
                     auto limit = parse_steps(argv[++i]);
                     if (limit > 2147483647)
                         throw std::invalid_argument("invalid point limit");
-                    cap = static_cast<int64_t>(limit);
+                    config.max_gaussians = static_cast<int64_t>(limit);
                 } else if (arg == "--abs-gradient")
-                    abs_gradient = true;
+                    config.abs_gradient = true;
                 else if (arg == "--smooth-3d")
-                    smooth = true;
+                    config.smooth_3d = true;
                 else if (arg == "--stop-the-pop-binning")
-                    balanced = true;
+                    config.stop_the_pop_binning = true;
                 else if (arg == "--no-stop-the-pop-binning")
-                    balanced = false;
+                    config.stop_the_pop_binning = false;
                 else if (arg == "--mip-variance" && i + 1 < argc) {
                     const std::string value = argv[++i];
                     size_t end = 0;
-                    mip = std::stof(value, &end);
+                    config.mip_variance = std::stof(value, &end);
                     if (end != value.size())
                         throw std::invalid_argument("invalid Mip variance");
-                } else if (arg.find("--") != 0 && checkpoint.empty())
-                    checkpoint = arg;
+                } else if (arg.find("--") != 0 && config.checkpoint.empty())
+                    config.checkpoint = arg;
                 else
                     throw std::invalid_argument("unexpected argument " + arg);
             }
-            train_scene(argv[2],
-                        argv[3],
-                        argv[4],
-                        parse_steps(argv[5]),
-                        checkpoint,
-                        mip,
-                        smooth,
-                        policy,
-                        abs_gradient,
-                        noise,
-                        cap,
-                        balanced);
+            train_scene(config);
             return 0;
         }
         std::cerr << "usage: zsplat_train synthetic [steps]\n"
                   << "       zsplat_train colmap <scene_dir> <image_dir> "
-                     "<output_dir> <steps> [checkpoint] [--mip-variance "
+                     "<output_dir> <steps> [checkpoint] [--preset "
+                     "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
+                     "[--mip-variance "
                      "pixels_squared] [--smooth-3d] [--density-policy "
                      "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
                      "[--position-noise] [--max-gaussians N] [--abs-gradient] "

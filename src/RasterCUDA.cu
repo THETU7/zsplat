@@ -1783,6 +1783,8 @@ __global__ void populate(int n,
                          const float* scales,
                          const float* rotations,
                          float limit,
+                         bool random_split,
+                         uint64_t seed,
                          PlanRows rows,
                          int* splits) {
     int64_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1805,6 +1807,27 @@ __global__ void populate(int n,
     float q[4] = {}, r[3][3];
     normalize_quaternion(rotations + 4 * i, q);
     quaternion_matrix(q, r);
+    if (random_split) {
+        // Two independent local normal samples, rotated into world space.
+        for (int k = 0; k < 2; ++k) {
+            float local[3];
+            for (int j = 0; j < 3; ++j) {
+                auto key =
+                    seed + uint64_t(2 * (3 * k + j)) * 0xd1342543de82ef95ULL;
+                double radius = sqrt(2 * race(static_cast<int>(i), key, 1));
+                double phase =
+                    2 * CUDART_PI *
+                    exp(-race(
+                        static_cast<int>(i), key + 0xd1342543de82ef95ULL, 1));
+                local[j] = expf(scales[3 * i + j]) * float(radius * cos(phase));
+            }
+            for (int j = 0; j < 3; ++j)
+                rows.offsets[3 * (k ? child : parent) + j] =
+                    r[j][0] * local[0] + r[j][1] * local[1] +
+                    r[j][2] * local[2];
+        }
+        return;
+    }
     for (int j = 0; j < 3; ++j) {
         float delta = 0.5F * scale * r[j][axis];
         rows.offsets[3 * parent + j] = delta;
@@ -1818,7 +1841,8 @@ DensityPlan plan_density(const TrainingOptions& config,
                          const zt::Tensor& gradient,
                          const zt::Tensor& observations,
                          const zt::Tensor& radius,
-                         TrainingStep& result) {
+                         TrainingStep& result,
+                         bool grow) {
     const zt::CUDAScopedDevice guard(alpha.device());
     const auto stream = zt::cuda::GetStream();
     const int n = static_cast<int>(alpha.numel());
@@ -1860,7 +1884,7 @@ DensityPlan plan_density(const TrainingOptions& config,
                       stream);
     choose<<<blocks_for(n), kBlockSize, 0, stream>>>(
         n,
-        static_cast<int>(config.max_gaussians),
+        grow ? static_cast<int>(config.max_gaussians) : 0,
         live.data_ptr<int64_t>(),
         order.data_ptr<int>(),
         sorted.data_ptr<double>(),
@@ -1893,6 +1917,8 @@ DensityPlan plan_density(const TrainingOptions& config,
         scales.data_ptr<float>(),
         rotations.data_ptr<float>(),
         config.scene_extent * config.clone_scale_fraction,
+        config.preset == TrainingPreset::Vanilla,
+        config.seed + result.iteration,
         rows,
         splits.data_ptr<int>());
     ZT_CUDA_GET_LAST_ERROR("populate");
@@ -1901,14 +1927,29 @@ DensityPlan plan_density(const TrainingOptions& config,
     return plan;
 }
 namespace {
-__global__ void pixel_maps(
-    int n, int width, const float* image, const float* target, float* out) {
+__global__ void pixel_maps(int n,
+                           int width,
+                           const float* image,
+                           const float* target,
+                           const float* contrast,
+                           float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float error = 0, edge = 0;
     for (int c = 0; c < 3; c++) {
         int p = i + c * n;
-        error += fabsf(image[p] - target[p]);
+        error += contrast ? contrast[p] : fabsf(image[p] - target[p]);
+        if (contrast) {
+            // A narrow ridge has opposite signed differences on its two sides.
+            float ridge = 0;
+            if (i % width && i % width + 1 < width)
+                ridge = fabsf(2 * target[p] - target[p - 1] - target[p + 1]);
+            if (i >= width && i < n - width)
+                ridge = fmaxf(ridge,
+                              fabsf(2 * target[p] - target[p - width] -
+                                    target[p + width]));
+            error += .5F * contrast[p] * ridge;
+        }
         if (i % width) edge += fabsf(target[p] - target[p - 1]);
         if (i >= width) edge += fabsf(target[p] - target[p - width]);
     }
@@ -1919,14 +1960,26 @@ __global__ void fold_views(int n,
                            const float* old,
                            const float* stats,
                            const float* scores,
+                           int stride,
+                           const int* radius,
+                           float diameter_scale,
                            float* out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    auto w = out + 6 * i;
-    for (int j = 0; j < 6; j++) w[j] = old[6 * i + j];
+    auto w = out + stride * i;
+    for (int j = 0; j < stride; j++) w[j] = old[stride * i + j];
+    if (stride == 11) w[3] *= exp2f(-1.F / 800);
     float weight = stats[5 * i + 3];
     if (weight > 0) {
-        w[0] += scores[2 * i] / weight;
+        if (stride == 11) {
+            if (scores[2 * i] > 0) {
+                w[0] += powf(scores[2 * i], .2F);
+                w[8] += 1;
+            }
+            w[9] += 1;
+            w[10] = fmaxf(w[10], radius[i] * diameter_scale);
+        } else
+            w[0] += scores[2 * i] / weight;
         w[1] += scores[2 * i + 1] / weight;
         w[2] += weight;
         w[3] = fmaxf(w[3], stats[5 * i + 4]);
@@ -1938,6 +1991,10 @@ struct Inputs {
     DensityPolicy policy;
     float threshold, radius_limit, large;
     uint64_t seed;
+    int stride;
+    float history, view_floor, remaining, mean_error;
+    int warmup;
+    bool shrink_screen;
 };
 __device__ int longest(const float* s) {
     int a = s[1] > s[0] ? 1 : 0;
@@ -1945,8 +2002,11 @@ __device__ int longest(const float* s) {
 }
 __device__ float opacity(float l) { return 1 / (1 + expf(-l)); }
 __device__ bool covered(Inputs in, int i) {
-    auto w = in.window + 6 * i;
+    auto w = in.window + in.stride * i;
     auto s = in.scales + 3 * i;
+    if (in.stride == 11)
+        return w[9] >= 30 && w[3] < .5F * opacity(in.logits[i]) &&
+               expf(s[longest(s)]) >= in.large;
     return in.policy == DensityPolicy::Mrnf &&
            w[3] < .1F * opacity(in.logits[i]) &&
            expf(s[longest(s)]) >= in.large;
@@ -1956,12 +2016,16 @@ __global__ void rank_sources(
     int n, Inputs in, int* ids, double* keys, int* counts, int* dead) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    auto w = in.window + 6 * i;
+    auto w = in.window + in.stride * i;
     float views = fmaxf(w[4], 1), error = w[0] / views, edge = w[1] / views;
     float score = error;
     if (in.policy == DensityPolicy::Edge) score = edge;
     if (in.policy == DensityPolicy::Igs || in.policy == DensityPolicy::Mrnf)
         score *= 1 + 4 * edge;
+    if (in.stride == 11) {
+        float need = fminf(20.F, (w[0] / fmaxf(w[8], 1)) / in.mean_error);
+        score = need * need * need * (1 + 4 * edge);
+    }
     if (in.policy == DensityPolicy::Mcmc) score = opacity(in.logits[i]);
     bool remove = (opacity(in.logits[i]) < in.threshold && !covered(in, i)) ||
                   (in.radius_limit > 0 && in.radius[i] > in.radius_limit);
@@ -1980,16 +2044,25 @@ __global__ void rank_victims(int n,
                              int protected_count,
                              const int* dead,
                              double* keys,
-                             int* eligible) {
+                             int* eligible,
+                             bool retire) {
     int rank = blockIdx.x * blockDim.x + threadIdx.x;
     if (rank >= n) return;
     int i = order[rank];
-    auto w = in.window + 6 * i;
+    auto w = in.window + in.stride * i;
     double cost = CUDART_INF;
     if (dead[i])
         cost = -1;
-    else if (rank >= protected_count && w[5] >= 2 && !covered(in, i)) {
-        cost = w[2] / fmaxf(w[4], 1);
+    else if (rank >= protected_count && w[5] >= in.warmup && !covered(in, i) &&
+             (in.stride != 11 || w[9] >= 30)) {
+        if (retire)
+            cost = (w[3] < .01F ? 0. : 1.) +
+                   fminf(1, w[3] / fmaxf(1e-12F, opacity(in.logits[i])));
+        else if (in.stride == 11)
+            cost = (w[2] + in.history * w[6]) /
+                   fmaxf(in.view_floor, w[4] + in.history * w[7]);
+        else
+            cost = w[2] / fmaxf(w[4], 1);
         atomicAdd(eligible, 1);
     }
     keys[i] = cost;
@@ -2010,6 +2083,42 @@ __global__ void mark_slots(int n,
     if (r < holes) dead[victims[r]] = 1;
     donor[order[r]] = r < births ? r : -1;
 }
+__global__ void prepare_mrnf(
+    int n, Inputs in, int* ids, double* keys, float* errors) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    auto s = in.scales + 3 * i;
+    auto w = in.window + in.stride * i;
+    ids[i] = i;
+    keys[i] = s[longest(s)];
+    errors[i] = w[0] / fmaxf(1, w[8]);
+}
+__global__ void mark_retired(int n, const int* victims, int* dead) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dead[victims[i]] = 1;
+}
+__global__ void diffuse(int n,
+                        float* points,
+                        const float* logits,
+                        const float* scales,
+                        const float* window,
+                        float lr,
+                        uint64_t seed) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || window[11 * i + 4] <= 0) return;
+    float sigma = 50 * lr * powf(1 / (1 + expf(logits[i])), 150);
+    if (sigma < 1e-12F) return;
+    auto s = scales + 3 * i;
+    float bound = expf(s[longest(s)]);
+    for (int j = 0; j < 3; j++) {
+        uint64_t key = seed + uint64_t(2 * j + 1) * 0xd1342543de82ef95ULL;
+        double normal =
+            sqrt(2 * race(i, key, 1)) *
+            cos(2 * CUDART_PI * exp(-race(i, key + 0xd1342543de82ef95ULL, 1)));
+        points[3 * i + j] += fminf(bound, fmaxf(-bound, float(normal) * sigma));
+    }
+}
+
 struct Outputs {
     int64_t* index;
     bool* keep;
@@ -2027,7 +2136,7 @@ __global__ void emit_rows(int n,
                           Outputs out) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || dead[i]) return;
-    auto w = in.window + 6 * i;
+    auto w = in.window + in.stride * i;
     int rank = donor[i];
     bool split = rank >= 0;
     auto s = in.scales + 3 * i;
@@ -2036,6 +2145,17 @@ __global__ void emit_rows(int n,
     bool decay =
         in.policy == DensityPolicy::Mrnf && !covered(in, i) && w[4] > 0;
     float adjusted = alpha * (decay ? .996F : 1.F);
+    float shrink = 0;
+    if (in.stride == 11) {
+        float reach =
+            covered(in, i) ? fminf(1, w[3] / fmaxf(alpha, 1e-12F)) : 1;
+        float strength = w[4] > 0 ? in.remaining * reach : 0;
+        decay = w[4] > 0 && strength > 0;
+        adjusted = decay ? fmaxf(1e-8F, alpha - .004F * strength) : alpha;
+        shrink = log1pf(-.002F * strength);
+        if (in.shrink_screen && w[10] > .586511F)
+            shrink -= .847085F * logf(w[10] / .586511F) * reach;
+    }
     bool relocate = in.policy == DensityPolicy::Mcmc;
     bool conserve = split && (full || relocate);
     if (conserve) adjusted = adjusted / (1 + sqrtf(1 - adjusted));
@@ -2048,19 +2168,34 @@ __global__ void emit_rows(int n,
                         : slots[i] - 1;
         out.index[dst] = i;
         out.keep[dst] = !split;
-        out.window[dst * 6 + 5] = split ? 0 : w[5] + 1;
+        auto next = out.window + dst * in.stride;
+        if (!split) {
+            next[5] = w[5] + 1;
+            if (in.stride == 11) {
+                next[3] = w[3];
+                next[6] = in.history * w[6] + w[2];
+                next[7] = in.history * w[7] + w[4];
+                next[9] = w[9];
+            }
+        }
         float p = fminf(.99999994F, fmaxf(1e-12F, adjusted));
         out.logits[dst] =
             (decay || conserve) ? logf(p / (1 - p)) : in.logits[i];
         for (int j = 0; j < 3; j++) {
-            float delta = 0, scale = decay ? logf(.998F) : 0;
+            float delta = 0,
+                  scale = in.stride == 11 ? shrink : (decay ? logf(.998F) : 0);
             if (split) {
                 if (relocate) {
                     // Match the 1D integral of two coincident alpha-composited
                     // copies.
                     scale += logf(alpha / (2 * p - p * p * .70710678F));
                 } else {
-                    if (j == a) scale -= logf(1.6F);
+                    if (full && in.stride == 11) {
+                        int b = (a + 1) % 3, c = (a + 2) % 3;
+                        if (j == a || j == (s[b] < s[c] ? b : c))
+                            scale += logf(.7F);
+                    } else if (j == a)
+                        scale -= logf(1.6F);
                     delta = (k ? -.5F : .5F) * expf(s[a]) * r[j][a];
                 }
                 if (noise) {
@@ -2075,7 +2210,31 @@ __global__ void emit_rows(int n,
     }
 }
 }  // namespace
-zt::Tensor density_maps(const zt::Tensor& image, const zt::Tensor& target) {
+zt::Tensor perturb(const zt::Tensor& means,
+                   const zt::Tensor& logits,
+                   const zt::Tensor& scales,
+                   const zt::Tensor& window,
+                   float lr,
+                   uint64_t seed) {
+    const zt::CUDAScopedDevice guard(means.device());
+    auto out = means.clone();
+    int n = static_cast<int>(means.size(0));
+    if (n) {
+        diffuse<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
+            n,
+            out.data_ptr<float>(),
+            logits.data_ptr<float>(),
+            scales.data_ptr<float>(),
+            window.data_ptr<float>(),
+            lr,
+            seed);
+        ZT_CUDA_GET_LAST_ERROR("MRNF noise");
+    }
+    return out;
+}
+zt::Tensor density_maps(const zt::Tensor& image,
+                        const zt::Tensor& target,
+                        const zt::Tensor& contrast) {
     const zt::CUDAScopedDevice guard(image.device());
     ZT_CHECK(image.numel() <= std::numeric_limits<int>::max(),
              "density map exceeds CUDA index range");
@@ -2086,21 +2245,32 @@ zt::Tensor density_maps(const zt::Tensor& image, const zt::Tensor& target) {
         static_cast<int>(image.size(2)),
         image.data_ptr<float>(),
         target.data_ptr<float>(),
+        contrast.defined() ? contrast.data_ptr<float>() : nullptr,
         maps.data_ptr<float>());
     ZT_CUDA_GET_LAST_ERROR("pixel maps");
     return maps;
 }
 zt::Tensor accumulate(const zt::Tensor& previous,
                       const zt::Tensor& stats,
-                      const zt::Tensor& scores) {
+                      const zt::Tensor& scores,
+                      const zt::Tensor& radius,
+                      float diameter_scale) {
     const zt::CUDAScopedDevice guard(previous.device());
     int n = static_cast<int>(previous.size(0));
+    if (previous.size(1) == 11)
+        ZT_CHECK(radius.defined() && radius.device() == previous.device() &&
+                     radius.numel() == n && radius.is_contiguous() &&
+                     radius.scalar_type() == zt::kInt,
+                 "MRNF requires projected radii");
     auto out = zt::empty_like(previous);
     fold_views<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
         n,
         previous.data_ptr<float>(),
         stats.data_ptr<float>(),
         scores.data_ptr<float>(),
+        static_cast<int>(previous.size(1)),
+        radius.defined() ? radius.data_ptr<int>() : nullptr,
+        diameter_scale,
         out.data_ptr<float>());
     ZT_CUDA_GET_LAST_ERROR("fold views");
     return out;
@@ -2111,7 +2281,9 @@ DensityPlan refine(const TrainingOptions& config,
                    const zt::Tensor& scales,
                    const zt::Tensor& rotations,
                    const zt::Tensor& radius,
-                   TrainingStep& step) {
+                   TrainingStep& step,
+                   bool grow,
+                   uint64_t first_cap) {
     const zt::CUDAScopedDevice guard(logits.device());
     auto stream = zt::cuda::GetStream();
     auto opt = logits.options();
@@ -2124,24 +2296,30 @@ DensityPlan refine(const TrainingOptions& config,
     auto keys = zt::empty({n}, opt.dtype(zt::kDouble)),
          sorted = zt::empty_like(keys);
     auto counts = zt::zeros({3}, ints);
-    Inputs in{window.data_ptr<float>(),
-              logits.data_ptr<float>(),
-              scales.data_ptr<float>(),
-              rotations.data_ptr<float>(),
-              radius.data_ptr<float>(),
-              config.density_policy,
-              config.min_opacity,
-              float(config.max_screen_radius),
-              config.scene_extent * config.clone_scale_fraction,
-              config.seed + step.iteration};
+    const bool adaptive = config.adaptive_mrnf();
+    ZT_CHECK(window.size(1) == config.window_width(),
+             "unexpected density history width");
+    const float views =
+        static_cast<float>(std::max<uint64_t>(1, config.training_views));
+    Inputs in{
+        window.data_ptr<float>(),
+        logits.data_ptr<float>(),
+        scales.data_ptr<float>(),
+        rotations.data_ptr<float>(),
+        radius.data_ptr<float>(),
+        config.density_policy,
+        config.min_opacity,
+        float(config.max_screen_radius),
+        config.scene_extent * config.clone_scale_fraction,
+        config.seed + step.iteration,
+        config.window_width(),
+        std::max(0.F, 1 - static_cast<float>(config.densify_interval) / views),
+        std::max(1.F, .05F * views),
+        adaptive ? 1 - float(step.iteration) / float(config.total_steps) : 1,
+        1,
+        2,
+        !grow};
     int blocks = blocks_for(n);
-    rank_sources<<<blocks, kBlockSize, 0, stream>>>(n,
-                                                    in,
-                                                    ids.data_ptr<int>(),
-                                                    keys.data_ptr<double>(),
-                                                    counts.data_ptr<int>(),
-                                                    dead.data_ptr<int>());
-    ZT_CUDA_GET_LAST_ERROR("rank sources");
     auto sort = [&](zt::Tensor& dest) {
         stable_radix_sort(opt,
                           keys.data_ptr<double>(),
@@ -2152,30 +2330,102 @@ DensityPlan refine(const TrainingOptions& config,
                           64,
                           stream);
     };
+    if (adaptive) {
+        in.warmup = std::max(2,
+                             int(std::ceil(double(config.training_views) /
+                                           double(std::max<uint64_t>(
+                                               1, config.densify_interval)))));
+        auto errors = zt::empty({n}, opt);
+        prepare_mrnf<<<blocks, kBlockSize, 0, stream>>>(
+            n,
+            in,
+            ids.data_ptr<int>(),
+            keys.data_ptr<double>(),
+            errors.data_ptr<float>());
+        ZT_CUDA_GET_LAST_ERROR("prepare MRNF");
+        sort(order);
+        in.large = 6 * std::exp(float(sorted[n / 2].item<double>()));
+        in.mean_error = std::max(1e-12F, errors.mean().item<float>());
+    }
+    rank_sources<<<blocks, kBlockSize, 0, stream>>>(n,
+                                                    in,
+                                                    ids.data_ptr<int>(),
+                                                    keys.data_ptr<double>(),
+                                                    counts.data_ptr<int>(),
+                                                    dead.data_ptr<int>());
+    ZT_CUDA_GET_LAST_ERROR("rank sources");
     sort(order);
     auto host = counts.cpu();
     int removed = host.data_ptr<int>()[0], candidates = host.data_ptr<int>()[1];
-    step.pruned = removed;
     step.candidates = candidates;
-    int cap = static_cast<int>(config.max_gaussians);
-    int growth =
-        std::min({candidates,
-                  std::max(0, cap - (n - removed)),
-                  removed + std::min(n - removed, std::max(1, n / 20))});
-    int quota = config.density_policy == DensityPolicy::Mrnf && n == cap
-                    ? std::min(candidates - growth,
-                               std::max(0, std::max(1, n / 100) - removed))
-                    : 0;
-    rank_victims<<<blocks, kBlockSize, 0, stream>>>(n,
-                                                    in,
-                                                    order.data_ptr<int>(),
-                                                    growth + quota,
-                                                    dead.data_ptr<int>(),
-                                                    keys.data_ptr<double>(),
-                                                    counts.data_ptr<int>() + 2);
-    ZT_CUDA_GET_LAST_ERROR("rank victims");
-    sort(victims);
-    int exchange = std::min(quota, counts[2].item<int>());
+    const int cap = grow ? static_cast<int>(config.max_gaussians) : 0;
+    const bool near_cap = adaptive && grow && n <= cap && n >= .98 * cap;
+    if (near_cap && !first_cap) first_cap = step.iteration;
+    const double progress = double(step.iteration) /
+                            double(std::max<uint64_t>(1, config.grow_until));
+    // Protect the prefix reserved for donors before either victim pass.
+    auto victims_by_cost = [&](int protect, bool retirement) {
+        auto eligible = zt::zeros({1}, ints);
+        rank_victims<<<blocks, kBlockSize, 0, stream>>>(
+            n,
+            in,
+            order.data_ptr<int>(),
+            protect,
+            dead.data_ptr<int>(),
+            keys.data_ptr<double>(),
+            eligible.data_ptr<int>(),
+            retirement);
+        ZT_CUDA_GET_LAST_ERROR("rank victims");
+        sort(victims);
+        return eligible.item<int>();
+    };
+    const int increment =
+        adaptive ? int(std::round(double(candidates) * config.grow_fraction))
+                 : n / 20;
+    auto growth_count = [&](int freed) {
+        int limit = adaptive
+                        ? std::max(freed, increment)
+                        : freed + std::min(n - freed, std::max(1, increment));
+        return std::min({candidates, std::max(0, cap - (n - freed)), limit});
+    };
+    auto exchange_budget = [&](int freed) {
+        if (!near_cap || n - freed < .98 * cap) return 0;
+        return std::max(
+            0,
+            int(.025 * (1 + std::cos(CUDART_PI * progress)) * (n - freed)) -
+                freed / 2);
+    };
+    if (near_cap && first_cap < config.grow_until) {
+        double taper = double(config.grow_until - step.iteration) /
+                       double(config.grow_until - first_cap);
+        int budget = std::min(candidates - growth_count(removed),
+                              int(.015 * taper * (n - removed)));
+        if (budget > 0) {
+            int eligible = victims_by_cost(
+                growth_count(removed) + budget +
+                    std::min(candidates - growth_count(removed) - budget,
+                             exchange_budget(removed)),
+                true);
+            int retired = std::min(budget, eligible);
+            if (retired) {
+                mark_retired<<<blocks_for(retired), kBlockSize, 0, stream>>>(
+                    retired,
+                    victims.data_ptr<int>() + removed,
+                    dead.data_ptr<int>());
+                ZT_CUDA_GET_LAST_ERROR("retire");
+                removed += retired;
+                step.retired = retired;
+            }
+        }
+    }
+    step.pruned = removed;
+    const int growth = growth_count(removed);
+    int quota = exchange_budget(removed);
+    if (!adaptive && config.density_policy == DensityPolicy::Mrnf && n == cap) {
+        quota = std::max(0, std::max(1, n / 100) - removed);
+    }
+    quota = std::min(candidates - growth, quota);
+    int exchange = std::min(quota, victims_by_cost(growth + quota, false));
     int holes = removed + exchange, births = growth + exchange,
         size = n - holes + births;
     step.exchanged = exchange;
@@ -2201,7 +2451,8 @@ DensityPlan refine(const TrainingOptions& config,
                      zt::empty({size, 3}, opt),
                      zt::empty({size, 3}, opt)};
     plan.logits = zt::empty({size, 1}, opt);
-    plan.window = zt::zeros({size, 6}, opt);
+    plan.first_cap = first_cap;
+    plan.window = zt::zeros({size, config.window_width()}, opt);
     if (size) {
         Outputs out{plan.index.data_ptr<int64_t>(),
                     plan.keep.data_ptr<bool>(),
@@ -2216,7 +2467,7 @@ DensityPlan refine(const TrainingOptions& config,
                                                      slots.data_ptr<int64_t>(),
                                                      donor.data_ptr<int>(),
                                                      dead.data_ptr<int>(),
-                                                     size >= cap,
+                                                     near_cap || size >= cap,
                                                      config.position_noise,
                                                      out);
         ZT_CUDA_GET_LAST_ERROR("emit density rows");

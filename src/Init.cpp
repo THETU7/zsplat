@@ -207,7 +207,13 @@ private:
 
 }  // namespace
 
-GaussianCloud init_from_points(const SparsePoints& points, int sh_degree) {
+GaussianCloud init_from_points(const SparsePoints& points,
+                               int sh_degree,
+                               float scale_multiplier,
+                               float opacity) {
+    ZT_CHECK(std::isfinite(scale_multiplier) && scale_multiplier > 0 &&
+                 opacity > 0 && opacity < 1,
+             "invalid initial scale or opacity");
     check_points(points);
     const int64_t count = points.xyz.size(0);
     const int64_t rest = sh_rest_count(sh_degree);
@@ -217,7 +223,8 @@ GaussianCloud init_from_points(const SparsePoints& points, int sh_degree) {
     zt::Tensor means = zt::empty({count, 3});
     zt::Tensor log_scales = zt::empty({count, 3});
     zt::Tensor rotations = zt::zeros({count, 4});
-    zt::Tensor opacity_logits = zt::full({count, 1}, std::log(0.1 / 0.9));
+    zt::Tensor opacity_logits =
+        zt::full({count, 1}, std::log(double(opacity) / (1 - opacity)));
     zt::Tensor sh_dc = zt::empty({count, 3});
     zt::Tensor sh_rest = zt::zeros({count, rest, 3});
     float* mean_ptr = means.data_ptr<float>();
@@ -259,6 +266,8 @@ GaussianCloud init_from_points(const SparsePoints& points, int sh_degree) {
         }
     }
 
+    if (scale_multiplier != 1)
+        log_scales = log_scales + std::log(scale_multiplier);
     return GaussianCloud(means,
                          log_scales,
                          rotations,

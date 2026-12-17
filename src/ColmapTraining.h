@@ -18,6 +18,13 @@ inline DensityPolicy parse_density_policy(const std::string& name) {
         if (name == policy_names[i]) return static_cast<DensityPolicy>(i);
     throw std::invalid_argument("unknown density_policy: " + name);
 }
+inline constexpr std::array<const char*, 5> preset_names{
+    "legacy", "vanilla", "mrnf", "mcmc", "igs+"};
+inline TrainingPreset parse_preset(const std::string& name) {
+    for (size_t i = 0; i < preset_names.size(); ++i)
+        if (name == preset_names[i]) return static_cast<TrainingPreset>(i);
+    throw std::invalid_argument("unknown preset: " + name);
+}
 struct ColmapTrainingConfig {
     std::filesystem::path scene;
     std::filesystem::path images;
@@ -27,26 +34,40 @@ struct ColmapTrainingConfig {
     zt::Device device{zt::kCUDA};
     float mip_variance = 0;
     bool smooth_3d = false;
-    std::string density_policy = "legacy";
+    std::string density_policy{};
+    std::string preset = "legacy";
+    uint64_t total_steps = 0;
     bool abs_gradient = false;
     bool position_noise = false;
-    int64_t max_gaussians = 1000000;
+    std::optional<int64_t> max_gaussians{};
     // Unset uses RenderOptions for new runs and the saved mode on resume.
     std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
 
-inline void validate_density(const ColmapTrainingConfig& c) {
-    bool maps = uses_maps(parse_density_policy(c.density_policy));
+inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
+                                        float extent) {
+    if (!c.checkpoint.empty() &&
+        (c.position_noise || c.max_gaussians || !c.density_policy.empty() ||
+         c.abs_gradient || c.total_steps || c.preset != "legacy"))
+        throw std::invalid_argument("resume restores training plan");
+    if (c.max_gaussians && *c.max_gaussians < 1)
+        throw std::invalid_argument("invalid max_gaussians");
+    auto o = training_preset(parse_preset(c.preset),
+                             extent,
+                             c.total_steps,
+                             c.max_gaussians.value_or(0));
+    if (o.total_steps && c.steps > o.total_steps)
+        throw std::invalid_argument("steps exceed training plan");
+    if (!c.density_policy.empty())
+        o.density_policy = parse_density_policy(c.density_policy);
+    bool maps = uses_maps(o.density_policy);
     if ((maps && c.abs_gradient) || (!maps && c.position_noise))
         throw std::invalid_argument(
             "abs_gradient requires gradient scoring and position_noise "
             "requires a map policy");
-    if (c.max_gaussians < 1 || c.max_gaussians > 2147483647)
-        throw std::invalid_argument("invalid max_gaussians");
-    if (!c.checkpoint.empty() &&
-        (c.position_noise || c.max_gaussians != 1000000 ||
-         c.density_policy != "legacy" || c.abs_gradient))
-        throw std::invalid_argument("resume restores density settings");
+    o.position_noise = c.position_noise;
+    o.abs_gradient = c.abs_gradient;
+    return o;
 }
 
 struct ColmapTrainingView {

@@ -34,6 +34,30 @@ std::array<float, 6> learning_rates(const TrainingOptions& options) {
 }
 
 void validate_options(const TrainingOptions& options) {
+    ZT_CHECK(options.training_views <= 2147483647 &&
+                 options.preset <= TrainingPreset::Igs &&
+                 options.init_scale > 0 && std::isfinite(options.init_scale) &&
+                 options.init_opacity > 0 && options.init_opacity < 1 &&
+                 options.grow_fraction > 0 && options.grow_fraction <= 1,
+             "invalid preset parameters");
+    if (options.preset == TrainingPreset::Legacy) {
+        ZT_CHECK(!options.total_steps && !options.grow_until &&
+                     options.grow_fraction == .05F && options.init_scale == 1 &&
+                     options.init_opacity == .1F && options.late_factor == 1 &&
+                     !options.means_lr_end && !options.log_scales_lr_end,
+                 "legacy requires constant schedule");
+    } else {
+        ZT_CHECK(options.total_steps > 0 && options.total_steps <= 2147483647 &&
+                     options.grow_until <= options.densify_until &&
+                     options.densify_until <= options.total_steps &&
+                     options.densify_from <= options.densify_until &&
+                     options.late_factor > 0 && options.late_factor <= 1 &&
+                     options.means_lr_end > 0 &&
+                     std::isfinite(options.means_lr_end) &&
+                     options.log_scales_lr_end > 0 &&
+                     std::isfinite(options.log_scales_lr_end),
+                 "invalid preset schedule");
+    }
     ZT_CHECK(std::isfinite(options.render.mip_variance) &&
                  options.render.mip_variance >= 0,
              "invalid Mip variance");
@@ -119,6 +143,139 @@ bool scheduled(uint64_t iteration, uint64_t interval) {
 
 }  // namespace
 
+TrainingOptions training_preset(TrainingPreset preset,
+                                float extent,
+                                uint64_t total,
+                                int64_t cap) {
+    TrainingOptions o;
+    o.preset = preset;
+    o.scene_extent = extent;
+    ZT_CHECK(total <= 2147483647 && cap >= 0, "invalid training plan");
+    if (preset == TrainingPreset::Legacy) {
+        ZT_CHECK(!total, "total_steps requires a training preset");
+        o.means_lr *= extent;
+        if (cap) o.max_gaussians = cap;
+        validate_options(o);
+        return o;
+    }
+    o.total_steps = total ? total : 30000;
+    o.means_lr_end = .0000016F;
+    o.log_scales_lr_end = o.log_scales_lr;
+    if (preset != TrainingPreset::Vanilla) {
+        o.init_scale = .1F;
+        o.init_opacity = .5F;
+        o.means_lr = .000016F;
+        o.means_lr_end = .00000016F;
+        o.opacity_lr = .025F;
+        o.opacity_reset_interval = 0;
+    }
+    switch (preset) {
+        case TrainingPreset::Mrnf: {
+            o.density_policy = DensityPolicy::Mrnf;
+            o.training_views = 1;
+            o.max_gaussians = cap ? cap : 5000000;
+            double ratio = std::max(1., double(o.max_gaussians) / 1e6);
+            o.sh_dc_lr = float(.005 / std::sqrt(ratio));
+            o.grow_fraction = float(
+                .0758 + .0442 * std::log(std::min(5., ratio)) / std::log(5.));
+            o.means_lr = .0000217871F;
+            o.means_lr_end = .0000002F;
+            o.log_scales_lr = .00828016F;
+            o.rotations_lr = .0015F;
+            o.late_factor = .3F;
+            o.min_opacity = 1.F / 255;
+            o.dssim_weight = .22F;
+            o.sh_interval = 1;
+            o.densify_from = 0;
+            o.densify_interval = 163;
+            o.grow_until = 27500;
+            o.densify_until = 28500;
+            break;
+        }
+        case TrainingPreset::Igs:
+            o.density_policy = DensityPolicy::Igs;
+            o.max_gaussians = 4000000;
+            o.init_opacity = .1F;
+            o.sh_dc_lr = .005F;
+            o.log_scales_lr = .02F;
+            o.means_lr_end = o.means_lr * .1F;
+            o.log_scales_lr_end = .002F;
+            o.rotations_lr = .0015F;
+            o.opacity_reset_interval = 3000;
+            o.densify_interval = 500;
+            break;
+        case TrainingPreset::Mcmc:
+            o.density_policy = DensityPolicy::Mcmc;
+            o.densify_until = 25000;
+            break;
+        case TrainingPreset::Vanilla:
+            break;
+        default:
+            ZT_CHECK(false, "invalid training preset");
+    }
+    if (cap) o.max_gaussians = cap;
+    o.sh_rest_lr = o.sh_dc_lr / 20;
+    o.means_lr *= extent;
+    o.means_lr_end *= extent;
+    if (!o.grow_until) o.grow_until = o.densify_until;
+    // Scale the reference timeline once, preserving zero and nonzero events.
+    for (auto* value : {&o.sh_interval,
+                        &o.densify_from,
+                        &o.densify_interval,
+                        &o.grow_until,
+                        &o.densify_until,
+                        &o.opacity_reset_interval}) {
+        if (*value)
+            *value =
+                std::max<uint64_t>(1, (*value * o.total_steps + 15000) / 30000);
+    }
+    validate_options(o);
+    return o;
+}
+
+TrainingSchedule training_schedule(const TrainingOptions& o,
+                                   uint64_t iteration,
+                                   int degree) {
+    ZT_CHECK(iteration > 0 && degree >= 0 && degree <= 3 &&
+                 (!o.total_steps || iteration <= o.total_steps),
+             "iteration or SH degree outside training plan");
+    auto rates = learning_rates(o);
+    bool legacy = o.preset == TrainingPreset::Legacy;
+    if (!legacy) {
+        double t = o.total_steps > 1
+                       ? double(iteration - 1) / double(o.total_steps - 1)
+                       : 0;
+        auto decay = [t](float start, float end) {
+            if (!start || !t) return start;
+            if (t == 1) return end;
+            return float(start * std::pow(double(end) / start, t));
+        };
+        rates[kMeans] = decay(o.means_lr, o.means_lr_end);
+        rates[kLogScales] = decay(o.log_scales_lr, o.log_scales_lr_end);
+        if (iteration > o.grow_until) {
+            float factor =
+                float(std::pow(o.late_factor,
+                               double(iteration - o.grow_until) /
+                                   double(o.total_steps - o.grow_until)));
+            for (auto i : {kOpacity, kShDc, kShRest}) rates[i] *= factor;
+        }
+    }
+    int active =
+        o.sh_interval
+            ? static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(degree),
+                                                  iteration / o.sh_interval))
+            : degree;
+    bool refine = iteration >= o.densify_from && iteration < o.densify_until &&
+                  scheduled(iteration, o.densify_interval);
+    return {rates,
+            active,
+            refine,
+            refine && (legacy || iteration < o.grow_until),
+            scheduled(iteration, o.opacity_reset_interval) &&
+                (legacy ||
+                 (iteration < o.densify_until && iteration < o.total_steps))};
+}
+
 Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
     : options_(options), max_sh_degree_(initial.sh_degree()) {
     validate_options(options_);
@@ -134,7 +291,8 @@ Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
     }
     const auto tensor_options = initial.means().options();
     if (uses_maps(options_.density_policy))
-        state_.window = zt::zeros({initial.size(), 6}, tensor_options);
+        state_.window = zt::zeros({initial.size(), options_.window_width()},
+                                  tensor_options);
     state_.gradient_sum = zt::zeros({initial.size()}, tensor_options);
     state_.observations = zt::zeros_like(state_.gradient_sum);
     state_.max_radius = zt::zeros_like(state_.gradient_sum);
@@ -146,6 +304,8 @@ Trainer::Trainer(TrainingOptions options, int max_sh_degree, State state)
       max_sh_degree_(max_sh_degree),
       state_(std::move(state)) {
     validate_options(options_);
+    ZT_CHECK(!options_.total_steps || state_.iteration <= options_.total_steps,
+             "checkpoint exceeds training plan");
 }
 
 GaussianCloud Trainer::cloud_for(const State& state, int degree) const {
@@ -209,18 +369,23 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
 
     State next = state_;
     ++next.iteration;
-    if (next.active_sh_degree < max_sh_degree_ &&
-        scheduled(next.iteration, options_.sh_interval)) {
-        ++next.active_sh_degree;
-    }
+    const auto schedule =
+        training_schedule(options_, next.iteration, max_sh_degree_);
+    next.active_sh_degree = schedule.sh_degree;
 
     RenderContext context;
     zt::Tensor image;
     const auto active = cloud_for(next, next.active_sh_degree);
     render(active, camera, options_.render, context, image);
-    zt::Tensor image_gradient;
-    const auto loss =
-        photometric_loss(image, target, options_.dssim_weight, image_gradient);
+    zt::Tensor image_gradient, contrast;
+    const bool adaptive = options_.adaptive_mrnf() &&
+                          options_.densify_interval && context.size > 0 &&
+                          next.iteration < options_.densify_until;
+    const auto loss = photometric_loss(image,
+                                       target,
+                                       options_.dssim_weight,
+                                       image_gradient,
+                                       adaptive ? &contrast : nullptr);
     const float loss_value = loss.item<float>();
     ZT_CHECK(std::isfinite(loss_value), "training loss is not finite");
     RenderGradients grads;
@@ -230,7 +395,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     zt::Tensor maps;
 #ifdef BUILD_CUDA_MODULE
     if (collecting && uses_maps(options_.density_policy)) {
-        maps = raster_cuda::density_maps(image, target.contiguous());
+        maps = raster_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
     raster_backward(context,
@@ -241,7 +406,12 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
 #ifdef BUILD_CUDA_MODULE
     if (maps.defined())
         next.window = raster_cuda::accumulate(
-            next.window, grads.density_stats, grads.density_scores);
+            next.window,
+            grads.density_stats,
+            grads.density_scores,
+            context.radii,
+            2.F / static_cast<float>(
+                      std::min(intrinsics.width, intrinsics.height)));
 #endif
 
     if (!options_.smoothing_views.empty() && active.size() > 0) {
@@ -268,7 +438,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const auto adam_step = static_cast<double>(next.iteration);
     const auto correction1 = static_cast<float>(1 - std::pow(beta1, adam_step));
     const auto correction2 = static_cast<float>(1 - std::pow(beta2, adam_step));
-    const auto rates = learning_rates(options_);
+    const auto& rates = schedule.rates;
     for (std::size_t i = 0; i < gradients.size(); ++i) {
         const auto& grad = gradients[i];
         if (grad.numel() == 0 || rates[i] == 0.0F) {
@@ -300,6 +470,16 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         next.parameters[i] = std::move(updated);
     }
 
+#ifdef BUILD_CUDA_MODULE
+    if (adaptive && next.iteration < options_.grow_until)
+        next.parameters[kMeans] =
+            raster_cuda::perturb(next.parameters[kMeans],
+                                 next.parameters[kOpacity],
+                                 next.parameters[kLogScales],
+                                 next.window,
+                                 schedule.rates[kMeans],
+                                 options_.seed + next.iteration);
+#endif
     TrainingStep result{next.iteration, loss_value, context.size, 0, 0, 0};
     if (collecting) {
         const auto radius = context.radii.to(zt::kFloat);
@@ -316,12 +496,11 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
             next.observations = next.observations + visible;
         }
         next.max_radius = next.max_radius.maximum(radius);
-        if (next.iteration >= options_.densify_from &&
-            scheduled(next.iteration, options_.densify_interval)) {
-            update_density(next, result);
+        if (schedule.refine) {
+            update_density(next, result, schedule.grow);
         }
     }
-    if (scheduled(next.iteration, options_.opacity_reset_interval)) {
+    if (schedule.reset) {
         const float ceiling =
             std::log(options_.reset_opacity / (1.0F - options_.reset_opacity));
         next.parameters[kOpacity] =
@@ -374,7 +553,9 @@ void apply_density_plan(const DensityPlan& plan,
     }
 }
 
-void Trainer::update_density(State& next, TrainingStep& result) const {
+void Trainer::update_density(State& next,
+                             TrainingStep& result,
+                             [[maybe_unused]] bool grow) const {
     const auto options = next.parameters[kMeans].options();
     DensityPlan plan;
 #ifdef BUILD_CUDA_MODULE
@@ -385,7 +566,10 @@ void Trainer::update_density(State& next, TrainingStep& result) const {
                                    next.parameters[kLogScales],
                                    next.parameters[kRotations],
                                    next.max_radius,
-                                   result);
+                                   result,
+                                   grow,
+                                   next.first_cap);
+        next.first_cap = plan.first_cap;
         next.window = plan.window;
     } else
         plan = raster_cuda::plan_density(options_,
@@ -395,7 +579,8 @@ void Trainer::update_density(State& next, TrainingStep& result) const {
                                          next.gradient_sum,
                                          next.observations,
                                          next.max_radius,
-                                         result);
+                                         result,
+                                         grow);
 #endif
     apply_density_plan(plan, next.parameters, next.first, next.second);
     const auto size = next.parameters[kMeans].size(0);

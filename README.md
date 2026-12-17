@@ -75,9 +75,44 @@ CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新
 Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
 阶数、全部模型参数、Adam 动量和增密统计。
 
+### 训练预设与总步数
+
+`--preset` 选择完整训练预设，`--density-policy` 可单独覆盖候选策略。省略预设时沿用
+`legacy` 的固定学习率和不限总步数的训练方式。其余预设默认计划 30000 步。
+位置参数中的步数只指定本次追加量。以下两次调用共执行一个 30000 步计划。
+
+```sh
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/mrnf 7000 \
+    --preset mrnf --total-steps 30000 --max-gaussians 1000000
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/mrnf 23000 \
+    build-cuda/mrnf/training.ckpt
+```
+
+| 预设 | 默认候选策略 | 初始尺度倍率 / 不透明度 | 默认上限 | 增长截止 / 调整截止 |
+| --- | --- | --- | ---: | --- |
+| `legacy` | legacy，最长轴二分 | 1 / 0.1 | 100 万 | 15000 / 15000 |
+| `vanilla` | legacy，局部高斯随机二分 | 1 / 0.1 | 100 万 | 15000 / 15000 |
+| `mrnf` | mrnf | 0.1 / 0.5 | 500 万 | 27500 / 28500 |
+| `mcmc` | mcmc | 0.1 / 0.5 | 100 万 | 25000 / 25000 |
+| `igs+` | igs+ | 0.1 / 0.1 | 400 万 | 15000 / 15000 |
+
+截止步不包含在对应阶段中。新预设按总步数相对 30000 的比例缩放事件时间和间隔，
+正数四舍五入后至少为 1。调整发生在间隔的整数倍。新计划超过剩余步数会报错。
+续训只传断点和本次追加量。V9 保存已解析的调度。新 MRNF 预设使用 V10 保存跨窗口贡献和容量历史，旧断点保留原行为。
+
+`--preset mrnf` 启用结构误差评分、持续位置扰动和接近满额时的贡献淘汰与交换。
+单独传 `--density-policy mrnf` 保留旧版评分和满额交换。日志中 `retired` 已计入 `pruned`。
+直接使用 C++ MRNF 预设时请将 `training_views` 设为实际训练视角数，COLMAP 入口自动计算。
+详见 [2B 实现和验证](docs/DENSIFICATION_ROADMAP.md#2b--mrnf)。
+
+C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配置，
+用 `training_schedule(options, iteration, max_sh_degree)` 查看从 1 开始的绝对步调度。
+从稀疏点初始化时将配置中的 `init_scale`、`init_opacity` 传给 `init_from_points`。
+直接构造 Trainer 时会保留传入高斯的初值。
+
 ### 致密化策略
 
-新训练通过 `--density-policy` 选择策略。梯度策略包括 `legacy`、`topk`、`weighted`。默认 `legacy` 按输入行顺序分配剩余名额。
+新训练通过 `--density-policy` 选择策略。梯度策略包括 `legacy`、`topk`、`weighted`。`legacy` 按输入行顺序分配剩余名额。
 `topk` 优先选择平均梯度分数最高的候选，同分按行号。`weighted` 按正分数无放回采样，零权重不补位。三种模式都先裁剪再计算剩余预算，
 已有点数超过上限时停止增长。加 `--abs-gradient` 可在逐像素规约前取投影梯度分量的绝对值，
 只改变候选评分。
@@ -85,7 +120,7 @@ Adam 动量，新行从零动量开始。断点包含训练设置、采样种子
 另有五种实验策略。用 `error` 或 `edge` 单独测量误差或边缘，`igs+` 联合两者，
 `mcmc` 按不透明度重定位，`mrnf` 增加衰减和满额交换。这五种模式可加
 `--position-noise` 扰动新增点对，与 `--abs-gradient` 不兼容。所有策略都可用
-`--max-gaussians N` 指定增长上限，默认为 100 万。续训省略这些参数，使用断点设置。
+`--max-gaussians N` 覆盖预设的增长上限。续训省略这些参数，使用断点设置。
 
 ```sh
 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/topk 600 --density-policy topk --abs-gradient

@@ -21,6 +21,20 @@ constexpr std::array<char, 8> kMagicV5{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '5'};
 constexpr std::array<char, 8> kMagicV6{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '6'};
 constexpr std::array<char, 8> kMagicV7{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '7'};
 constexpr std::array<char, 8> kMagicV8{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '8'};
+constexpr std::array<char, 8> kMagicV9{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '9'};
+constexpr std::array<char, 8> kMagicV10{'Z', 'S', 'T', 'R', 'A', 'I', '1', '0'};
+template<typename Options, typename Visit>
+void visit_schedule(Options& o, const Visit& visit) {
+    visit(o.preset);
+    visit(o.total_steps);
+    visit(o.grow_until);
+    visit(o.means_lr_end);
+    visit(o.log_scales_lr_end);
+    visit(o.late_factor);
+    visit(o.init_scale);
+    visit(o.init_opacity);
+    visit(o.grow_fraction);
+}
 constexpr uint8_t kWarpReduce = 4;
 constexpr uint8_t kSplitTiles = 8;
 constexpr uint8_t kStopThePopBinning = 16;
@@ -126,7 +140,9 @@ void Trainer::save_checkpoint(const std::string& path) const {
         (options_.render.split_backward_tiles ? kSplitTiles : 0) |
         (options_.render.stop_the_pop_binning ? kStopThePopBinning : 0);
     auto magic = kMagicV1;
-    if (uses_maps(options_.density_policy))
+    if (options_.preset != TrainingPreset::Legacy)
+        magic = kMagicV9;
+    else if (uses_maps(options_.density_policy))
         magic = kMagicV8;
     else if (options_.density_policy != DensityPolicy::Legacy ||
              options_.abs_gradient)
@@ -143,7 +159,7 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
-    write_value(stream, magic);
+    write_value(stream, options_.adaptive_mrnf() ? kMagicV10 : magic);
     write_value(stream, state_.iteration);
     write_value(stream, static_cast<int32_t>(max_sh_degree_));
     write_value(stream, static_cast<int32_t>(state_.active_sh_degree));
@@ -152,16 +168,23 @@ void Trainer::save_checkpoint(const std::string& path) const {
                   [&](const auto& value) { write_value(stream, value); });
     if (magic != kMagicV1) {
         write_value(stream, mode);
-        if (magic == kMagicV7 || magic == kMagicV8) {
+        if (options_.adaptive_mrnf()) {
+            write_value(stream, options_.training_views);
+            write_value(stream, state_.first_cap);
+        }
+        if (magic == kMagicV9)
+            visit_schedule(options_,
+                           [&](auto value) { write_value(stream, value); });
+        if (magic == kMagicV7 || magic == kMagicV8 || magic == kMagicV9) {
             write_value(stream, options_.density_policy);
             write_value(stream, static_cast<uint8_t>(options_.abs_gradient));
-            if (magic == kMagicV8)
+            if (magic == kMagicV8 || magic == kMagicV9)
                 write_value(stream,
                             static_cast<uint8_t>(options_.position_noise));
         }
     }
     if (magic == kMagicV5 || magic == kMagicV6 || magic == kMagicV7 ||
-        magic == kMagicV8) {
+        magic == kMagicV8 || magic == kMagicV9) {
         write_value(stream, options_.render.mip_variance);
         write_value(stream,
                     static_cast<uint64_t>(options_.smoothing_views.size()));
@@ -184,7 +207,7 @@ void Trainer::save_checkpoint(const std::string& path) const {
          {&state_.gradient_sum, &state_.observations, &state_.max_radius}) {
         write_tensor(stream, *stats);
     }
-    if (magic == kMagicV8) write_tensor(stream, state_.window);
+    if (uses_maps(options_.density_policy)) write_tensor(stream, state_.window);
     stream.close();
     ZT_CHECK(stream.good(), "could not write checkpoint {}", path);
     std::filesystem::rename(staging.path(), path);
@@ -199,9 +222,11 @@ Trainer Trainer::load_checkpoint(const std::string& path,
 
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
+    const bool adaptive = magic == kMagicV10;
+    if (adaptive) magic = kMagicV9;
     ZT_CHECK(magic == kMagicV1 || magic == kMagicV2 || magic == kMagicV3 ||
                  magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6 ||
-                 magic == kMagicV7 || magic == kMagicV8,
+                 magic == kMagicV7 || magic == kMagicV8 || magic == kMagicV9,
              "unsupported training checkpoint format");
     State state;
     int32_t max_degree = 0;
@@ -223,15 +248,28 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     uint8_t mode = 0;
     if (magic != kMagicV1) {
         read_value(stream, mode);
-        if (magic == kMagicV7 || magic == kMagicV8) {
+        if (adaptive) {
+            read_value(stream, options.training_views);
+            read_value(stream, state.first_cap);
+            ZT_CHECK(state.first_cap <= state.iteration,
+                     "invalid first cap step");
+        }
+        if (magic == kMagicV9) {
+            visit_schedule(options,
+                           [&](auto& value) { read_value(stream, value); });
+            ZT_CHECK(options.preset != TrainingPreset::Legacy,
+                     "invalid V9 preset");
+        }
+        if (magic == kMagicV7 || magic == kMagicV8 || magic == kMagicV9) {
             read_value(stream, options.density_policy);
             uint8_t abs = 0;
             read_value(stream, abs);
             ZT_CHECK(abs <= 1, "invalid gradient mode");
             options.abs_gradient = abs != 0;
-            ZT_CHECK(uses_maps(options.density_policy) == (magic == kMagicV8),
+            ZT_CHECK(magic == kMagicV9 || uses_maps(options.density_policy) ==
+                                              (magic == kMagicV8),
                      "invalid density checkpoint version");
-            if (magic == kMagicV8) {
+            if (magic == kMagicV8 || magic == kMagicV9) {
                 uint8_t noise = 0;
                 read_value(stream, noise);
                 ZT_CHECK(noise <= 1, "invalid noise flag");
@@ -243,10 +281,11 @@ Trainer Trainer::load_checkpoint(const std::string& path,
             allowed |= kTwoStageSort;
         }
         if (magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6 ||
-            magic == kMagicV7 || magic == kMagicV8) {
+            magic == kMagicV7 || magic == kMagicV8 || magic == kMagicV9) {
             allowed |= kWarpReduce | kSplitTiles;
         }
-        if (magic == kMagicV6 || magic == kMagicV7 || magic == kMagicV8)
+        if (magic == kMagicV6 || magic == kMagicV7 || magic == kMagicV8 ||
+            magic == kMagicV9)
             allowed |= kStopThePopBinning;
         ZT_CHECK((mode & ~allowed) == 0,
                  "invalid raster mode in training checkpoint");
@@ -259,7 +298,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     options.render.split_backward_tiles = (mode & kSplitTiles) != 0;
 
     if (magic == kMagicV5 || magic == kMagicV6 || magic == kMagicV7 ||
-        magic == kMagicV8) {
+        magic == kMagicV8 || magic == kMagicV9) {
         read_value(stream, options.render.mip_variance);
         uint64_t count = 0;
         read_value(stream, count);
@@ -282,6 +321,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         }
     }
 
+    ZT_CHECK(adaptive == options.adaptive_mrnf(), "invalid MRNF checkpoint");
     const auto higher = sh_rest_count(max_degree);
     const std::array<std::vector<int64_t>, 6> shapes{{{rows, 3},
                                                       {rows, 3},
@@ -290,7 +330,9 @@ Trainer Trainer::load_checkpoint(const std::string& path,
                                                       {rows, 3},
                                                       {rows, higher, 3}}};
     const auto scalars =
-        rows * (3 * (14 + 3 * higher) + 3 + (magic == kMagicV8 ? 6 : 0));
+        rows *
+        (3 * (14 + 3 * higher) + 3 +
+         (uses_maps(options.density_policy) ? options.window_width() : 0));
     const auto bytes = scalars * static_cast<int64_t>(sizeof(float));
     ZT_CHECK(file_length - stream.tellg() == bytes,
              "invalid training checkpoint payload length");
@@ -306,8 +348,9 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     restored.gradient_sum = read_tensor(stream, {rows}, device);
     restored.observations = read_tensor(stream, {rows}, device);
     restored.max_radius = read_tensor(stream, {rows}, device);
-    if (magic == kMagicV8)
-        restored.window = read_tensor(stream, {rows, 6}, device);
+    if (uses_maps(options.density_policy))
+        restored.window =
+            read_tensor(stream, {rows, options.window_width()}, device);
     return trainer;
 }
 

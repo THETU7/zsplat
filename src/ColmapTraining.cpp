@@ -168,16 +168,12 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         return hooks.stop_requested && hooks.stop_requested();
     };
     if (stopped()) return {};
-    TrainingOptions settings;
-    settings.density_policy = parse_density_policy(config.density_policy);
-    validate_density(config);
-    settings.max_gaussians = config.max_gaussians;
-    settings.position_noise = config.position_noise;
-    settings.abs_gradient = config.abs_gradient;
+    auto settings = resolve_training(config, camera_extent(views));
     ZT_CHECK(config.checkpoint.empty() ||
                  (config.mip_variance == 0 && !config.smooth_3d &&
                   !config.stop_the_pop_binning.has_value()),
              "resume uses the checkpoint raster settings");
+    if (settings.adaptive_mrnf()) settings.training_views = views.size() - 1;
     if (config.stop_the_pop_binning.has_value())
         settings.render.stop_the_pop_binning = *config.stop_the_pop_binning;
     settings.render.mip_variance = config.mip_variance;
@@ -185,18 +181,23 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         for (size_t i = 1; i < views.size(); ++i)
             settings.smoothing_views.push_back(views[i].camera);
     }
-    settings.scene_extent = camera_extent(views);
-    settings.means_lr *= settings.scene_extent;
-    auto trainer =
-        config.checkpoint.empty()
-            ? Trainer(upload(init_from_points(scene.points), config.device),
-                      settings)
-            : Trainer::load_checkpoint(config.checkpoint.string(),
-                                       config.device);
+    auto trainer = config.checkpoint.empty()
+                       ? Trainer(upload(init_from_points(scene.points,
+                                                         3,
+                                                         settings.init_scale,
+                                                         settings.init_opacity),
+                                        config.device),
+                                 settings)
+                       : Trainer::load_checkpoint(config.checkpoint.string(),
+                                                  config.device);
     ZT_CHECK(config.steps <=
                  std::numeric_limits<uint64_t>::max() - trainer.iteration(),
              "training iteration would overflow");
     if (stopped()) return {};
+    ZT_CHECK(
+        !trainer.options().total_steps ||
+            config.steps <= trainer.options().total_steps - trainer.iteration(),
+        "requested steps exceed remaining training plan");
     if (hooks.ready) hooks.ready(views, scene.points.xyz, trainer);
 
     std::filesystem::create_directories(config.output);

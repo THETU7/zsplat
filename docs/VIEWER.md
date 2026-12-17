@@ -184,17 +184,32 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 `training.get_status` 查询同名字段。续训从断点恢复，不能覆盖。
 该选项只影响 CUDA 训练的分箱工作，Vulkan 预览保留原有路径。
 
+## 训练预设与调度
+
+训练窗口的 **Training preset** 对应 `training.start` 的 `preset`，可选
+`legacy`（默认）、`vanilla`、`mrnf`、`mcmc`、`igs+`。后四项支持 **Total plan steps**
+（`total_steps`，默认 30000）。**Additional iterations**（`steps`）只控制本次执行量。
+例如新任务传入 `{"preset":"mrnf","total_steps":30000,"steps":7000}` 和场景、图像及输出路径。
+续训传 `checkpoint_path` 并设置 `steps`，省略预设、总步数和增密参数。
+
+加载后 `training.get_status` 返回 `preset`、`total_steps`（0 表示不限）、
+`grow_until`、`refine_until`、`active_sh_degree`。完成更新后 `learning_rates`
+报告最近一步各参数组的实际学习率。`target_iteration` 仍表示本次任务的目标迭代。
+
 ## 致密化策略
 
 新训练对话框的 **Density policy** 和 **AbsGS** 分别对应 `training.start` 的
-`density_policy`（`legacy`、`topk`、`weighted`、`error`、`edge`、`igs+`、`mcmc`、`mrnf`，默认 `legacy`）与
+`density_policy`（`legacy`、`topk`、`weighted`、`error`、`edge`、`igs+`、`mcmc`、`mrnf`，默认跟随预设）与
 `abs_gradient`（默认 false）。例如指定 `"density_policy": "topk", "abs_gradient": true`。
 加载完成后用 `training.get_status` 查看同名字段和实际克隆、分裂、裁剪计数。
 续训省略这些选项，沿用断点设置。见[命令行与评分规则](../README.md#致密化策略)。
 
-**Growth cap** 对应 `max_gaussians`（默认 1000000），**Position noise** 对应
+**Growth cap** 对应 `max_gaussians`（默认跟随预设），**Position noise** 对应
 `position_noise`（默认 false）。前三种策略可选 AbsGS，后五种可选位置噪声。
 例如向 `training.start` 额外传入 `{"density_policy":"mrnf","max_gaussians":58000}`。
 `training.get_status` 返回生效的配置、当前活跃数 `gaussians` 以及本任务累计的
 `candidates`、`pruned`、`exchanged`、`refilled`、`appended`、`relocated`。
-训练面板悬停在增密计数上可查看候选、交换、回填和追加量。
+训练面板悬停在增密计数上可查看候选、交换、回填、追加和贡献淘汰量。
+`retired` 是 `pruned` 中按贡献淘汰的数量。选择 **Preset** 为 `mrnf` 或传
+`{"preset":"mrnf"}` 启用 2B，状态中的 `training_views` 表示用于历史衰减的训练视角数。
+旧 MRNF 路径该值为 0。预设自带持续扰动，**Position noise** 单独控制分裂扰动。
