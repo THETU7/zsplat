@@ -78,6 +78,11 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.mip_variance = trainer.options().render.mip_variance;
                 progress_.stop_the_pop_binning =
                     trainer.options().render.stop_the_pop_binning;
+                progress_.abs_gradient = trainer.options().abs_gradient;
+                progress_.density_policy = policy_names.at(
+                    static_cast<size_t>(trainer.options().density_policy));
+                progress_.position_noise = trainer.options().position_noise;
+                progress_.max_gaussians = trainer.options().max_gaussians;
                 progress_.smooth_3d =
                     !trainer.options().smoothing_views.empty();
                 progress_.phase = TrainingPhase::Running;
@@ -98,6 +103,11 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.cloned += step.cloned;
                 progress_.split += step.split;
                 progress_.pruned += step.pruned;
+                progress_.candidates += step.candidates;
+                progress_.exchanged += step.exchanged;
+                progress_.refilled += step.refilled;
+                progress_.appended += step.appended;
+                progress_.relocated += step.relocated;
             }
             if (step.iteration < target && !hooks.stop_requested() &&
                 (!published || step.iteration - *published >= publish_every))

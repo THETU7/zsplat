@@ -63,6 +63,10 @@ struct RenderGradients {
     zt::Tensor sh_dc;
     zt::Tensor sh_rest;
     zt::Tensor means2D;
+    // Optional float32 [N,5]: sum of absolute pixel derivatives (x,y),
+    // contributing pixel count, sum and peak of T * alpha.
+    zt::Tensor density_stats;
+    zt::Tensor density_scores;  // Optional [N,2] blend-weighted map sums.
 };
 
 // Intermediates of one forward pass, kept for the explicit backward.
@@ -123,7 +127,9 @@ private:
                        zt::Tensor&);
     friend void raster_backward(const RenderContext&,
                                 const zt::Tensor&,
-                                RenderGradients&);
+                                RenderGradients&,
+                                bool,
+                                const zt::Tensor&);
 };
 
 // Runs the per-Gaussian preprocessing stage of the rasterizer on the cloud's
@@ -164,6 +170,8 @@ void render(const GaussianCloud& cloud,
 // until backward completes on the consuming stream.
 void raster_backward(const RenderContext& context,
                      const zt::Tensor& dL_dimage,
-                     RenderGradients& out_grads);
+                     RenderGradients& out_grads,
+                     bool collect_density = false,
+                     const zt::Tensor& maps = {});
 
 }  // namespace zsplat

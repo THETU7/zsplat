@@ -447,6 +447,43 @@ void append_splat(CloudSpec& spec,
     }
 }
 
+TEST(DensityStats, BlendWeightsAndGradientCancellation) {
+    CloudSpec spec;
+    for (int i = 0; i < 3; ++i) {
+        spec.means.insert(spec.means.end(), {0, 0, static_cast<float>(i + 1)});
+        spec.rotations.insert(spec.rotations.end(), {1, 0, 0, 0});
+        spec.log_scales.insert(spec.log_scales.end(), 3, 0);
+        spec.sh_dc.insert(spec.sh_dc.end(), 3, 0);
+    }
+    auto check = [&](int width, float logit) {
+        auto cloud = make_cloud(spec, {logit, logit, logit});
+        zsplat::RenderContext ctx;
+        zt::Tensor image;
+        zsplat::render(
+            cloud,
+            zsplat::PinholeCamera({width, 1, 1, 1, width * .5F, .5F}, {}),
+            {},
+            ctx,
+            image);
+        zsplat::RenderGradients plain, stats;
+        auto gradient = zt::ones_like(image);
+        zsplat::raster_backward(ctx, gradient, plain);
+        zsplat::raster_backward(ctx, gradient, stats, true);
+        EXPECT_FALSE(plain.density_stats.defined());
+        EXPECT_LT((plain.means2D - stats.means2D).abs().max().item<float>(),
+                  1e-6F);
+        return stats;
+    };
+    auto one = check(1, 0).density_stats;
+    EXPECT_NEAR(elem_f(one, 3), .5F, 1e-6);
+    EXPECT_NEAR(elem_f(one, 8), .25F, 1e-6);
+    EXPECT_NEAR(elem_f(one, 9), .25F, 1e-6);
+    EXPECT_EQ(elem_f(one, 7), 1);
+    EXPECT_EQ(elem_f(check(1, 20).density_stats, 12), 0);
+    auto two = check(2, 0);
+    EXPECT_GT(elem_f(two.density_stats, 0), 0);
+    EXPECT_NEAR(elem_f(two.means2D, 0), 0, 1e-6);
+}
 }  // namespace
 
 TEST(RasterRender, BinsVisibleGaussiansAndSortsByTileThenDepth) {

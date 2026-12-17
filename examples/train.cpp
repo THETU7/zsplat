@@ -75,6 +75,10 @@ void train_scene(const std::filesystem::path& scene_dir,
                  const std::string& checkpoint,
                  float mip_variance,
                  bool smooth_3d,
+                 std::string policy,
+                 bool abs_gradient,
+                 bool noise,
+                 int64_t cap,
                  std::optional<bool> stop_the_pop_binning) {
     zsplat::ColmapTrainingHooks hooks;
     hooks.step = [steps, i = uint64_t{0}](const zsplat::TrainingStep& result,
@@ -85,7 +89,10 @@ void train_scene(const std::filesystem::path& scene_dir,
                       << ", loss " << result.loss << ", gaussians "
                       << result.gaussians << ", cloned " << result.cloned
                       << ", split " << result.split << ", pruned "
-                      << result.pruned << '\n'
+                      << result.pruned << ", candidates " << result.candidates
+                      << ", exchanged " << result.exchanged << ", refilled "
+                      << result.refilled << ", appended " << result.appended
+                      << ", relocated " << result.relocated << '\n'
                       << std::flush;
         }
         ++i;
@@ -94,6 +101,10 @@ void train_scene(const std::filesystem::path& scene_dir,
         scene_dir, image_dir, output_dir, checkpoint, steps};
     config.mip_variance = mip_variance;
     config.smooth_3d = smooth_3d;
+    config.density_policy = policy;
+    config.abs_gradient = abs_gradient;
+    config.position_noise = noise;
+    config.max_gaussians = cap;
     config.stop_the_pop_binning = stop_the_pop_binning;
     const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();
@@ -117,10 +128,25 @@ int main(int argc, char** argv) {
             std::string checkpoint;
             float mip = 0;
             bool smooth = false;
+            std::string policy = "legacy";
+            bool abs_gradient = false;
+            bool noise = false;
+            int64_t cap = 1000000;
             std::optional<bool> balanced;
             for (int i = 6; i < argc; ++i) {
                 const std::string arg = argv[i];
-                if (arg == "--smooth-3d")
+                if (arg == "--density-policy" && i + 1 < argc)
+                    policy = argv[++i];
+                else if (arg == "--position-noise")
+                    noise = true;
+                else if (arg == "--max-gaussians" && i + 1 < argc) {
+                    auto limit = parse_steps(argv[++i]);
+                    if (limit > 2147483647)
+                        throw std::invalid_argument("invalid point limit");
+                    cap = static_cast<int64_t>(limit);
+                } else if (arg == "--abs-gradient")
+                    abs_gradient = true;
+                else if (arg == "--smooth-3d")
                     smooth = true;
                 else if (arg == "--stop-the-pop-binning")
                     balanced = true;
@@ -144,13 +170,20 @@ int main(int argc, char** argv) {
                         checkpoint,
                         mip,
                         smooth,
+                        policy,
+                        abs_gradient,
+                        noise,
+                        cap,
                         balanced);
             return 0;
         }
         std::cerr << "usage: zsplat_train synthetic [steps]\n"
                   << "       zsplat_train colmap <scene_dir> <image_dir> "
                      "<output_dir> <steps> [checkpoint] [--mip-variance "
-                     "pixels_squared] [--smooth-3d] [--stop-the-pop-binning | "
+                     "pixels_squared] [--smooth-3d] [--density-policy "
+                     "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
+                     "[--position-noise] [--max-gaussians N] [--abs-gradient] "
+                     "[--stop-the-pop-binning | "
                      "--no-stop-the-pop-binning]\n";
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

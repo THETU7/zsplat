@@ -74,6 +74,15 @@ QJsonObject training_status(const TrainingTask& task) {
         {"phase", phase},
         {"mip_variance", progress.mip_variance},
         {"smooth_3d", progress.smooth_3d},
+        {"density_policy", QString::fromStdString(progress.density_policy)},
+        {"abs_gradient", progress.abs_gradient},
+        {"position_noise", progress.position_noise},
+        {"candidates", static_cast<qint64>(progress.candidates)},
+        {"exchanged", static_cast<qint64>(progress.exchanged)},
+        {"refilled", static_cast<qint64>(progress.refilled)},
+        {"appended", static_cast<qint64>(progress.appended)},
+        {"relocated", static_cast<qint64>(progress.relocated)},
+        {"max_gaussians", static_cast<qint64>(progress.max_gaussians)},
         {"stop_the_pop_binning", progress.stop_the_pop_binning},
         {"stop_requested", task.stopping},
         {"can_stop", task.can_stop},
@@ -573,6 +582,20 @@ void ViewerWindow::register_tools(McpServer& server) {
           "New training only. Cull against pixel centers and share large tile "
           "ranges across a warp (default true)",
           false},
+         {"density_policy",
+          "string",
+          "New training: legacy (default), topk, weighted, error, edge, igs+, "
+          "mcmc, mrnf",
+          false},
+         {"position_noise", "boolean", "Jitter new map-policy pairs", false},
+         {"max_gaussians",
+          "integer",
+          "New training growth cap (default 1000000)",
+          false},
+         {"abs_gradient",
+          "boolean",
+          "New training: absolute pixel gradients",
+          false},
          {"smooth_3d",
           "boolean",
           "New training only. Smooth using training cameras (default false)",
@@ -595,6 +618,12 @@ void ViewerWindow::register_tools(McpServer& server) {
             if (args.contains("stop_the_pop_binning"))
                 config.stop_the_pop_binning =
                     args.value("stop_the_pop_binning").toBool();
+            if (args.contains("density_policy"))
+                config.density_policy = path("density_policy");
+            config.max_gaussians =
+                args.value("max_gaussians").toInteger(1000000);
+            config.position_noise = args.value("position_noise").toBool();
+            config.abs_gradient = args.value("abs_gradient").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();
             const auto id =
                 start_training(std::move(config),

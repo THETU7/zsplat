@@ -169,6 +169,11 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     };
     if (stopped()) return {};
     TrainingOptions settings;
+    settings.density_policy = parse_density_policy(config.density_policy);
+    validate_density(config);
+    settings.max_gaussians = config.max_gaussians;
+    settings.position_noise = config.position_noise;
+    settings.abs_gradient = config.abs_gradient;
     ZT_CHECK(config.checkpoint.empty() ||
                  (config.mip_variance == 0 && !config.smooth_3d &&
                   !config.stop_the_pop_binning.has_value()),

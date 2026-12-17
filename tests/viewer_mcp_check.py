@@ -89,9 +89,11 @@ def check_training(client, scene, images, output):
             "training.start", output_path=str(output / name), steps=steps, **args, **extra
         )["task_id"]
 
-    first = start("train", 40, mip_variance=0.1, smooth_3d=True)
+    first = start("train", 40, mip_variance=0.1, smooth_3d=True,
+                  density_policy="topk", abs_gradient=True)
     complete = wait_for_task(client, first, "complete")
     assert complete["stop_the_pop_binning"]
+    assert complete["density_policy"] == "topk" and complete["abs_gradient"]
     assert complete["smooth_3d"] and abs(complete["mip_variance"] - 0.1) < 1e-6
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 40
     for artifact in complete["artifacts"].values():
@@ -102,10 +104,15 @@ def check_training(client, scene, images, output):
     resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
     complete = wait_for_task(client, resumed, "complete")
     assert complete["stop_the_pop_binning"]
+    assert complete["density_policy"] == "topk" and complete["abs_gradient"]
     assert complete["smooth_3d"] and abs(complete["mip_variance"] - 0.1) < 1e-6
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 50
     assert client.call("training.get_status", task_id=first)["training_iteration"] == 40
 
+    mapped = start("mapped", 2, density_policy="mrnf", position_noise=True, max_gaussians=58000)
+    state = wait_for_task(client, mapped, "complete")
+    assert state["density_policy"] == "mrnf" and state["position_noise"]
+    assert state["max_gaussians"] == 58000 and state["exchanged"] == 0
     disabled = start("disabled", 1, stop_the_pop_binning=False)
     assert not wait_for_task(client, disabled, "complete")["stop_the_pop_binning"]
 

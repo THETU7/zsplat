@@ -23,6 +23,15 @@ enum class TrainingPhase {
 struct TrainingProgress {
     float mip_variance = 0;
     bool smooth_3d = false;
+    std::string density_policy = "legacy";
+    bool abs_gradient = false;
+    bool position_noise = false;
+    int64_t max_gaussians = 0;
+    int64_t candidates = 0;
+    int64_t exchanged = 0;
+    int64_t refilled = 0;
+    int64_t appended = 0;
+    int64_t relocated = 0;
     bool stop_the_pop_binning = false;
     TrainingPhase phase = TrainingPhase::Loading;
     uint64_t iteration = 0;

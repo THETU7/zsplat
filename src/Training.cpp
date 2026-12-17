@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "ztensor/zt/TensorFactories.h"
+
+#include "Density.h"
 #ifdef BUILD_CUDA_MODULE
 #include "RasterCUDA.h"
 #endif
@@ -53,6 +55,11 @@ void validate_options(const TrainingOptions& options) {
     for (const float channel : options.render.background) {
         ZT_CHECK(std::isfinite(channel), "background must be finite");
     }
+    ZT_CHECK(
+        options.density_policy <= DensityPolicy::Mrnf &&
+            (!options.position_noise || uses_maps(options.density_policy)) &&
+            !(options.abs_gradient && uses_maps(options.density_policy)),
+        "invalid density policy");
     ZT_CHECK(std::isfinite(options.render.scale_modifier) &&
                  options.render.scale_modifier > 0.0F,
              "render scale modifier must be finite and positive");
@@ -126,6 +133,8 @@ Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
         state_.second[i] = zt::zeros_like(state_.parameters[i]);
     }
     const auto tensor_options = initial.means().options();
+    if (uses_maps(options_.density_policy))
+        state_.window = zt::zeros({initial.size(), 6}, tensor_options);
     state_.gradient_sum = zt::zeros({initial.size()}, tensor_options);
     state_.observations = zt::zeros_like(state_.gradient_sum);
     state_.max_radius = zt::zeros_like(state_.gradient_sum);
@@ -215,7 +224,25 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const float loss_value = loss.item<float>();
     ZT_CHECK(std::isfinite(loss_value), "training loss is not finite");
     RenderGradients grads;
-    raster_backward(context, image_gradient, grads);
+    const bool collecting = options_.densify_interval &&
+                            next.iteration < options_.densify_until &&
+                            context.size > 0;
+    zt::Tensor maps;
+#ifdef BUILD_CUDA_MODULE
+    if (collecting && uses_maps(options_.density_policy)) {
+        maps = raster_cuda::density_maps(image, target.contiguous());
+    }
+#endif
+    raster_backward(context,
+                    image_gradient,
+                    grads,
+                    collecting && (options_.abs_gradient || maps.defined()),
+                    maps);
+#ifdef BUILD_CUDA_MODULE
+    if (maps.defined())
+        next.window = raster_cuda::accumulate(
+            next.window, grads.density_stats, grads.density_scores);
+#endif
 
     if (!options_.smoothing_views.empty() && active.size() > 0) {
         const auto ratio =
@@ -274,16 +301,20 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     }
 
     TrainingStep result{next.iteration, loss_value, context.size, 0, 0, 0};
-    if (context.size > 0 && options_.densify_interval != 0 &&
-        next.iteration < options_.densify_until) {
-        const auto dx = grads.means2D.slice(1, 0, 1).reshape({context.size}) *
-                        (0.5F * static_cast<float>(intrinsics.width));
-        const auto dy = grads.means2D.slice(1, 1, 2).reshape({context.size}) *
-                        (0.5F * static_cast<float>(intrinsics.height));
+    if (collecting) {
         const auto radius = context.radii.to(zt::kFloat);
-        const auto visible = radius.gt(0).to(zt::kFloat);
-        next.gradient_sum = next.gradient_sum + (dx * dx + dy * dy).sqrt();
-        next.observations = next.observations + visible;
+        if (!maps.defined()) {
+            const auto& screen =
+                options_.abs_gradient ? grads.density_stats : grads.means2D;
+            const auto dx = screen.slice(1, 0, 1).reshape({context.size}) *
+                            (0.5F * static_cast<float>(intrinsics.width));
+            const auto dy = screen.slice(1, 1, 2).reshape({context.size}) *
+                            (0.5F * static_cast<float>(intrinsics.height));
+
+            const auto visible = radius.gt(0).to(zt::kFloat);
+            next.gradient_sum = next.gradient_sum + (dx * dx + dy * dy).sqrt();
+            next.observations = next.observations + visible;
+        }
         next.max_radius = next.max_radius.maximum(radius);
         if (next.iteration >= options_.densify_from &&
             scheduled(next.iteration, options_.densify_interval)) {
@@ -303,121 +334,71 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     return result;
 }
 
-void Trainer::update_density(State& next, TrainingStep& result) const {
-    const auto opacity = next.parameters[kOpacity].sigmoid().cpu();
-    const auto scales = next.parameters[kLogScales].cpu();
-    const auto rotations = next.parameters[kRotations].cpu();
-    const auto gradient_sum = next.gradient_sum.cpu();
-    const auto observations = next.observations.cpu();
-    const auto max_radius = next.max_radius.cpu();
-    const auto* alpha = opacity.data_ptr<float>();
-    const auto* log_scale = scales.data_ptr<float>();
-    const auto* rotation = rotations.data_ptr<float>();
-    const auto* gradient = gradient_sum.data_ptr<float>();
-    const auto* count = observations.data_ptr<float>();
-    const auto* radius = max_radius.data_ptr<float>();
-    const auto n = next.parameters[kMeans].size(0);
-
-    struct Row {
-        int64_t source;
-        bool keep_moments = true;
-        float scale_delta = 0.0F;
-        std::array<float, 3> offset{};
-    };
-    std::vector<Row> rows;
-    rows.reserve(static_cast<std::size_t>(n));
-    for (int64_t i = 0; i < n; ++i) {
-        const bool too_large =
-            options_.max_screen_radius != 0 &&
-            radius[i] > static_cast<float>(options_.max_screen_radius);
-        if (alpha[i] < options_.min_opacity || too_large) {
-            ++result.pruned;
-        } else {
-            rows.push_back({i});
-        }
-    }
-
-    const auto survivors = rows.size();
-    const float clone_scale =
-        options_.scene_extent * options_.clone_scale_fraction;
-    for (std::size_t i = 0;
-         i < survivors &&
-         rows.size() < static_cast<std::size_t>(options_.max_gaussians);
-         ++i) {
-        const auto src = rows[i].source;
-        if (count[src] == 0.0F ||
-            gradient[src] / count[src] < options_.densify_grad_threshold) {
-            continue;
-        }
-        const auto* local = log_scale + 3 * src;
-        const auto axis = std::max_element(local, local + 3) - local;
-        const float scale = std::exp(local[axis]);
-        if (scale <= clone_scale) {
-            rows.push_back({src, false});
-            ++result.cloned;
-            continue;
-        }
-
-        // Replace a large Gaussian with two smaller children displaced along
-        // its longest world-space principal axis.
-        CameraPose pose;
-        std::copy_n(rotation + 4 * src, 4, pose.rotation_wxyz.begin());
-        const auto matrix = pose_rotation_matrix(pose);
-        Row first{src, false, -std::log(1.6F), {}};
-        Row second = first;
-        for (std::size_t dim = 0; dim < 3; ++dim) {
-            first.offset[dim] =
-                0.5F * scale * matrix[dim * 3 + static_cast<std::size_t>(axis)];
-            second.offset[dim] = -first.offset[dim];
-        }
-        rows[i] = first;
-        rows.push_back(second);
-        ++result.split;
-    }
-
-    const auto size = static_cast<int64_t>(rows.size());
-    const auto options = next.parameters[kMeans].options();
-    if (result.pruned != 0 || result.cloned != 0 || result.split != 0) {
-        auto ids = zt::empty({size}, zt::TensorOptions().dtype(zt::kLong));
-        auto retained =
-            zt::empty({size, 1}, zt::TensorOptions().dtype(zt::kBool));
-        auto offsets = zt::empty({size, 3});
-        auto shrink = zt::empty({size, 1});
-        for (int64_t i = 0; i < size; ++i) {
-            const auto& row = rows[static_cast<std::size_t>(i)];
-            ids.data_ptr<int64_t>()[i] = row.source;
-            retained.data_ptr<bool>()[i] = row.keep_moments;
-            shrink.data_ptr<float>()[i] = row.scale_delta;
-            std::copy(row.offset.begin(),
-                      row.offset.end(),
-                      offsets.data_ptr<float>() + 3 * i);
-        }
-        const auto index = ids.to(options.device());
-        const auto keep = retained.to(options.device());
-        for (std::size_t i = 0; i < next.parameters.size(); ++i) {
-            if (size == 0 || next.parameters[i].numel() == 0) {
-                const auto sizes = next.parameters[i].sizes();
-                std::vector<int64_t> shape(sizes.begin(), sizes.end());
+void apply_density_plan(const DensityPlan& plan,
+                        DensityParameters& parameters,
+                        DensityParameters& first,
+                        DensityParameters& second) {
+    if (plan.index.defined()) {
+        const auto size = plan.index.numel();
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            if (!size || !parameters[i].numel()) {
+                auto dims = parameters[i].sizes();
+                std::vector<int64_t> shape(dims.begin(), dims.end());
                 shape[0] = size;
-                next.parameters[i] = zt::empty(shape, options);
-                next.first[i] = zt::zeros_like(next.parameters[i]);
-                next.second[i] = zt::zeros_like(next.parameters[i]);
+                parameters[i] = zt::empty(shape, parameters[i].options());
+                first[i] = zt::zeros_like(parameters[i]);
+                second[i] = zt::zeros_like(parameters[i]);
                 continue;
             }
-            next.parameters[i] = next.parameters[i][index];
-            const auto mask = i == kShRest ? keep.unsqueeze(2) : keep;
-            auto first = next.first[i][index];
-            auto second = next.second[i][index];
-            next.first[i] =
-                zt::Tensor::where(mask, first, zt::zeros_like(first));
-            next.second[i] =
-                zt::Tensor::where(mask, second, zt::zeros_like(second));
+            parameters[i] = parameters[i][plan.index];
+            const auto mask = i == kShRest ? plan.keep.unsqueeze(2) : plan.keep;
+            for (auto* moment : {&first[i], &second[i]}) {
+                auto gathered = (*moment)[plan.index];
+                *moment =
+                    zt::Tensor::where(mask, gathered, zt::zeros_like(gathered));
+            }
         }
-        if (result.split != 0) {
-            next.parameters[kMeans] += offsets.to(options.device());
-            next.parameters[kLogScales] += shrink.to(options.device());
+        if (plan.logits.defined()) parameters[kOpacity] = plan.logits;
+        if (size && plan.offsets.defined()) parameters[kMeans] += plan.offsets;
+        if (size && plan.shrink.defined())
+            parameters[kLogScales] += plan.shrink;
+    }
+    if (plan.seeds[0].defined()) {
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            const auto& seed = plan.seeds[i];
+            parameters[i] = zt::cat({parameters[i], seed}, 0);
+            const auto zero = zt::zeros_like(seed);
+            first[i] = zt::cat({first[i], zero}, 0);
+            second[i] = zt::cat({second[i], zero}, 0);
         }
     }
+}
+
+void Trainer::update_density(State& next, TrainingStep& result) const {
+    const auto options = next.parameters[kMeans].options();
+    DensityPlan plan;
+#ifdef BUILD_CUDA_MODULE
+    if (uses_maps(options_.density_policy)) {
+        plan = raster_cuda::refine(options_,
+                                   next.window,
+                                   next.parameters[kOpacity],
+                                   next.parameters[kLogScales],
+                                   next.parameters[kRotations],
+                                   next.max_radius,
+                                   result);
+        next.window = plan.window;
+    } else
+        plan = raster_cuda::plan_density(options_,
+                                         next.parameters[kOpacity].sigmoid(),
+                                         next.parameters[kLogScales],
+                                         next.parameters[kRotations],
+                                         next.gradient_sum,
+                                         next.observations,
+                                         next.max_radius,
+                                         result);
+#endif
+    apply_density_plan(plan, next.parameters, next.first, next.second);
+    const auto size = next.parameters[kMeans].size(0);
     // Each density decision consumes the observation window.
     next.gradient_sum = zt::zeros({size}, options);
     next.observations = zt::zeros_like(next.gradient_sum);

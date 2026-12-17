@@ -183,3 +183,18 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 `training.start` 传入 `"stop_the_pop_binning": false`。加载完成后通过
 `training.get_status` 查询同名字段。续训从断点恢复，不能覆盖。
 该选项只影响 CUDA 训练的分箱工作，Vulkan 预览保留原有路径。
+
+## 致密化策略
+
+新训练对话框的 **Density policy** 和 **AbsGS** 分别对应 `training.start` 的
+`density_policy`（`legacy`、`topk`、`weighted`、`error`、`edge`、`igs+`、`mcmc`、`mrnf`，默认 `legacy`）与
+`abs_gradient`（默认 false）。例如指定 `"density_policy": "topk", "abs_gradient": true`。
+加载完成后用 `training.get_status` 查看同名字段和实际克隆、分裂、裁剪计数。
+续训省略这些选项，沿用断点设置。见[命令行与评分规则](../README.md#致密化策略)。
+
+**Growth cap** 对应 `max_gaussians`（默认 1000000），**Position noise** 对应
+`position_noise`（默认 false）。前三种策略可选 AbsGS，后五种可选位置噪声。
+例如向 `training.start` 额外传入 `{"density_policy":"mrnf","max_gaussians":58000}`。
+`training.get_status` 返回生效的配置、当前活跃数 `gaussians` 以及本任务累计的
+`candidates`、`pruned`、`exchanged`、`refilled`、`appended`、`relocated`。
+训练面板悬停在增密计数上可查看候选、交换、回填和追加量。

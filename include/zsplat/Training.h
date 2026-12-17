@@ -10,7 +10,21 @@
 
 namespace zsplat {
 
+enum class DensityPolicy : uint8_t {
+    Legacy,
+    TopK,
+    Weighted,
+    Error,
+    Edge,
+    Igs,
+    Mcmc,
+    Mrnf
+};
+inline bool uses_maps(DensityPolicy p) { return p >= DensityPolicy::Error; }
 struct TrainingOptions {
+    bool position_noise = false;
+    DensityPolicy density_policy = DensityPolicy::Legacy;
+    bool abs_gradient = false;
     RenderOptions render;
     float means_lr = 0.00016F;
     float log_scales_lr = 0.005F;
@@ -44,8 +58,10 @@ struct TrainingStep {
     float loss;
     int64_t gaussians;
     int64_t cloned;
-    int64_t split;  // replaced parents (two children each)
-    int64_t pruned;
+    int64_t split;   // replaced parents (two children each)
+    int64_t pruned;  // ordinary removals, excluding exchanges
+    int64_t candidates = 0, exchanged = 0, refilled = 0, appended = 0,
+            relocated = 0;
 };
 
 // Mean (1-weight)*L1 + weight*(1-SSIM)/2, with a zero-padded 11x11
@@ -94,6 +110,8 @@ private:
         Parameters parameters;
         Parameters first;
         Parameters second;
+        zt::Tensor
+            window;  // [N,6]: error, edge, weight, peak, views, age in windows
         zt::Tensor gradient_sum;
         zt::Tensor observations;
         zt::Tensor max_radius;

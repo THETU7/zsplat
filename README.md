@@ -75,6 +75,26 @@ CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新
 Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
 阶数、全部模型参数、Adam 动量和增密统计。
 
+### 致密化策略
+
+新训练通过 `--density-policy` 选择策略。梯度策略包括 `legacy`、`topk`、`weighted`。默认 `legacy` 按输入行顺序分配剩余名额。
+`topk` 优先选择平均梯度分数最高的候选，同分按行号。`weighted` 按正分数无放回采样，零权重不补位。三种模式都先裁剪再计算剩余预算，
+已有点数超过上限时停止增长。加 `--abs-gradient` 可在逐像素规约前取投影梯度分量的绝对值，
+只改变候选评分。
+
+另有五种实验策略。用 `error` 或 `edge` 单独测量误差或边缘，`igs+` 联合两者，
+`mcmc` 按不透明度重定位，`mrnf` 增加衰减和满额交换。这五种模式可加
+`--position-noise` 扰动新增点对，与 `--abs-gradient` 不兼容。所有策略都可用
+`--max-gaussians N` 指定增长上限，默认为 100 万。续训省略这些参数，使用断点设置。
+
+```sh
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/topk 600 --density-policy topk --abs-gradient
+```
+
+库调用使用 `TrainingOptions::density_policy` 和 `abs_gradient`。如需单独读取混合贡献，
+调用 `raster_backward(context, image_gradient, grads, true)`，从 `grads.density_stats` 读取
+每行的绝对梯度 x、y、参与像素数、混合权重和及峰值。详见[致密化路线图](docs/DENSIFICATION_ROADMAP.md)。
+
 ## 渲染与数据检查
 
 `zsplat_render_check` 从 COLMAP 稀疏点初始化高斯，并渲染指定图像。省略图像

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDebug>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -76,7 +77,7 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
     fields->addRow(tr("Displayed model iteration"), model_iteration_);
     fields->addRow(tr("Loss"), loss_);
     fields->addRow(tr("Gaussians"), gaussians_);
-    fields->addRow(tr("Cloned / split / pruned"), density_);
+    fields->addRow(tr("Cloned / split / pruned / relocated"), density_);
     layout->addLayout(fields);
     state_->setWordWrap(true);
     state_->setTextFormat(Qt::PlainText);
@@ -133,6 +134,20 @@ void TrainingPanel::configure() {
     auto* smooth = new QCheckBox(tr("Smooth using training cameras"), &dialog);
     smooth->setChecked(config_.smooth_3d);
     form->addRow(tr("3D smoothing"), smooth);
+    auto* policy = new QComboBox(&dialog);
+    for (auto name : policy_names) policy->addItem(QString::fromLatin1(name));
+    auto* noise = new QCheckBox(tr("Jitter new pairs"), &dialog);
+    noise->setChecked(config_.position_noise);
+    auto* cap = new QSpinBox(&dialog);
+    cap->setRange(1, 2147483647);
+    cap->setValue(static_cast<int>(config_.max_gaussians));
+    form->addRow(tr("Growth cap"), cap);
+    form->addRow(tr("Position noise"), noise);
+    policy->setCurrentText(QString::fromStdString(config_.density_policy));
+    form->addRow(tr("Density policy"), policy);
+    auto* abs_gradient = new QCheckBox(tr("Absolute pixel gradients"), &dialog);
+    abs_gradient->setChecked(config_.abs_gradient);
+    form->addRow(tr("AbsGS"), abs_gradient);
     auto* interval = new QSpinBox(&dialog);
     interval->setRange(1, 1000000000);
     interval->setValue(
@@ -146,12 +161,19 @@ void TrainingPanel::configure() {
         mip->setEnabled(checkpoint->text().trimmed().isEmpty());
         balanced->setEnabled(mip->isEnabled());
         smooth->setEnabled(mip->isEnabled());
+        policy->setEnabled(mip->isEnabled());
+        bool maps = uses_maps(
+            parse_density_policy(policy->currentText().toStdString()));
+        abs_gradient->setEnabled(mip->isEnabled() && !maps);
+        noise->setEnabled(mip->isEnabled() && maps);
+        cap->setEnabled(mip->isEnabled());
         start->setEnabled(!scene->text().trimmed().isEmpty() &&
                           !images->text().trimmed().isEmpty() &&
                           !output->text().trimmed().isEmpty());
     };
     for (auto* edit : {scene, images, output, checkpoint})
         connect(edit, &QLineEdit::textChanged, &dialog, validate);
+    connect(policy, &QComboBox::currentIndexChanged, &dialog, validate);
     validate();
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -169,6 +191,12 @@ void TrainingPanel::configure() {
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
                 config.smooth_3d = smooth->isChecked();
+                config.density_policy = policy->currentText().toStdString();
+                config.abs_gradient =
+                    abs_gradient->isEnabled() && abs_gradient->isChecked();
+                config.position_noise =
+                    noise->isEnabled() && noise->isChecked();
+                config.max_gaussians = cap->value();
             }
             launch(std::move(config), static_cast<uint64_t>(interval->value()));
         } catch (const std::exception& error) {
@@ -181,6 +209,7 @@ void TrainingPanel::configure() {
 QString TrainingPanel::launch(ColmapTrainingConfig config,
                               uint64_t publish_every) {
     if (active()) throw std::runtime_error("Training is already active");
+    validate_density(config);
     if (!std::isfinite(config.mip_variance) || config.mip_variance < 0 ||
         (!config.checkpoint.empty() &&
          (config.mip_variance != 0 || config.smooth_3d ||
@@ -294,10 +323,17 @@ void TrainingPanel::tick() {
         if (displayed) model_iteration_->setText(QString::number(*displayed));
         if (progress.loss) {
             loss_->setText(QString::number(*progress.loss, 'g', 5));
-            density_->setText(tr("%1 / %2 / %3")
+            density_->setText(tr("%1 / %2 / %3 / %4")
                                   .arg(progress.cloned)
                                   .arg(progress.split)
-                                  .arg(progress.pruned));
+                                  .arg(progress.pruned)
+                                  .arg(progress.relocated));
+            density_->setToolTip(
+                tr("Candidates %1, exchanged %2, refilled %3, appended %4")
+                    .arg(progress.candidates)
+                    .arg(progress.exchanged)
+                    .arg(progress.refilled)
+                    .arg(progress.appended));
         }
         switch (progress.phase) {
             case TrainingPhase::Loading:

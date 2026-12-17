@@ -19,6 +19,8 @@ constexpr std::array<char, 8> kMagicV3{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '3'};
 constexpr std::array<char, 8> kMagicV4{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '4'};
 constexpr std::array<char, 8> kMagicV5{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '5'};
 constexpr std::array<char, 8> kMagicV6{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '6'};
+constexpr std::array<char, 8> kMagicV7{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '7'};
+constexpr std::array<char, 8> kMagicV8{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '8'};
 constexpr uint8_t kWarpReduce = 4;
 constexpr uint8_t kSplitTiles = 8;
 constexpr uint8_t kStopThePopBinning = 16;
@@ -124,7 +126,12 @@ void Trainer::save_checkpoint(const std::string& path) const {
         (options_.render.split_backward_tiles ? kSplitTiles : 0) |
         (options_.render.stop_the_pop_binning ? kStopThePopBinning : 0);
     auto magic = kMagicV1;
-    if (mode & kStopThePopBinning) {
+    if (uses_maps(options_.density_policy))
+        magic = kMagicV8;
+    else if (options_.density_policy != DensityPolicy::Legacy ||
+             options_.abs_gradient)
+        magic = kMagicV7;
+    else if (mode & kStopThePopBinning) {
         magic = kMagicV6;
     } else if (options_.render.mip_variance > 0 ||
                !options_.smoothing_views.empty()) {
@@ -145,8 +152,16 @@ void Trainer::save_checkpoint(const std::string& path) const {
                   [&](const auto& value) { write_value(stream, value); });
     if (magic != kMagicV1) {
         write_value(stream, mode);
+        if (magic == kMagicV7 || magic == kMagicV8) {
+            write_value(stream, options_.density_policy);
+            write_value(stream, static_cast<uint8_t>(options_.abs_gradient));
+            if (magic == kMagicV8)
+                write_value(stream,
+                            static_cast<uint8_t>(options_.position_noise));
+        }
     }
-    if (magic == kMagicV5 || magic == kMagicV6) {
+    if (magic == kMagicV5 || magic == kMagicV6 || magic == kMagicV7 ||
+        magic == kMagicV8) {
         write_value(stream, options_.render.mip_variance);
         write_value(stream,
                     static_cast<uint64_t>(options_.smoothing_views.size()));
@@ -169,6 +184,7 @@ void Trainer::save_checkpoint(const std::string& path) const {
          {&state_.gradient_sum, &state_.observations, &state_.max_radius}) {
         write_tensor(stream, *stats);
     }
+    if (magic == kMagicV8) write_tensor(stream, state_.window);
     stream.close();
     ZT_CHECK(stream.good(), "could not write checkpoint {}", path);
     std::filesystem::rename(staging.path(), path);
@@ -184,7 +200,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
     ZT_CHECK(magic == kMagicV1 || magic == kMagicV2 || magic == kMagicV3 ||
-                 magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6,
+                 magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6 ||
+                 magic == kMagicV7 || magic == kMagicV8,
              "unsupported training checkpoint format");
     State state;
     int32_t max_degree = 0;
@@ -206,14 +223,31 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     uint8_t mode = 0;
     if (magic != kMagicV1) {
         read_value(stream, mode);
+        if (magic == kMagicV7 || magic == kMagicV8) {
+            read_value(stream, options.density_policy);
+            uint8_t abs = 0;
+            read_value(stream, abs);
+            ZT_CHECK(abs <= 1, "invalid gradient mode");
+            options.abs_gradient = abs != 0;
+            ZT_CHECK(uses_maps(options.density_policy) == (magic == kMagicV8),
+                     "invalid density checkpoint version");
+            if (magic == kMagicV8) {
+                uint8_t noise = 0;
+                read_value(stream, noise);
+                ZT_CHECK(noise <= 1, "invalid noise flag");
+                options.position_noise = noise != 0;
+            }
+        }
         uint8_t allowed = kTightTiles;
         if (magic != kMagicV2) {
             allowed |= kTwoStageSort;
         }
-        if (magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6) {
+        if (magic == kMagicV4 || magic == kMagicV5 || magic == kMagicV6 ||
+            magic == kMagicV7 || magic == kMagicV8) {
             allowed |= kWarpReduce | kSplitTiles;
         }
-        if (magic == kMagicV6) allowed |= kStopThePopBinning;
+        if (magic == kMagicV6 || magic == kMagicV7 || magic == kMagicV8)
+            allowed |= kStopThePopBinning;
         ZT_CHECK((mode & ~allowed) == 0,
                  "invalid raster mode in training checkpoint");
     }
@@ -224,7 +258,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     options.render.stop_the_pop_binning = (mode & kStopThePopBinning) != 0;
     options.render.split_backward_tiles = (mode & kSplitTiles) != 0;
 
-    if (magic == kMagicV5 || magic == kMagicV6) {
+    if (magic == kMagicV5 || magic == kMagicV6 || magic == kMagicV7 ||
+        magic == kMagicV8) {
         read_value(stream, options.render.mip_variance);
         uint64_t count = 0;
         read_value(stream, count);
@@ -254,7 +289,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
                                                       {rows, 1},
                                                       {rows, 3},
                                                       {rows, higher, 3}}};
-    const auto scalars = rows * (3 * (14 + 3 * higher) + 3);
+    const auto scalars =
+        rows * (3 * (14 + 3 * higher) + 3 + (magic == kMagicV8 ? 6 : 0));
     const auto bytes = scalars * static_cast<int64_t>(sizeof(float));
     ZT_CHECK(file_length - stream.tellg() == bytes,
              "invalid training checkpoint payload length");
@@ -270,6 +306,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     restored.gradient_sum = read_tensor(stream, {rows}, device);
     restored.observations = read_tensor(stream, {rows}, device);
     restored.max_radius = read_tensor(stream, {rows}, device);
+    if (magic == kMagicV8)
+        restored.window = read_tensor(stream, {rows, 6}, device);
     return trainer;
 }
 

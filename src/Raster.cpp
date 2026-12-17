@@ -151,7 +151,17 @@ void render(const GaussianCloud& cloud,
 
 void raster_backward(const RenderContext& context,
                      const zt::Tensor& dL_dimage,
-                     RenderGradients& out_grads) {
+                     RenderGradients& out_grads,
+                     bool collect_density,
+                     const zt::Tensor& maps) {
+    if (maps.defined())
+        ZT_CHECK(collect_density && maps.dim() == 3 && maps.size(0) == 2 &&
+                     maps.size(1) == context.camera.height &&
+                     maps.size(2) == context.camera.width &&
+                     maps.device() == dL_dimage.device() &&
+                     maps.scalar_type() == zt::kFloat && maps.is_contiguous(),
+                 "density maps require contiguous float32 [2,H,W] and density "
+                 "statistics");
     ZT_CHECK(context.raw_means_.defined(),
              "raster_backward requires a context from render");
     ZT_CHECK(dL_dimage.defined() && dL_dimage.scalar_type() == zt::kFloat &&
@@ -173,6 +183,8 @@ void raster_backward(const RenderContext& context,
     const auto options = zt::TensorOptions().dtype(zt::kFloat).device(device);
     const int64_t n = context.size;
     RenderGradients next;
+    if (maps.defined()) next.density_scores = zt::zeros({n, 2}, options);
+    if (collect_density) next.density_stats = zt::zeros({n, 5}, options);
     next.means = zt::zeros(context.raw_means_.sizes(), options);
     next.log_scales = zt::zeros(context.raw_log_scales_.sizes(), options);
     next.rotations = zt::zeros(context.raw_rotations_.sizes(), options);
@@ -187,11 +199,13 @@ void raster_backward(const RenderContext& context,
                                      context.raw_log_scales_,
                                      context.raw_rotations_,
                                      context.raw_sh_rest_,
+                                     maps,
                                      next);
     }
     out_grads = std::move(next);
 #else
     (void)out_grads;
+    (void)collect_density;
     ZT_CHECK(false,
              "zsplat was built without the CUDA module; rebuild with "
              "-DBUILD_CUDA_MODULE=ON");

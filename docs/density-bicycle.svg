@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 380" font-family="sans-serif" font-size="14" fill="#243444">
+<rect width="780" height="380" fill="white"/>
+<text x="30" y="30" font-size="18">Bicycle · holdout PSNR (dB) · 58k cap</text>
+<path d="M65 330H740" stroke="#dee4ea"/><text x="25" y="335">18</text>
+<path d="M65 267.5H740" stroke="#dee4ea"/><text x="25" y="272.5">18.5</text>
+<path d="M65 205H740" stroke="#dee4ea"/><text x="25" y="210">19</text>
+<path d="M65 142.5H740" stroke="#dee4ea"/><text x="25" y="147.5">19.5</text>
+<path d="M65 80H740" stroke="#dee4ea"/><text x="25" y="85">20</text>
+<text x="75" y="356" text-anchor="middle">500</text>
+<text x="205" y="356" text-anchor="middle">600</text>
+<text x="335" y="356" text-anchor="middle">700</text>
+<text x="465" y="356" text-anchor="middle">800</text>
+<text x="595" y="356" text-anchor="middle">900</text>
+<text x="725" y="356" text-anchor="middle">1000</text>
+<g stroke="#005fba" stroke-width="2.6" stroke-dasharray="none" fill="none"><polyline points="75,324.45 205,223.36 335,201.71 465,145.06 595,143.32 725,124.75"/><path d="M80 55h45"/></g><text x="135" y="60">topk</text>
+<g stroke="#b64307" stroke-width="2.6" stroke-dasharray="9 4" fill="none"><polyline points="75,257.55 205,181.59 335,200.51 465,146.43 595,149.08 725,121.65"/><path d="M245 55h45"/></g><text x="300" y="60">igs+</text>
+<g stroke="#098055" stroke-width="2.6" stroke-dasharray="4 5" fill="none"><polyline points="75,261.30 205,182.92 335,201.82 465,148.99 595,150.55 725,123.43"/><path d="M410 55h45"/></g><text x="465" y="60">mcmc</text>
+<g stroke="#7d42af" stroke-width="2.6" stroke-dasharray="2 6" fill="none"><polyline points="75,258.34 205,182.32 335,202.02 465,147.59 595,149.94 725,123.52"/><path d="M575 55h45"/></g><text x="630" y="60">mrnf</text>
+</svg>
