@@ -20,7 +20,27 @@ void apply_density_plan(const DensityPlan& plan,
 
 // One-based scheduled Refine. The last growth round targets the cap.
 int64_t igs_target(const TrainingOptions&, int64_t initial, uint64_t iteration);
+// A planner may consume pruned slots even when no new rows fit.
+struct AppendBudget {
+    int64_t rows = 2147483647;
+    const char* reason = "none";
+    int limit(TrainingStep& step, int births, int holes) const {
+        const int extra = births > holes ? births - holes : 0;
+        step.memory.requested = extra;
+        if (extra <= rows) return births;
+        step.memory.limit = reason;
+        return holes + static_cast<int>(rows);
+    }
+};
 namespace raster_cuda {
+int64_t free_bytes(const zt::Device&);
+void synchronize_refine(const zt::Device&);
+// Staged Adam outputs must be disjoint from the destination prefix.
+void write_density_rows(const DensityPlan&,
+                        size_t group,
+                        const zt::Tensor& source,
+                        zt::Tensor& destination,
+                        bool moment);
 zt::Tensor density_maps(const zt::Tensor& image,
                         const zt::Tensor& target,
                         const zt::Tensor& contrast = {});
@@ -50,7 +70,8 @@ DensityPlan refine(const TrainingOptions&,
                    TrainingStep&,
                    bool grow = true,
                    uint64_t first_cap = 0,
-                   int64_t initial_rows = -1);
+                   int64_t initial_rows = -1,
+                   AppendBudget budget = {});
 
 DensityPlan plan_density(const TrainingOptions& config,
                          const zt::Tensor& alpha,
@@ -60,6 +81,7 @@ DensityPlan plan_density(const TrainingOptions& config,
                          const zt::Tensor& observations,
                          const zt::Tensor& radius,
                          TrainingStep& result,
-                         bool grow = true);
+                         bool grow = true,
+                         AppendBudget budget = {});
 }  // namespace raster_cuda
 }  // namespace zsplat

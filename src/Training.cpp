@@ -1,6 +1,7 @@
 #include "zsplat/Training.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -328,6 +329,7 @@ Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
     state_.gradient_sum = zt::zeros({initial.size()}, tensor_options);
     state_.observations = zt::zeros_like(state_.gradient_sum);
     state_.max_radius = zt::zeros_like(state_.gradient_sum);
+    storage_ = state_;
     state_.active_sh_degree = options_.sh_interval == 0 ? max_sh_degree_ : 0;
 }
 
@@ -406,6 +408,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     ZT_CHECK(state_.iteration != std::numeric_limits<uint64_t>::max(),
              "training iteration overflow");
 
+    // state_, storage_ and the temporary returned by GetBlob own three
+    // references. Preserve outstanding snapshots and independent Trainer
+    // copies.
+    const bool detach = std::any_of(
+        state_.parameters.begin(), state_.parameters.end(), [](const auto& t) {
+            return t.numel() && t.GetBlob().use_count() > 3;
+        });
     State next = state_;
     ++next.iteration;
     const auto schedule =
@@ -592,7 +601,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         }
         next.max_radius = next.max_radius.maximum(radius);
         if (schedule.refine) {
-            update_density(next, result, schedule.grow);
+            update_density(next, result, schedule.grow, detach);
         }
     }
 #ifdef BUILD_CUDA_MODULE
@@ -613,6 +622,11 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         next.first[kOpacity] = zt::zeros_like(next.first[kOpacity]);
         next.second[kOpacity] = zt::zeros_like(next.second[kOpacity]);
     }
+    // Noise and opacity resets can replace staged buffers after Refine.
+    const bool refined = collecting && schedule.refine;
+    if (!refined || schedule.reset ||
+        (options_.multi_mcmc() && options_.position_noise))
+        commit_rows(next, capacity(), detach && !refined, nullptr);
     result.gaussians = next.parameters[kMeans].size(0);
     if (options_.exposure) exposures_[image_id] = exposure;
     state_ = std::move(next);
@@ -659,12 +673,112 @@ void apply_density_plan(const DensityPlan& plan,
     }
 }
 
+void Trainer::commit_rows(State& next,
+                          int64_t reserved,
+                          bool detach,
+                          const DensityPlan* plan) {
+    const auto rows = plan && plan->index.defined()
+                          ? plan->index.numel()
+                          : next.parameters[kMeans].size(0);
+    const bool replace = detach || reserved != capacity();
+    ZT_CHECK(rows <= reserved, "density plan exceeds reserved capacity");
+    RowBuffers replacement;
+    if (replace) replacement = storage_;
+    auto& buffers = replace ? replacement : storage_;
+    constexpr int stats = -1, history = -2;
+    auto store =
+        [&](zt::Tensor& full, zt::Tensor& value, int group, bool moment) {
+            if (!full.defined()) return;
+            if (replace) {
+                auto dims = full.sizes();
+                std::vector<int64_t> shape(dims.begin(), dims.end());
+                shape[0] = reserved;
+                full = zt::empty(shape, full.options());
+            }
+            bool gather = plan && plan->index.defined() && group >= 0;
+            bool reset = plan && group == stats;
+            const bool alias = full.GetBlob() == value.GetBlob();
+            if (!gather && !reset && alias) return;
+            auto prefix = full.slice(0, 0, rows);
+            if (prefix.numel()) {
+                if (reset)
+                    prefix.zero_();
+                else if (gather) {
+#ifdef BUILD_CUDA_MODULE
+                    // Frozen groups have no staged Adam output. Snapshot one
+                    // buffer at a time before arbitrary permutations or
+                    // fan-out.
+                    raster_cuda::write_density_rows(
+                        *plan,
+                        static_cast<size_t>(group),
+                        alias ? value.clone() : value,
+                        prefix,
+                        moment);
+#else
+                    (void)moment;
+#endif
+                } else
+                    prefix.copy_(value);
+            }
+            value = std::move(prefix);
+        };
+    for (size_t i = 0; i < next.parameters.size(); ++i) {
+        store(buffers.parameters[i],
+              next.parameters[i],
+              static_cast<int>(i),
+              false);
+        store(buffers.first[i], next.first[i], static_cast<int>(i), true);
+        store(buffers.second[i], next.second[i], static_cast<int>(i), true);
+    }
+    store(buffers.window, next.window, history, false);
+    store(buffers.gradient_sum, next.gradient_sum, stats, false);
+    store(buffers.observations, next.observations, stats, false);
+    store(buffers.max_radius, next.max_radius, stats, false);
+    if (replace) {
+        storage_ = std::move(replacement);
+        ++allocations_;
+    }
+}
+
 void Trainer::update_density(State& next,
                              TrainingStep& result,
-                             [[maybe_unused]] bool grow) const {
-    const auto options = next.parameters[kMeans].options();
+                             [[maybe_unused]] bool grow,
+                             bool detach) {
     DensityPlan plan;
+    auto reserved = capacity();
 #ifdef BUILD_CUDA_MODULE
+    const auto device = next.parameters[kMeans].device();
+    raster_cuda::synchronize_refine(device);
+    const auto start = std::chrono::steady_clock::now();
+    auto& memory = result.memory;
+    const int64_t n = next.parameters[kMeans].size(0);
+    const auto window =
+        uses_maps(options_.density_policy) ? options_.window_width() : 0;
+    memory.row_bytes =
+        4 * (3 * (14 + 3 * sh_rest_count(max_sh_degree_)) + 3 + window);
+    // Leave driver headroom. The staged Adam outputs, raster context and
+    // current storage are already charged against cudaMemGetInfo.
+    memory.available_bytes =
+        std::max<int64_t>(0, raster_cuda::free_bytes(device) - (64LL << 20));
+    AppendBudget budget;
+    budget.reason = "cuda";
+    if (refine_budget_ &&
+        refine_budget_ < static_cast<uint64_t>(memory.available_bytes)) {
+        memory.available_bytes = static_cast<int64_t>(refine_budget_);
+        budget.reason = "budget";
+    }
+    // Sort/scan workspace, scores, row plan, window and at most one
+    // frozen SH buffer. New rows need only the output side of the plan.
+    memory.temporary_bytes =
+        (8LL << 20) + n * (256 + 12 * sh_rest_count(max_sh_degree_));
+    constexpr int64_t output_bytes = 128;
+    auto remaining =
+        std::max<int64_t>(0, memory.available_bytes - memory.temporary_bytes);
+    auto reuse = detach ? 0 : std::min(reserved - n, remaining / output_bytes);
+    // On growth both generations coexist until the gather completes.
+    auto expand =
+        (remaining - n * memory.row_bytes) / (memory.row_bytes + output_bytes);
+    budget.rows = std::max(reuse, expand);
     if (uses_maps(options_.density_policy)) {
         plan = raster_cuda::refine(options_,
                                    next.window,
@@ -675,7 +789,8 @@ void Trainer::update_density(State& next,
                                    result,
                                    grow,
                                    next.first_cap,
-                                   next.initial_rows);
+                                   next.initial_rows,
+                                   budget);
         next.first_cap = plan.first_cap;
         next.window = plan.window;
     } else
@@ -687,14 +802,27 @@ void Trainer::update_density(State& next,
                                          next.observations,
                                          next.max_radius,
                                          result,
-                                         grow);
+                                         grow,
+                                         budget);
+
+    memory.temporary_bytes += result.appended * output_bytes;
+    if (detach) reserved = n;
+    if (n + result.appended > reserved) {
+        const auto chunk = std::max<int64_t>(256, reserved / 4);
+        reserved = std::min({options_.max_gaussians,
+                             n + expand,
+                             std::max(n + result.appended, reserved + chunk)});
+    }
 #endif
-    apply_density_plan(plan, next.parameters, next.first, next.second);
-    const auto size = next.parameters[kMeans].size(0);
-    // Each density decision consumes the observation window.
-    next.gradient_sum = zt::zeros({size}, options);
-    next.observations = zt::zeros_like(next.gradient_sum);
-    next.max_radius = zt::zeros_like(next.gradient_sum);
+    commit_rows(next, reserved, detach, &plan);
+#ifdef BUILD_CUDA_MODULE
+    raster_cuda::synchronize_refine(device);
+    memory.capacity = capacity();
+    memory.allocations = allocations_;
+    memory.milliseconds = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+#endif
 }
 
 }  // namespace zsplat

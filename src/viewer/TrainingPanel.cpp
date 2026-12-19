@@ -167,6 +167,11 @@ void TrainingPanel::configure() {
     cap->setSpecialValueText(tr("Preset default"));
     cap->setValue(static_cast<int>(config_.max_gaussians.value_or(0)));
     form->addRow(tr("Growth cap"), cap);
+    auto* memory = new QSpinBox(&dialog);
+    memory->setRange(0, 2147483647);
+    memory->setSpecialValueText(tr("Available GPU memory"));
+    memory->setValue(static_cast<int>(config_.refine_mib));
+    form->addRow(tr("Refine budget (MiB)"), memory);
     form->addRow(tr("Position noise"), noise);
     policy->setCurrentText(QString::fromStdString(config_.density_policy));
     form->addRow(tr("Density policy"), policy);
@@ -222,6 +227,7 @@ void TrainingPanel::configure() {
                 output->text().trimmed().toStdString(),
                 checkpoint->text().trimmed().toStdString(),
                 static_cast<uint64_t>(steps->value())};
+            config.refine_mib = memory->value();
             if (config.checkpoint.empty()) {
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
@@ -387,6 +393,15 @@ void TrainingPanel::tick() {
                                      .arg(progress.refilled)
                                      .arg(progress.appended)
                                      .arg(progress.retired));
+            if (progress.memory.row_bytes)
+                density_->setToolTip(
+                    density_->toolTip() +
+                    tr("\nLast Refine: appended %1 of %2, limit %3, capacity "
+                       "%4")
+                        .arg(progress.last_appended)
+                        .arg(progress.memory.requested)
+                        .arg(QString::fromLatin1(progress.memory.limit))
+                        .arg(progress.memory.capacity));
             if (progress.igs_target)
                 density_->setToolTip(
                     density_->toolTip() +

@@ -417,6 +417,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     if (uses_maps(options.density_policy))
         restored.window =
             read_tensor(stream, {rows, options.window_width()}, device);
+    trainer.storage_ = restored;
     return trainer;
 }
 

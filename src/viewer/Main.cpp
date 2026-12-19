@@ -102,6 +102,21 @@ QJsonObject training_status(const TrainingTask& task) {
         {"refilled", static_cast<qint64>(progress.refilled)},
         {"appended", static_cast<qint64>(progress.appended)},
         {"relocated", static_cast<qint64>(progress.relocated)},
+        {"refine_mib", static_cast<qint64>(progress.refine_mib)},
+        {"last_refine",
+         QJsonObject{
+             {"requested_append",
+              static_cast<qint64>(progress.memory.requested)},
+             {"appended", static_cast<qint64>(progress.last_appended)},
+             {"append_limit", QString::fromLatin1(progress.memory.limit)},
+             {"capacity", static_cast<qint64>(progress.memory.capacity)},
+             {"allocations", iteration_value(progress.memory.allocations)},
+             {"row_bytes", static_cast<qint64>(progress.memory.row_bytes)},
+             {"temporary_bytes",
+              static_cast<qint64>(progress.memory.temporary_bytes)},
+             {"available_bytes",
+              static_cast<qint64>(progress.memory.available_bytes)},
+             {"refine_ms", progress.memory.milliseconds}}},
         {"max_gaussians", static_cast<qint64>(progress.max_gaussians)},
         {"stop_the_pop_binning", progress.stop_the_pop_binning},
         {"stop_requested", task.stopping},
@@ -644,6 +659,11 @@ void ViewerWindow::register_tools(McpServer& server) {
           "Continuous covariance noise (MCMC preset, default on) or jitter new "
           "map-policy pairs (default off)",
           false},
+         {"refine_mib",
+          "integer",
+          "Additional Refine memory budget in MiB, including on resume (0 uses "
+          "available GPU memory)",
+          false},
          {"max_gaussians",
           "integer",
           "New training growth cap (preset default)",
@@ -683,6 +703,7 @@ void ViewerWindow::register_tools(McpServer& server) {
                     throw std::invalid_argument("total_steps must be positive");
                 config.total_steps = static_cast<uint64_t>(total);
             }
+            config.refine_mib = args.value("refine_mib").toInteger(0);
             if (args.contains("max_gaussians"))
                 config.max_gaussians = args.value("max_gaussians").toInteger();
             config.losses = path("losses");

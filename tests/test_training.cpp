@@ -10,6 +10,7 @@
 #include "../src/ColmapTraining.h"
 #include "../src/Density.h"
 #include "../src/TrainingLoss.h"
+#include "zsplat/Ply.h"
 #include "zsplat/Training.h"
 
 #include <gtest/gtest.h>
@@ -705,6 +706,152 @@ TEST_F(TrainingTest, IgsRecoveryProtectsOnlyFirstRefineAfterReset) {
     auto shortfall = run(14500, true);
     EXPECT_EQ(shortfall.igs_target, 100);
     EXPECT_EQ(shortfall.split, 2);
+}
+
+TEST_F(TrainingTest, ReservedRowsMatchGatherForEveryAdamBuffer) {
+    const zt::Device cuda(zt::kCUDA);
+    auto cloud = test_cloud(cuda, 3);
+    auto opt = cloud.means().options();
+    zsplat::DensityParameters original{cloud.means(),
+                                       cloud.log_scales(),
+                                       cloud.rotations(),
+                                       cloud.opacity_logits(),
+                                       cloud.sh_dc(),
+                                       cloud.sh_rest()};
+    auto params = original, first = original, second = original;
+    for (auto& t : first) t = t + 1.F;
+    for (auto& t : second) t = t - 2.F;
+    auto m = first, v = second;
+    zsplat::DensityPlan plan;
+    plan.index = zt::zeros({4}, opt.dtype(zt::kLong));
+    plan.index[0].fill_(2);
+    plan.index[2].fill_(1);
+    plan.keep = zt::zeros({4, 1}, opt.dtype(zt::kBool));
+    plan.keep.slice(0, 0, 2).fill_(true);
+    plan.logits = zt::full({4, 1}, .7F, opt);
+    plan.offsets = zt::full({4, 3}, .25F, opt);
+    plan.shrink = zt::full({4, 1}, -.5F, opt);
+    zsplat::apply_density_plan(plan, params, first, second);
+    for (size_t i = 0; i < 6; ++i) {
+        auto check = [&](const zt::Tensor& src,
+                         const zt::Tensor& expected,
+                         bool moment) {
+            auto dest = zt::empty_like(expected);
+            zsplat::raster_cuda::write_density_rows(plan, i, src, dest, moment);
+            EXPECT_EQ((dest - expected).abs().max().item<float>(), 0);
+        };
+        check(original[i], params[i], false);
+        check(m[i], first[i], true);
+        check(v[i], second[i], true);
+    }
+}
+
+TEST_F(TrainingTest, FullExchangesReuseStorageAndPreserveSnapshots) {
+    const zt::Device cuda(zt::kCUDA);
+    auto cloud = test_cloud(cuda, 1);
+    auto logits = cloud.opacity_logits();
+    logits.fill_(0.F);
+    zsplat::TrainingOptions o;
+    o.density_policy = zsplat::DensityPolicy::Mrnf;
+    o.densify_from = o.densify_interval = 1;
+    o.max_gaussians = 3;
+    o.clone_scale_fraction = 1;
+    o.dssim_weight = 0;
+    o.rotations_lr = 0;
+    zsplat::Trainer trainer(cloud, o);
+    const zsplat::PinholeCamera camera({8, 8, 8, 8, 4, 4}, {});
+    auto target = zt::ones({3, 8, 8}, logits.options());
+    auto address = trainer.cloud().means().data_ptr();
+    auto sh = trainer.cloud().sh_rest().data_ptr();
+    int64_t exchanges = 0;
+    for (int i = 0; i < 12; ++i) {
+        auto step = trainer.step(camera, target);
+        exchanges += step.exchanged;
+        EXPECT_EQ(step.gaussians, 3);
+        EXPECT_EQ(step.memory.allocations, 1u);
+        EXPECT_EQ(address, trainer.cloud().means().data_ptr());
+        EXPECT_EQ(sh, trainer.cloud().sh_rest().data_ptr());
+    }
+    EXPECT_GT(exchanges, 1);
+    auto held = trainer.cloud();
+    auto before = held.means().clone();
+    trainer.step(camera, target);
+    EXPECT_NE(address, trainer.cloud().means().data_ptr());
+    EXPECT_EQ((before - held.means()).abs().max().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, BudgetAllowsPartialGrowthAndKeepsMcmcRelocation) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({8, 8, 8, 8, 4, 4}, {});
+    auto target = zt::ones({3, 8, 8}, zt::TensorOptions().device(cuda));
+    auto cloud = test_cloud(cuda, 0);
+    auto mcmc = training_preset(Preset::Mcmc, 1, 30, 12);
+    mcmc.densify_from = mcmc.densify_interval = 1;
+    zsplat::Trainer relocate(cloud, mcmc);
+    relocate.set_refine_budget(1);
+    auto limited = relocate.step(camera, target);
+    EXPECT_EQ(limited.relocated, 1);
+    EXPECT_EQ(limited.memory.requested, 1);
+    EXPECT_EQ(limited.appended, 0);
+    EXPECT_EQ(limited.gaussians, 3);
+
+    auto logits = cloud.opacity_logits();
+    logits.fill_(1.F);
+    zsplat::TrainingOptions o;
+    o.densify_from = o.densify_interval = 1;
+    o.densify_grad_threshold = 0;
+    zsplat::Trainer t(cloud, o);
+    // Base workspace, four new degree-zero rows, and one plan output.
+    t.set_refine_budget((8U << 20) + 3 * 256 + 4 * 180 + 128);
+    auto partial = t.step(camera, target);
+    EXPECT_EQ(partial.memory.requested, 3);
+    EXPECT_EQ(partial.appended, 1);
+    EXPECT_STREQ(partial.memory.limit, "budget");
+    EXPECT_EQ(partial.gaussians, 4);
+    EXPECT_EQ(t.capacity(), 4);
+    EXPECT_EQ(partial.memory.temporary_bytes +
+                  t.capacity() * partial.memory.row_bytes,
+              partial.memory.available_bytes);
+}
+
+TEST_F(TrainingTest, LowBudgetRefillsThenResumesWithOnlyActiveRows) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    auto target = zt::full({3, 1, 1}, .7F, zt::TensorOptions().device(cuda));
+    auto o = training_preset(Preset::Igs, 1, 30, 12);
+    o.densify_from = o.densify_interval = 1;
+    o.grow_until = o.densify_until = 10;
+    o.opacity_reset_interval = 0;
+    zsplat::Trainer t(test_cloud(cuda, 1), o);
+    t.set_refine_budget(1);
+    auto limited = t.step(camera, target);
+    EXPECT_EQ(limited.refilled, 1);
+    EXPECT_EQ(limited.appended, 0);
+    EXPECT_EQ(limited.memory.requested, 1);
+    EXPECT_STREQ(limited.memory.limit, "budget");
+    EXPECT_EQ(limited.memory.row_bytes, 296);
+    t.save_checkpoint(path_.string());
+    auto resumed = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    auto grown = resumed.step(camera, target);
+    EXPECT_GT(grown.appended, 0);
+    EXPECT_GT(resumed.capacity(), grown.gaussians);
+    EXPECT_EQ(resumed.active_cloud().size(), grown.gaussians);
+    zsplat::save_gaussian_ply(path_.string(), resumed.cloud());
+    EXPECT_EQ(zsplat::load_gaussian_ply(path_.string()).size(),
+              grown.gaussians);
+    resumed.save_checkpoint(path_.string());
+    auto packed = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    EXPECT_EQ(packed.capacity(), grown.gaussians);
+    auto next = resumed.step(camera, target);
+    auto same = packed.step(camera, target);
+    EXPECT_EQ(next.gaussians, same.gaussians);
+    EXPECT_FLOAT_EQ(next.loss, same.loss);
+    EXPECT_EQ(next.memory.allocations, grown.memory.allocations);
+    EXPECT_EQ((packed.cloud().means() - resumed.cloud().means())
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0);
 }
 
 TEST_F(TrainingTest, IgsResumesBudgetAndMomentsAcrossResets) {

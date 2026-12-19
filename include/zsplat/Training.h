@@ -125,6 +125,16 @@ struct TrainingSchedule {
 TrainingSchedule training_schedule(const TrainingOptions&,
                                    uint64_t iteration,
                                    int max_sh_degree);
+// Per-Refine diagnostics. Counts refer to net appends after hole reuse.
+struct RefineMemory {
+    int64_t requested = 0, capacity = 0, row_bytes = 0;
+    int64_t available_bytes = 0, temporary_bytes = 0;
+    // Persistent storage generations, including initialization.
+    uint64_t allocations = 0;
+    double milliseconds = 0;
+    const char* limit = "none";
+};
+
 struct TrainingStep {
     uint64_t iteration;
     float loss;
@@ -138,6 +148,7 @@ struct TrainingStep {
     // IGS+ target for this Refine (zero otherwise), and fallback draws.
     int64_t igs_target = 0, edge_fallback = 0, uniform_fallback = 0;
     bool igs_recovery = false;
+    RefineMemory memory{};
     float photometric = 0, exposure_gain = 1, scale_weight = 0;
     LossWeights
         losses{};  // Weighted contributions (scale_decay is metadata only).
@@ -161,8 +172,10 @@ public:
                      TrainingOptions options = {});
 
     // Snapshots share storage with the trainer. Treat their tensors as
-    // read-only. cloud() retains all coefficients for PLY export. With
-    // smoothing, scale and opacity are freshly allocated, fused values.
+    // read-only. Holding a snapshot across step() forces a fresh set of
+    // buffers so the snapshot remains valid. cloud() retains all coefficients
+    // for PLY export. With smoothing, scale and opacity are freshly allocated,
+    // fused values.
     GaussianCloud cloud() const;
     GaussianCloud active_cloud() const;
     const TrainingOptions& options() const { return options_; }
@@ -182,6 +195,12 @@ public:
                       int64_t image_id = -1);
     float exposure_gain(int64_t image_id) const;
 
+    // Runtime ceiling on additional Refine memory. Zero uses device headroom.
+    // Reapply after loading a checkpoint.
+    void set_refine_budget(uint64_t bytes) { refine_budget_ = bytes; }
+    int64_t capacity() const { return storage_.parameters[0].size(0); }
+    uint64_t storage_allocations() const { return allocations_; }
+
     // Versioned binary snapshot (native byte order), including the options,
     // iteration, SH degree, parameters, Adam moments and density statistics.
     // Save replaces the destination after the complete snapshot is written.
@@ -191,7 +210,7 @@ public:
 
 private:
     using Parameters = std::array<zt::Tensor, 6>;
-    struct State {
+    struct RowBuffers {
         Parameters parameters;
         Parameters first;
         Parameters second;
@@ -199,19 +218,28 @@ private:
         // adds historical weight/views, error views, renders and max share.
         // Scheduled IGS+ stores peak error and accumulated normalized edge.
         zt::Tensor window;
-        // Fixed origin of the IGS+ budget curve across checkpoints.
-        int64_t initial_rows = 0;
-        uint64_t first_cap = 0;
         zt::Tensor gradient_sum;
         zt::Tensor observations;
         zt::Tensor max_radius;
+    };
+    struct State : RowBuffers {
+        // Fixed origin of the IGS+ budget curve across checkpoints.
+        int64_t initial_rows = 0;
+        uint64_t first_cap = 0;
         uint64_t iteration = 0;
         int active_sh_degree = 0;
     };
 
     Trainer(TrainingOptions options, int max_sh_degree, State state);
     GaussianCloud cloud_for(const State& state, int degree) const;
-    void update_density(State& next, TrainingStep& result, bool grow) const;
+    void update_density(State& next,
+                        TrainingStep& result,
+                        bool grow,
+                        bool detach);
+    void commit_rows(State& next,
+                     int64_t capacity,
+                     bool detach,
+                     const struct DensityPlan* plan);
 
     struct Exposure {
         uint64_t updates = 0;
@@ -221,7 +249,9 @@ private:
     std::map<int64_t, Exposure> exposures_;
     TrainingOptions options_;
     int max_sh_degree_;
-    State state_;
+    State state_;         // Active prefix only, including checkpoint payload.
+    RowBuffers storage_;  // Full row buffers, including free tail.
+    uint64_t allocations_ = 1, refine_budget_ = 0;
 };
 
 }  // namespace zsplat

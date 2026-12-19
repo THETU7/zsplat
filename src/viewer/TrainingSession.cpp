@@ -85,6 +85,7 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                     static_cast<size_t>(trainer.options().mcmc_sampling));
                 progress_.position_noise = trainer.options().position_noise;
                 progress_.training_views = trainer.options().training_views;
+                progress_.refine_mib = config.refine_mib;
                 progress_.max_gaussians = trainer.options().max_gaussians;
                 const auto& settings = trainer.options();
                 progress_.weights = settings;
@@ -137,6 +138,10 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.exchanged += step.exchanged;
                 progress_.refilled += step.refilled;
                 progress_.appended += step.appended;
+                if (step.memory.row_bytes) {
+                    progress_.memory = step.memory;
+                    progress_.last_appended = step.appended;
+                }
                 progress_.relocated += step.relocated;
             }
             if (step.iteration < target && !hooks.stop_requested() &&

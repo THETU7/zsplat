@@ -217,6 +217,14 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 加载完成后用 `training.get_status` 查看同名字段和实际克隆、分裂、裁剪计数。
 续训省略这些选项，沿用断点设置。见[命令行与评分规则](../README.md#致密化策略)。
 
+**Refine budget (MiB)** 对应 `training.start` 的 `refine_mib`，整数范围 0 至 2147483647。
+省略或设为 0 时按设备空闲显存估算。新建和续训都可传入，例如 `{"refine_mib":128}`。
+该值仅影响本次任务的追加决策，见[预算说明](../README.md#refine-显存预算)。
+在致密化计数上悬停可查看最近一轮的追加请求、实际数、限制原因和容量。
+`training.get_status` 返回 `refine_mib` 和 `last_refine`。后者含 `requested_append`、`appended`、
+`append_limit`、`capacity`、`allocations`、`row_bytes`、`temporary_bytes`、`available_bytes` 和
+`refine_ms`。尚未调整时 `row_bytes` 为零。顶层 `appended` 仍为任务累计值。
+
 **Growth cap** 对应 `max_gaussians`（默认跟随预设），**Position noise** 对应
 `position_noise`（跟随预设，MCMC 默认开启，其他默认关闭）。前三种策略可选 AbsGS，后五种可选位置噪声。
 例如向 `training.start` 额外传入 `{"density_policy":"mrnf","max_gaussians":58000}`。

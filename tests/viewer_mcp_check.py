@@ -114,6 +114,15 @@ def check_training(client, scene, images, output):
     assert state["density_policy"] == "mrnf" and state["position_noise"]
     assert state["max_gaussians"] == 58000 and state["exchanged"] == 0
     assert state["training_views"] == state["retired"] == 0
+    client.call("training.start", **args, output_path=str(output / "bad-memory"),
+                refine_mib=-1, error="invalid_argument")
+    limited = start("limited", 1, preset="igs+", total_steps=8, max_gaussians=58000,
+                    refine_mib=1)
+    state = wait_for_task(client, limited, "complete")
+    last = state["last_refine"]
+    assert state["refine_mib"] == 1 and last["append_limit"] == "budget"
+    assert last["requested_append"] > last["appended"] == 0
+    assert last["capacity"] >= state["gaussians"] and last["row_bytes"] == 728
     igs = start("igs", 2, preset="igs+", total_steps=8, max_gaussians=58000)
     state = wait_for_task(client, igs, "complete")
     assert state["igs_budget"] and state["preset"] == state["density_policy"] == "igs+"

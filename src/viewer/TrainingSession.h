@@ -39,6 +39,8 @@ struct TrainingProgress {
     int64_t exchanged = 0;
     int64_t refilled = 0;
     int64_t appended = 0;
+    int64_t refine_mib = 0, last_appended = 0;
+    RefineMemory memory{};
     int64_t relocated = 0;
     bool stop_the_pop_binning = false;
     TrainingPhase phase = TrainingPhase::Loading;

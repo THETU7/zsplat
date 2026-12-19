@@ -98,7 +98,7 @@ Adam 动量，新行从零动量开始。断点包含训练设置、采样种子
 
 截止步不包含在对应阶段中。新预设按总步数相对 30000 的比例缩放事件时间和间隔，
 正数四舍五入后至少为 1。调整发生在间隔的整数倍。新计划超过剩余步数会报错。
-续训只传断点和本次追加量。V9 保存已解析的调度。新 MRNF 预设使用 V10 保存跨窗口贡献和容量历史，旧断点保留原行为。
+续训传断点和本次追加量，可另设本次显存预算。V9 保存已解析的调度。新 MRNF 预设使用 V10 保存跨窗口贡献和容量历史，旧断点保留原行为。
 
 `--preset mrnf` 启用结构误差评分、持续位置扰动和接近满额时的贡献淘汰与交换。
 单独传 `--density-policy mrnf` 保留旧版评分和满额交换。日志中 `retired` 已计入 `pruned`。
@@ -171,6 +171,26 @@ C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别�
 库调用使用 `TrainingOptions::density_policy` 和 `abs_gradient`。如需单独读取混合贡献，
 调用 `raster_backward(context, image_gradient, grads, true)`，从 `grads.density_stats` 读取
 每行的绝对梯度 x、y、参与像素数、混合权重和及峰值。详见[致密化路线图](docs/DENSIFICATION_ROADMAP.md)。
+
+### Refine 显存预算
+
+训练器在 GPU 上预留行空间。渲染、训练、PLY 和断点只读取活跃行。默认按当前设备空闲显存扣除 64 MiB 余量，
+再估算本轮排序、行映射和扩容的开销。用 `--refine-mib N` 进一步限制允许追加点的预算，单位为 MiB。
+省略或传 0 使用自动预算。新训练和续训均可指定，断点只保留原有点数上限和训练计划。C++ 用
+`Trainer::set_refine_budget(bytes)` 设置字节数。
+
+```sh
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/limited 100 \
+    --preset igs+ --total-steps 600 --max-gaussians 58000 --refine-mib 1
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/limited 500 \
+    build-cuda/limited/training.ckpt
+```
+
+每轮日志的 `requested_append` 为应用点数上限并扣除回填后的追加请求，`appended` 为实际追加。
+`append_limit` 为 `none`、`budget`（手动预算）或 `cuda`（设备余量）。
+`capacity` 包含空闲行，`allocations` 计持久缓冲区整组分配次数，含初始化。
+预算不足时仍可裁剪、回填和优化已有点。预算只控制追加决策，无法限制整个进程的显存峰值。
+基础训练、调整工作区和其他进程仍需足够显存。详见[估算与实测](docs/DENSIFICATION_ROADMAP.md#2f--gpu-存储与显存预算)。
 
 ## 渲染与数据检查
 

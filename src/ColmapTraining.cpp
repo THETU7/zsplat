@@ -198,6 +198,7 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         !trainer.options().total_steps ||
             config.steps <= trainer.options().total_steps - trainer.iteration(),
         "requested steps exceed remaining training plan");
+    trainer.set_refine_budget(static_cast<uint64_t>(config.refine_mib) << 20);
     if (hooks.ready) hooks.ready(views, scene.points.xyz, trainer);
 
     std::filesystem::create_directories(config.output);

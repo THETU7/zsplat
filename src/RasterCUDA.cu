@@ -1834,6 +1834,65 @@ __global__ void populate(int n,
         rows.offsets[3 * child + j] = -delta;
     }
 }
+int64_t free_bytes(const zt::Device& device) {
+    const zt::CUDAScopedDevice guard(device);
+    size_t available, total;
+    ZT_CUDA_CHECK(cudaMemGetInfo(&available, &total));
+    return static_cast<int64_t>(available);
+}
+void synchronize_refine(const zt::Device& device) {
+    const zt::CUDAScopedDevice guard(device);
+    ZT_CUDA_CHECK(cudaStreamSynchronize(zt::cuda::GetStream()));
+}
+
+// Gather a parameter or Adam buffer directly into its reserved active prefix.
+// Each lane writes one scalar. Scale deltas can be isotropic or per axis.
+__global__ void gather_density(int64_t count,
+                               int width,
+                               const int64_t* index,
+                               const bool* keep,
+                               const float* delta,
+                               bool isotropic,
+                               const float* source,
+                               float* dest) {
+    int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    auto row = i / width;
+    float value =
+        keep && !keep[row] ? 0.F : source[index[row] * width + i % width];
+    if (delta) value += delta[isotropic ? row : i];
+    dest[i] = value;
+}
+
+void write_density_rows(const DensityPlan& plan,
+                        size_t group,
+                        const zt::Tensor& source,
+                        zt::Tensor& destination,
+                        bool moment) {
+    if (!destination.numel()) return;
+    if (!moment && group == 3 && plan.logits.defined()) {
+        destination.copy_(plan.logits);
+        return;
+    }
+    const zt::CUDAScopedDevice guard(source.device());
+    const auto& delta = group == 0 ? plan.offsets : plan.shrink;
+    bool adjust = !moment && group < 2 && delta.defined();
+    auto count = destination.numel();
+    gather_density<<<(count + kBlockSize - 1) / kBlockSize,
+                     kBlockSize,
+                     0,
+                     zt::cuda::GetStream()>>>(
+        count,
+        int(count / plan.index.numel()),
+        plan.index.data_ptr<int64_t>(),
+        moment ? plan.keep.data_ptr<bool>() : nullptr,
+        adjust ? delta.data_ptr<float>() : nullptr,
+        adjust && delta.size(1) == 1,
+        source.data_ptr<float>(),
+        destination.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("write density rows");
+}
+
 DensityPlan plan_density(const TrainingOptions& config,
                          const zt::Tensor& alpha,
                          const zt::Tensor& scales,
@@ -1842,7 +1901,8 @@ DensityPlan plan_density(const TrainingOptions& config,
                          const zt::Tensor& observations,
                          const zt::Tensor& radius,
                          TrainingStep& result,
-                         bool grow) {
+                         bool grow,
+                         AppendBudget budget) {
     const zt::CUDAScopedDevice guard(alpha.device());
     const auto stream = zt::cuda::GetStream();
     const int n = static_cast<int>(alpha.numel());
@@ -1882,19 +1942,25 @@ DensityPlan plan_density(const TrainingOptions& config,
                       n,
                       64,
                       stream);
+    auto survivors = live[n - 1].item<int64_t>();
+    result.candidates = candidates.item<int>();
+    result.pruned = n - survivors;
+    int requested =
+        grow ? int(std::min(
+                   result.candidates,
+                   std::max<int64_t>(0, config.max_gaussians - survivors)))
+             : 0;
+    int allowed = budget.limit(result, requested, int(result.pruned));
     choose<<<blocks_for(n), kBlockSize, 0, stream>>>(
         n,
-        grow ? static_cast<int>(config.max_gaussians) : 0,
+        int(survivors) + allowed,
         live.data_ptr<int64_t>(),
         order.data_ptr<int>(),
         sorted.data_ptr<double>(),
         selected.data_ptr<int64_t>());
     ZT_CUDA_GET_LAST_ERROR("choose");
     selected = selected.cumsum(0);
-    auto survivors = live[n - 1].item<int64_t>();
     auto growth = selected[n - 1].item<int64_t>();
-    result.candidates = candidates.item<int>();
-    result.pruned = n - survivors;
     result.refilled = std::min(result.pruned, growth);
     result.appended = growth - result.refilled;
     auto size = survivors + growth;
@@ -2312,7 +2378,8 @@ DensityPlan refine_mcmc(const TrainingOptions& config,
                         Inputs in,
                         const zt::Tensor& logits,
                         TrainingStep& step,
-                        bool grow) {
+                        bool grow,
+                        AppendBudget budget) {
     auto opt = logits.options();
     auto stream = zt::cuda::GetStream();
     int n = int(logits.numel());
@@ -2334,6 +2401,7 @@ DensityPlan refine_mcmc(const TrainingOptions& config,
                         std::max(0, int(config.max_gaussians) - n))
              : 0;
     if (removed == n) extra = 0;
+    extra = budget.limit(step, extra, 0);
     int size = n + extra;
     plan.window = zt::zeros({size, in.stride}, opt);
     if (removed == n || (!extra && !removed)) return plan;
@@ -2596,7 +2664,8 @@ DensityPlan refine(const TrainingOptions& config,
                    TrainingStep& step,
                    bool grow,
                    uint64_t first_cap,
-                   int64_t initial_rows) {
+                   int64_t initial_rows,
+                   AppendBudget budget) {
     const zt::CUDAScopedDevice guard(logits.device());
     auto stream = zt::cuda::GetStream();
     auto opt = logits.options();
@@ -2625,7 +2694,8 @@ DensityPlan refine(const TrainingOptions& config,
         1,
         2,
         !grow};
-    if (config.multi_mcmc()) return refine_mcmc(config, in, logits, step, grow);
+    if (config.multi_mcmc())
+        return refine_mcmc(config, in, logits, step, grow, budget);
     auto ints = opt.dtype(zt::kInt);
     auto ids = zt::empty({n}, ints), order = zt::empty_like(ids),
          dead = zt::empty_like(ids), victims = zt::empty_like(ids),
@@ -2683,6 +2753,7 @@ DensityPlan refine(const TrainingOptions& config,
                                             step.iteration)
                                : live;
         requested = int(std::clamp<int64_t>(step.igs_target - live, 0, live));
+        requested = budget.limit(step, requested, n - live);
         auto stats = zt::empty({3}, opt);
         auto ptr = stats.data_ptr<float>();
         igs_statistics_for(window,
@@ -2777,7 +2848,8 @@ DensityPlan refine(const TrainingOptions& config,
         }
     }
     step.pruned = removed;
-    const int growth = igs ? requested : growth_count(removed);
+    const int growth =
+        igs ? requested : budget.limit(step, growth_count(removed), removed);
     int quota = exchange_budget(removed);
     if (!adaptive && config.density_policy == DensityPolicy::Mrnf && n == cap) {
         quota = std::max(0, std::max(1, n / 100) - removed);

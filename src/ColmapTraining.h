@@ -45,6 +45,7 @@ struct ColmapTrainingConfig {
     std::optional<bool> position_noise{};
     std::string mcmc_sampling{}, losses{};
     std::optional<int64_t> max_gaussians{};
+    int64_t refine_mib = 0;
     // Unset uses RenderOptions for new runs and the saved mode on resume.
     std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
@@ -86,6 +87,8 @@ inline void configure_losses(TrainingOptions& o, const std::string& spec) {
 
 inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                                         float extent) {
+    if (c.refine_mib < 0 || c.refine_mib > 2147483647)
+        throw std::invalid_argument("invalid refine_mib");
     if (!c.checkpoint.empty() &&
         (!c.losses.empty() || c.position_noise || !c.mcmc_sampling.empty() ||
          c.max_gaussians || !c.density_policy.empty() || c.abs_gradient ||

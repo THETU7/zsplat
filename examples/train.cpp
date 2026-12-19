@@ -77,7 +77,7 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                                           const zsplat::Trainer&) mutable {
         if (i == 0 || i == steps - 1 || result.iteration % 100 == 0 ||
             result.retired || result.exchanged || result.relocated ||
-            result.appended || result.igs_target) {
+            result.memory.row_bytes || result.igs_target) {
             std::cout << "iteration " << result.iteration << ", image " << image
                       << ", loss " << result.loss << ", gaussians "
                       << result.gaussians << ", cloned " << result.cloned
@@ -94,6 +94,15 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                 if (f.value != &zsplat::LossWeights::scale_decay)
                     std::cout << ", " << f.name << " "
                               << result.losses.*f.value;
+            const auto& m = result.memory;
+            if (m.row_bytes)
+                std::cout << ", requested_append " << m.requested
+                          << ", append_limit " << m.limit << ", capacity "
+                          << m.capacity << ", allocations " << m.allocations
+                          << ", row_bytes " << m.row_bytes
+                          << ", temporary_bytes " << m.temporary_bytes
+                          << ", available_bytes " << m.available_bytes
+                          << ", refine_ms " << m.milliseconds;
             if (result.igs_target)
                 std::cout << ", igs_target " << result.igs_target
                           << ", igs_recovery " << result.igs_recovery
@@ -173,7 +182,13 @@ int main(int argc, char** argv) {
                     config.position_noise = false;
                 else if (arg == "--position-noise")
                     config.position_noise = true;
-                else if (arg == "--max-gaussians" && i + 1 < argc) {
+                else if (arg == "--refine-mib" && i + 1 < argc) {
+                    std::string value = argv[++i];
+                    auto mib = value == "0" ? 0 : parse_steps(value);
+                    if (mib > 2147483647)
+                        throw std::invalid_argument("invalid refine_mib");
+                    config.refine_mib = static_cast<int64_t>(mib);
+                } else if (arg == "--max-gaussians" && i + 1 < argc) {
                     auto limit = parse_steps(argv[++i]);
                     if (limit > 2147483647)
                         throw std::invalid_argument("invalid point limit");
@@ -209,7 +224,8 @@ int main(int argc, char** argv) {
                      "pixels_squared] [--smooth-3d] [--density-policy "
                      "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
                      "[--position-noise|--no-position-noise] [--mcmc-sampling "
-                     "error|opacity] [--max-gaussians N] [--abs-gradient] "
+                     "error|opacity] [--max-gaussians N] [--refine-mib N] "
+                     "[--abs-gradient] "
                      "[--stop-the-pop-binning | "
                      "--no-stop-the-pop-binning]\n";
     } catch (const std::exception& error) {
