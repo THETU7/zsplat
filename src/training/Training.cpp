@@ -182,16 +182,12 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const bool collecting = options_.densify_interval &&
                             next.iteration < options_.densify_until &&
                             context.size > 0;
-    const bool adaptive = collecting && options_.adaptive_mrnf();
-    const bool peak_error =
-        collecting && (options_.mcmc_sampling == McmcSampling::Error ||
-                       options_.scheduled_igs());
-    const auto loss =
-        photometric_loss(image,
-                         target,
-                         options_.dssim_weight,
-                         image_gradient,
-                         (adaptive || peak_error) ? &contrast : nullptr);
+    const auto control = density_step(options_, next.iteration, collecting);
+    const auto loss = photometric_loss(image,
+                                       target,
+                                       options_.dssim_weight,
+                                       image_gradient,
+                                       control.contrast ? &contrast : nullptr);
     result.photometric = loss.item<float>();
     if (options_.gradient || options_.fine)
         detail::structure_loss(
@@ -216,8 +212,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     RenderGradients grads;
     zt::Tensor maps;
 #ifdef BUILD_CUDA_MODULE
-    if (collecting && uses_maps(options_.density_policy) &&
-        options_.mcmc_sampling != McmcSampling::Opacity) {
+    if (control.maps) {
         maps = density_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
@@ -320,29 +315,20 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     }
 
 #ifdef BUILD_CUDA_MODULE
-    if (adaptive && next.iteration < options_.grow_until)
-        next.parameters[kMeans] =
-            density_cuda::perturb(next.parameters[kMeans],
-                                  next.parameters[kOpacity],
-                                  next.parameters[kLogScales],
-                                  next.window,
-                                  schedule.rates[kMeans],
-                                  options_.seed + next.iteration);
+    const auto seed = options_.seed + next.iteration;
+    control.before_refine(
+        next.parameters, next.window, schedule.rates[kMeans], seed);
 #endif
 
     if (collecting) {
         const auto radius = context.radii.to(zt::kFloat);
         if (!uses_maps(options_.density_policy)) {
-            const auto& screen =
-                options_.abs_gradient ? grads.density_stats : grads.means2D;
-            const auto dx = screen.slice(1, 0, 1).reshape({context.size}) *
-                            (0.5F * static_cast<float>(intrinsics.width));
-            const auto dy = screen.slice(1, 1, 2).reshape({context.size}) *
-                            (0.5F * static_cast<float>(intrinsics.height));
-
-            const auto visible = radius.gt(0).to(zt::kFloat);
-            next.gradient_sum = next.gradient_sum + (dx * dx + dy * dy).sqrt();
-            next.observations = next.observations + visible;
+            density::accumulate_gradient(options_,
+                                         grads,
+                                         radius,
+                                         intrinsics,
+                                         next.gradient_sum,
+                                         next.observations);
         }
         next.max_radius = next.max_radius.maximum(radius);
         if (schedule.refine) {
@@ -350,14 +336,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         }
     }
 #ifdef BUILD_CUDA_MODULE
-    if (options_.multi_mcmc() && options_.position_noise)
-        next.parameters[kMeans] =
-            density_cuda::mcmc_noise(next.parameters[kMeans],
-                                     next.parameters[kOpacity],
-                                     next.parameters[kLogScales],
-                                     next.parameters[kRotations],
-                                     schedule.rates[kMeans],
-                                     options_.seed + next.iteration);
+    control.after_refine(next.parameters, schedule.rates[kMeans], seed);
 #endif
     if (schedule.reset) {
         const float ceiling =
@@ -369,8 +348,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     }
     // Noise and opacity resets can replace staged buffers after Refine.
     const bool refined = collecting && schedule.refine;
-    if (!refined || schedule.reset ||
-        (options_.multi_mcmc() && options_.position_noise))
+    if (!refined || schedule.reset || control.noise_after)
         commit_rows(next, capacity(), detach && !refined, nullptr);
     result.gaussians = next.parameters[kMeans].size(0);
     if (options_.exposure) exposures_[image_id] = exposure;

@@ -2,6 +2,7 @@
 #include <cmath>
 #include <limits>
 
+#include "density/Density.h"
 #include "TrainingInternal.h"
 
 namespace zsplat {
@@ -125,47 +126,14 @@ TrainingOptions training_preset(TrainingPreset preset,
         o.opacity_reset_interval = 0;
     }
     switch (preset) {
-        case TrainingPreset::Mrnf: {
-            o.density_policy = DensityPolicy::Mrnf;
-            o.training_views = 1;
-            o.max_gaussians = cap ? cap : 5000000;
-            double ratio = std::max(1., double(o.max_gaussians) / 1e6);
-            o.sh_dc_lr = float(.005 / std::sqrt(ratio));
-            o.grow_fraction = float(
-                .0758 + .0442 * std::log(std::min(5., ratio)) / std::log(5.));
-            o.means_lr = .0000217871F;
-            o.means_lr_end = .0000002F;
-            o.log_scales_lr = .00828016F;
-            o.rotations_lr = .0015F;
-            o.late_factor = .3F;
-            o.min_opacity = 1.F / 255;
-            o.dssim_weight = .22F;
-            o.sh_interval = 1;
-            o.densify_from = 0;
-            o.densify_interval = 163;
-            o.grow_until = 27500;
-            o.densify_until = 28500;
+        case TrainingPreset::Mrnf:
+            density::configure_mrnf(o, cap);
             break;
-        }
         case TrainingPreset::Igs:
-            o.density_policy = DensityPolicy::Igs;
-            o.igs_budget = true;
-            o.reset_opacity = .1F;
-            o.max_gaussians = 4000000;
-            o.init_opacity = .1F;
-            o.sh_dc_lr = .005F;
-            o.log_scales_lr = .02F;
-            o.means_lr_end = o.means_lr * .1F;
-            o.log_scales_lr_end = .002F;
-            o.rotations_lr = .0015F;
-            o.opacity_reset_interval = 3000;
-            o.densify_interval = 500;
+            density::configure_igs(o);
             break;
         case TrainingPreset::Mcmc:
-            o.density_policy = DensityPolicy::Mcmc;
-            o.mcmc_sampling = McmcSampling::Error;
-            o.position_noise = true;
-            o.densify_until = 25000;
+            density::configure_mcmc(o);
             break;
         case TrainingPreset::Vanilla:
             break;

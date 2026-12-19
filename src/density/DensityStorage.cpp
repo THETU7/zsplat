@@ -1,0 +1,118 @@
+#include <algorithm>
+#include <utility>
+#include <vector>
+
+#include "ztensor/zt/TensorFactories.h"
+
+#include "Density.h"
+#include "training/TrainingInternal.h"
+
+namespace zsplat {
+void apply_density_plan(const DensityPlan& plan,
+                        DensityParameters& parameters,
+                        DensityParameters& first,
+                        DensityParameters& second) {
+    if (plan.index.defined()) {
+        const auto size = plan.index.numel();
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            if (!size || !parameters[i].numel()) {
+                auto dims = parameters[i].sizes();
+                std::vector<int64_t> shape(dims.begin(), dims.end());
+                shape[0] = size;
+                parameters[i] = zt::empty(shape, parameters[i].options());
+                first[i] = zt::zeros_like(parameters[i]);
+                second[i] = zt::zeros_like(parameters[i]);
+                continue;
+            }
+            parameters[i] = parameters[i][plan.index];
+            const auto mask = i == kShRest ? plan.keep.unsqueeze(2) : plan.keep;
+            for (auto* moment : {&first[i], &second[i]}) {
+                auto gathered = (*moment)[plan.index];
+                *moment =
+                    zt::Tensor::where(mask, gathered, zt::zeros_like(gathered));
+            }
+        }
+        if (plan.logits.defined()) parameters[kOpacity] = plan.logits;
+        if (size && plan.offsets.defined()) parameters[kMeans] += plan.offsets;
+        if (size && plan.shrink.defined())
+            parameters[kLogScales] += plan.shrink;
+    }
+    if (plan.seeds[0].defined()) {
+        for (std::size_t i = 0; i < parameters.size(); ++i) {
+            const auto& seed = plan.seeds[i];
+            parameters[i] = zt::cat({parameters[i], seed}, 0);
+            const auto zero = zt::zeros_like(seed);
+            first[i] = zt::cat({first[i], zero}, 0);
+            second[i] = zt::cat({second[i], zero}, 0);
+        }
+    }
+}
+
+void Trainer::commit_rows(State& next,
+                          int64_t reserved,
+                          bool detach,
+                          const DensityPlan* plan) {
+    const auto rows = plan && plan->index.defined()
+                          ? plan->index.numel()
+                          : next.parameters[kMeans].size(0);
+    const bool replace = detach || reserved != capacity();
+    ZT_CHECK(rows <= reserved, "density plan exceeds reserved capacity");
+    RowBuffers replacement;
+    if (replace) replacement = storage_;
+    auto& buffers = replace ? replacement : storage_;
+    constexpr int stats = -1, history = -2;
+    auto store =
+        [&](zt::Tensor& full, zt::Tensor& value, int group, bool moment) {
+            if (!full.defined()) return;
+            if (replace) {
+                auto dims = full.sizes();
+                std::vector<int64_t> shape(dims.begin(), dims.end());
+                shape[0] = reserved;
+                full = zt::empty(shape, full.options());
+            }
+            bool gather = plan && plan->index.defined() && group >= 0;
+            bool reset = plan && group == stats;
+            const bool alias = full.GetBlob() == value.GetBlob();
+            if (!gather && !reset && alias) return;
+            auto prefix = full.slice(0, 0, rows);
+            if (prefix.numel()) {
+                if (reset)
+                    prefix.zero_();
+                else if (gather) {
+#ifdef BUILD_CUDA_MODULE
+                    // Frozen groups have no staged Adam output. Snapshot one
+                    // buffer at a time before arbitrary permutations or
+                    // fan-out.
+                    density_cuda::write_density_rows(
+                        *plan,
+                        static_cast<size_t>(group),
+                        alias ? value.clone() : value,
+                        prefix,
+                        moment);
+#else
+                    (void)moment;
+#endif
+                } else
+                    prefix.copy_(value);
+            }
+            value = std::move(prefix);
+        };
+    for (size_t i = 0; i < next.parameters.size(); ++i) {
+        store(buffers.parameters[i],
+              next.parameters[i],
+              static_cast<int>(i),
+              false);
+        store(buffers.first[i], next.first[i], static_cast<int>(i), true);
+        store(buffers.second[i], next.second[i], static_cast<int>(i), true);
+    }
+    store(buffers.window, next.window, history, false);
+    store(buffers.gradient_sum, next.gradient_sum, stats, false);
+    store(buffers.observations, next.observations, stats, false);
+    store(buffers.max_radius, next.max_radius, stats, false);
+    if (replace) {
+        storage_ = std::move(replacement);
+        ++allocations_;
+    }
+}
+
+}  // namespace zsplat

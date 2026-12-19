@@ -33,6 +33,12 @@ add_library(zsplat
     src/Ply.cpp
     src/raster/Raster.cpp
     src/density/Density.cpp
+    src/density/DensityBudget.cpp
+    src/density/DensityStorage.cpp
+    src/density/vanilla/Vanilla.cpp
+    src/density/igs/Igs.cpp
+    src/density/mcmc/Mcmc.cpp
+    src/density/mrnf/Mrnf.cpp
     src/training/TrainingSchedule.cpp
     src/training/Training.cpp
     src/training/TrainingCheckpoint.cpp
@@ -59,7 +65,16 @@ if(BUILD_CUDA_MODULE)
         set(CMAKE_CUDA_ARCHITECTURES native)
     endif()
     find_package(CUDAToolkit REQUIRED)
-    target_sources(zsplat PRIVATE src/raster/RasterCUDA.cu src/density/DensityCUDA.cu)
+    target_sources(zsplat PRIVATE
+        src/raster/RasterCUDA.cu
+        src/density/common/Map.cpp
+        src/density/common/Statistics.cu
+        src/density/common/Topology.cu
+        src/density/vanilla/VanillaCUDA.cu
+        src/density/legacy/LegacyCUDA.cu
+        src/density/igs/IgsCUDA.cu
+        src/density/mcmc/McmcCUDA.cu
+        src/density/mrnf/MrnfCUDA.cu)
     target_link_libraries(zsplat PRIVATE CUDA::cudart)
 endif()
 
@@ -109,10 +124,16 @@ if(BUILD_TESTING)
         tests/test_pinhole_camera.cpp
         tests/test_ply.cpp
         tests/density/test_density.cpp
+        tests/density/test_igs.cpp
         tests/training/test_training.cpp)
     target_include_directories(zsplat_tests PRIVATE src tests)
     if(BUILD_CUDA_MODULE)
-        target_sources(zsplat_tests PRIVATE tests/raster/test_raster.cpp)
+        target_sources(zsplat_tests PRIVATE
+            tests/density/test_legacy.cpp
+            tests/density/test_mcmc.cpp
+            tests/density/test_mrnf.cpp
+            tests/density/test_vanilla.cpp
+            tests/raster/test_raster.cpp)
     endif()
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
     target_link_libraries(zsplat_tests PRIVATE zt::warnings)

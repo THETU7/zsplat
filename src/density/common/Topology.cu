@@ -1,0 +1,130 @@
+#include "Topology.cuh"
+
+namespace zsplat::density_cuda {
+int64_t free_bytes(const zt::Device& device) {
+    const zt::CUDAScopedDevice guard(device);
+    size_t available, total;
+    ZT_CUDA_CHECK(cudaMemGetInfo(&available, &total));
+    return static_cast<int64_t>(available);
+}
+void synchronize_refine(const zt::Device& device) {
+    const zt::CUDAScopedDevice guard(device);
+    ZT_CUDA_CHECK(cudaStreamSynchronize(zt::cuda::GetStream()));
+}
+
+// Gather a parameter or Adam buffer directly into its reserved active prefix.
+// Each lane writes one scalar. Scale deltas can be isotropic or per axis.
+__global__ void gather_density(int64_t count,
+                               int width,
+                               const int64_t* index,
+                               const bool* keep,
+                               const float* delta,
+                               bool isotropic,
+                               const float* source,
+                               float* dest) {
+    int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    auto row = i / width;
+    float value =
+        keep && !keep[row] ? 0.F : source[index[row] * width + i % width];
+    if (delta) value += delta[isotropic ? row : i];
+    dest[i] = value;
+}
+
+void write_density_rows(const DensityPlan& plan,
+                        size_t group,
+                        const zt::Tensor& source,
+                        zt::Tensor& destination,
+                        bool moment) {
+    if (!destination.numel()) return;
+    if (!moment && group == 3 && plan.logits.defined()) {
+        destination.copy_(plan.logits);
+        return;
+    }
+    const zt::CUDAScopedDevice guard(source.device());
+    const auto& delta = group == 0 ? plan.offsets : plan.shrink;
+    bool adjust = !moment && group < 2 && delta.defined();
+    auto count = destination.numel();
+    gather_density<<<(count + kBlockSize - 1) / kBlockSize,
+                     kBlockSize,
+                     0,
+                     zt::cuda::GetStream()>>>(
+        count,
+        int(count / plan.index.numel()),
+        plan.index.data_ptr<int64_t>(),
+        moment ? plan.keep.data_ptr<bool>() : nullptr,
+        adjust ? delta.data_ptr<float>() : nullptr,
+        adjust && delta.size(1) == 1,
+        source.data_ptr<float>(),
+        destination.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("write density rows");
+}
+
+namespace {
+// For partial refill compact only the unfilled holes. With a full refill
+// every surviving source keeps its original slot.
+__global__ void mark_slots(int n,
+                           const int* victims,
+                           int holes,
+                           int births,
+                           int64_t* mapping,
+                           int* donor,
+                           const int* order,
+                           int* dead) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n) return;
+    mapping[victims[r]] = r >= holes || r < births;
+    if (r < holes) dead[victims[r]] = 1;
+    donor[order[r]] = r < births ? r : -1;
+}
+
+__global__ void hole_keys(int n, const int* dead, double* keys) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) keys[i] = dead[i] ? -1 : CUDART_INF;
+}
+
+}  // namespace
+Workspace::Workspace(const zt::Tensor& logits)
+    : n(int(logits.numel())), opt(logits.options()) {
+    auto ints = opt.dtype(zt::kInt);
+    ids = zt::empty({n}, ints);
+    order = zt::empty_like(ids);
+    dead = zt::empty_like(ids);
+    victims = zt::empty_like(ids);
+    donor = zt::empty_like(ids);
+    keys = zt::empty({n}, opt.dtype(zt::kDouble));
+    sorted = zt::empty_like(keys);
+    counts = zt::zeros({3}, ints);
+}
+void Workspace::sort(zt::Tensor& dest) {
+    cuda_detail::stable_radix_sort(opt,
+                                   keys.data_ptr<double>(),
+                                   sorted.data_ptr<double>(),
+                                   ids.data_ptr<int>(),
+                                   dest.data_ptr<int>(),
+                                   n,
+                                   64,
+                                   zt::cuda::GetStream());
+}
+void Workspace::ordinary_holes() {
+    hole_keys<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
+        n, dead.data_ptr<int>(), keys.data_ptr<double>());
+    ZT_CUDA_GET_LAST_ERROR("ordinary holes");
+    sort(victims);
+}
+zt::Tensor Workspace::slots(int holes, int births) {
+    auto slots = zt::empty({n}, opt.dtype(zt::kLong));
+    mark_slots<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
+        n,
+        victims.data_ptr<int>(),
+        holes,
+        births,
+        slots.data_ptr<int64_t>(),
+        donor.data_ptr<int>(),
+        order.data_ptr<int>(),
+        dead.data_ptr<int>());
+    ZT_CUDA_GET_LAST_ERROR("mark slots");
+    return slots.cumsum(0);
+}
+
+}  // namespace zsplat::density_cuda

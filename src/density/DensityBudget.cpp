@@ -1,0 +1,53 @@
+#include <algorithm>
+
+#include "DensityPlan.h"
+
+namespace zsplat {
+namespace {
+constexpr int64_t output_bytes = 128;
+}
+RefineBudget refine_budget(const TrainingOptions& options,
+                           int degree,
+                           int64_t n,
+                           int64_t reserved,
+                           bool detach,
+                           int64_t free_bytes,
+                           uint64_t ceiling,
+                           RefineMemory& memory) {
+    const auto window =
+        uses_maps(options.density_policy) ? options.window_width() : 0;
+    memory.row_bytes = 4 * (3 * (14 + 3 * sh_rest_count(degree)) + 3 + window);
+    // Leave driver headroom. The staged Adam outputs, raster context and
+    // current storage are already charged against cudaMemGetInfo.
+    memory.available_bytes = std::max<int64_t>(0, free_bytes - (64LL << 20));
+    AppendBudget budget;
+    budget.reason = "cuda";
+    if (ceiling && ceiling < static_cast<uint64_t>(memory.available_bytes)) {
+        memory.available_bytes = static_cast<int64_t>(ceiling);
+        budget.reason = "budget";
+    }
+    // Sort/scan workspace, scores, row plan, window and at most one
+    // frozen SH buffer. New rows need only the output side of the plan.
+    memory.temporary_bytes =
+        (8LL << 20) + n * (256 + 12 * sh_rest_count(degree));
+    auto remaining =
+        std::max<int64_t>(0, memory.available_bytes - memory.temporary_bytes);
+    auto reuse = detach ? 0 : std::min(reserved - n, remaining / output_bytes);
+    // On growth both generations coexist until the gather completes.
+    auto expand =
+        (remaining - n * memory.row_bytes) / (memory.row_bytes + output_bytes);
+    budget.rows = std::max(reuse, expand);
+    return {budget, expand};
+}
+int64_t RefineBudget::capacity(int64_t current,
+                               int64_t rows,
+                               RefineMemory& memory,
+                               int64_t added,
+                               int64_t cap) const {
+    memory.temporary_bytes += added * output_bytes;
+    if (rows + added <= current) return current;
+    const auto chunk = std::max<int64_t>(256, current / 4);
+    return std::min(
+        {cap, rows + expansion, std::max(rows + added, current + chunk)});
+}
+}  // namespace zsplat

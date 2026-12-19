@@ -10,7 +10,7 @@ zsplat 是用 C++17 和 ztensor 实现的 3D Gaussian Splatting（3DGS）
 
 | 模块 | 职责 | 测试 |
 | --- | --- | --- |
-| [density](src/density) | 致密化评分、选点、拓扑计划、行存储与显存预算 | [致密化测试](tests/density/test_density.cpp) |
+| [density](src/density) | 致密化评分、选点、拓扑计划、行存储与显存预算 | [致密化测试](tests/density) |
 | [training](src/training) | 训练预设与调度、优化循环、损失、断点和 COLMAP 任务 | [训练测试](tests/training/test_training.cpp) |
 | [raster](src/raster) | 投影、分桶排序、合成和反向传播 | [光栅化测试](tests/raster/test_raster.cpp) |
 | [viewer](src/viewer) | Qt 界面、Vulkan 预览、训练任务与 MCP 服务 | [MCP 集成检查](tests/viewer_mcp_check.py) |
@@ -182,6 +182,20 @@ C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别�
 库调用使用 `TrainingOptions::density_policy` 和 `abs_gradient`。如需单独读取混合贡献，
 调用 `raster_backward(context, image_gradient, grads, true)`，从 `grads.density_stats` 读取
 每行的绝对梯度 x、y、参与像素数、混合权重和及峰值。详见[致密化路线图](docs/DENSIFICATION_ROADMAP.md)。
+
+#### 策略实现
+
+[训练预设与调度](src/training/TrainingSchedule.cpp)解析完整计划。[每步控制](src/density/Density.cpp)决定要收集的统计、是否生成结构误差图以及位置扰动的时机。梯度路径直接生成计划，其余路径由 [Map.cpp](src/density/common/Map.cpp) 分派。
+
+| 模块 | 负责的行为 |
+| --- | --- |
+| [vanilla](src/density/vanilla) | 屏幕梯度统计，Legacy、Top-K 和 Weighted 选点，确定性或 Vanilla 随机分裂 |
+| [mrnf](src/density/mrnf) | 贡献历史、遮挡保护、淘汰、交换与调整前扰动，兼容六列旧策略 |
+| [mcmc](src/density/mcmc) | 多副本重定位、联合校正与调整后持续噪声 |
+| [igs](src/density/igs) | 中位数归一化、分级采样、增长曲线与恢复期保护 |
+| [legacy](src/density/legacy) | Error、Edge、旧版 IGS+ 和单副本 MCMC 的六列图像评分路径 |
+
+各模块共享 [采样、统计和行映射](src/density/common)，通过 [DensityPlan](src/density/DensityPlan.h) 交给[存储层](src/density/DensityStorage.cpp)执行。[显存预算](src/density/DensityBudget.cpp)只约束追加量。单独指定策略和恢复旧断点时，仍按保存的预设、策略及版本字段选择路径。
 
 ### Refine 显存预算
 

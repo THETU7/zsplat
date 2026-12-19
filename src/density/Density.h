@@ -1,37 +1,34 @@
 #pragma once
-#include "zsplat/Training.h"
+#include "DensityPlan.h"
 
 namespace zsplat {
-// Each output row gathers a source, optionally resets both moments, and
-// applies additive position and log-scale changes.
-using DensityParameters = std::array<zt::Tensor, 6>;
-struct DensityPlan {
-    zt::Tensor index, keep, offsets, shrink;
-    zt::Tensor logits{}, window{};
-    uint64_t first_cap = 0;
-    // Parentless rows appended after the gather, in Trainer parameter order.
-    // An undefined index preserves existing rows, an empty one removes all.
-    DensityParameters seeds{};
+struct DensityStep {
+    bool maps, contrast, perturb_before, noise_after;
+#ifdef BUILD_CUDA_MODULE
+    void before_refine(DensityParameters&,
+                       const zt::Tensor& window,
+                       float lr,
+                       uint64_t seed) const;
+    void after_refine(DensityParameters&, float lr, uint64_t seed) const;
+#endif
 };
-void apply_density_plan(const DensityPlan& plan,
-                        DensityParameters& parameters,
-                        DensityParameters& first,
-                        DensityParameters& second);
+DensityStep density_step(const TrainingOptions&,
+                         uint64_t iteration,
+                         bool collecting);
 
+namespace density {
+void configure_mrnf(TrainingOptions&, int64_t cap);
+void configure_igs(TrainingOptions&);
+void configure_mcmc(TrainingOptions&);
+void accumulate_gradient(const TrainingOptions&,
+                         const RenderGradients&,
+                         const zt::Tensor& radius,
+                         const PinholeIntrinsics&,
+                         zt::Tensor& sum,
+                         zt::Tensor& observations);
+}  // namespace density
 // One-based scheduled Refine. The last growth round targets the cap.
 int64_t igs_target(const TrainingOptions&, int64_t initial, uint64_t iteration);
-// A planner may consume pruned slots even when no new rows fit.
-struct AppendBudget {
-    int64_t rows = 2147483647;
-    const char* reason = "none";
-    int limit(TrainingStep& step, int births, int holes) const {
-        const int extra = births > holes ? births - holes : 0;
-        step.memory.requested = extra;
-        if (extra <= rows) return births;
-        step.memory.limit = reason;
-        return holes + static_cast<int>(rows);
-    }
-};
 namespace density_cuda {
 int64_t free_bytes(const zt::Device&);
 void synchronize_refine(const zt::Device&);
