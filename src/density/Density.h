@@ -32,7 +32,7 @@ struct AppendBudget {
         return holes + static_cast<int>(rows);
     }
 };
-namespace raster_cuda {
+namespace density_cuda {
 int64_t free_bytes(const zt::Device&);
 void synchronize_refine(const zt::Device&);
 // Staged Adam outputs must be disjoint from the destination prefix.
@@ -83,5 +83,5 @@ DensityPlan plan_density(const TrainingOptions& config,
                          TrainingStep& result,
                          bool grow = true,
                          AppendBudget budget = {});
-}  // namespace raster_cuda
+}  // namespace density_cuda
 }  // namespace zsplat

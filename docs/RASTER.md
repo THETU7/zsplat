@@ -4,8 +4,8 @@
 [3DGS 光栅化改进调研](RASTER_ROADMAP.md)。
 
 [Raster.h](../include/zsplat/Raster.h) 定义 `render`、`raster_backward` 和
-`RenderContext` 的张量契约。[Raster.cpp](../src/Raster.cpp) 检查输入并分配张量，
-[RasterCUDA.cu](../src/RasterCUDA.cu) 执行设备端计算。内核使用调用方当前的
+`RenderContext` 的张量契约。[Raster.cpp](../src/raster/Raster.cpp) 检查输入并分配张量，
+[RasterCUDA.cu](../src/raster/RasterCUDA.cu) 执行设备端计算。内核使用调用方当前的
 ztensor CUDA 流，中间量保留在设备上。分箱时回读一次计数以分配排序缓冲区。
 
 ## 前向
@@ -192,7 +192,7 @@ CUDA 默认使用两段稳定排序。设置 `RenderOptions::two_stage_tile_sort
 的 α 上限使用直通梯度。
 
 跨像素的梯度通过 `atomicAdd` 累加，浮点结果可能因累加顺序产生微小差异。
-[光栅器测试](../tests/test_raster.cpp) 覆盖偏心主点、合成顺序和参数梯度的有限差分，
+[光栅器测试](../tests/raster/test_raster.cpp) 覆盖偏心主点、合成顺序和参数梯度的有限差分，
 比较梯度时使用数值容差。
 
 ### 反向梯度规约与任务切分

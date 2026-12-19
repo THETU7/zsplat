@@ -4,6 +4,17 @@ zsplat 是用 C++17 和 ztensor 实现的 3D Gaussian Splatting（3DGS）
 训练与渲染库。它从 COLMAP 二进制稀疏重建读取相机和点云，以稀疏点初始化高斯，
 在 CUDA 上训练和渲染，并以 Graphdeco 3DGS PLY 格式交换模型。
 
+## 源码结构
+
+公共接口位于 [include/zsplat](include/zsplat)。场景、相机、初始化和文件读写的实现位于 [src](src) 根目录。
+
+| 模块 | 职责 | 测试 |
+| --- | --- | --- |
+| [density](src/density) | 致密化评分、选点、拓扑计划、行存储与显存预算 | [致密化测试](tests/density/test_density.cpp) |
+| [training](src/training) | 训练预设与调度、优化循环、损失、断点和 COLMAP 任务 | [训练测试](tests/training/test_training.cpp) |
+| [raster](src/raster) | 投影、分桶排序、合成和反向传播 | [光栅化测试](tests/raster/test_raster.cpp) |
+| [viewer](src/viewer) | Qt 界面、Vulkan 预览、训练任务与 MCP 服务 | [MCP 集成检查](tests/viewer_mcp_check.py) |
+
 ## 构建与测试
 
 需要 CMake 3.21 或更高版本、C++17 编译器、Eigen3 和 spdlog 的开发包。

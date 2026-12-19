@@ -1,0 +1,671 @@
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <vector>
+
+#include "training/ColmapTraining.h"
+#include "training/TrainingLoss.h"
+#include "TrainingTest.h"
+
+namespace zsplat_test {
+TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
+    const zt::Device cpu(zt::kCPU);
+    zsplat::TrainingOptions options;
+    options.render.stop_the_pop_binning = false;  // v5
+    options.render.mip_variance = 0.1F;
+    for (float f : {5.F, 10.F})
+        options.smoothing_views.emplace_back(
+            zsplat::PinholeIntrinsics{16, 16, f, f, 8, 8},
+            zsplat::CameraPose{});
+    const zsplat::Trainer trainer(test_cloud(cpu, 2), options);
+    trainer.save_checkpoint(path_.string());
+    const auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_FALSE(restored.options().render.stop_the_pop_binning);
+    EXPECT_FLOAT_EQ(restored.options().render.mip_variance, 0.1F);
+    ASSERT_EQ(restored.options().smoothing_views.size(), 2u);
+    const float raw = std::exp(-2.F);
+    const float filtered = std::sqrt(raw * raw + 0.2F * 0.3F * 0.3F);
+    for (const auto& cloud : {trainer.active_cloud(), restored.cloud()}) {
+        EXPECT_NEAR(
+            cloud.log_scales().data_ptr<float>()[0], std::log(filtered), 1e-6);
+        EXPECT_NEAR(cloud.opacity_logits().sigmoid().data_ptr<float>()[0],
+                    std::pow(raw / filtered, 3) / (1 + std::exp(-1.F)),
+                    1e-6);
+    }
+}
+
+TEST_F(TrainingTest, StopThePopBinningCheckpoint) {
+    const zt::Device cpu(zt::kCPU);
+    zsplat::TrainingOptions options;
+    EXPECT_TRUE(options.render.stop_the_pop_binning);
+    for (bool enabled : {false, true}) {
+        options.render.stop_the_pop_binning = enabled;
+        const zsplat::Trainer trainer(test_cloud(cpu, 2), options);
+        trainer.save_checkpoint(path_.string());
+        const auto restored =
+            zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        EXPECT_EQ(restored.options().render.stop_the_pop_binning, enabled);
+        EXPECT_EQ(restored.options().render.mip_variance, 0);
+        EXPECT_TRUE(restored.options().smoothing_views.empty());
+    }
+}
+
+TEST_F(TrainingTest, PhotometricGradientMatchesFiniteDifferences) {
+    auto prediction = zt::full({3, 7, 9}, 0.4F);
+    auto target = zt::full({3, 7, 9}, 0.65F);
+    target[0][1][1].fill_(0.2F);
+    target[2][4][4].fill_(0.3F);
+    for (const float weight : {0.0F, 0.2F, 1.0F}) {
+        zt::Tensor gradient;
+        auto loss =
+            zsplat::photometric_loss(prediction, target, weight, gradient);
+        zt::Tensor selected_gradient, contrast;
+        auto selected = zsplat::photometric_loss(
+            prediction, target, weight, selected_gradient, &contrast);
+        EXPECT_FLOAT_EQ(loss.item<float>(), selected.item<float>());
+        EXPECT_EQ((gradient - selected_gradient).abs().sum().item<float>(), 0);
+        EXPECT_GT(contrast[0][1][1].item<float>(), 0);
+        const auto* analytic = gradient.data_ptr<float>();
+        auto* pixels = prediction.data_ptr<float>();
+        constexpr float epsilon = 2e-3F;
+        for (const int i : {0, 10, 62, 166, 188}) {
+            const float before = pixels[i];
+            zt::Tensor unused;
+            pixels[i] = before + epsilon;
+            const float plus =
+                zsplat::photometric_loss(prediction, target, weight, unused)
+                    .item<float>();
+            pixels[i] = before - epsilon;
+            const float minus =
+                zsplat::photometric_loss(prediction, target, weight, unused)
+                    .item<float>();
+            pixels[i] = before;
+            EXPECT_NEAR(analytic[i], (plus - minus) / (2 * epsilon), 8e-5F);
+        }
+    }
+    zt::Tensor gradient;
+    EXPECT_NEAR(
+        zsplat::photometric_loss(target, target, 0.2F, gradient).item<float>(),
+        0.0F,
+        1e-7F);
+    EXPECT_LT(gradient.abs().max().item<float>(), 1e-6F);
+}
+
+TEST_F(TrainingTest, CheckpointRestoresInitialCloudAndRejectsTruncation) {
+    const zt::Device cpu(zt::kCPU);
+    zsplat::TrainingOptions options;
+    options.render.stop_the_pop_binning = false;
+    options.render.warp_reduce_gradients = false;
+    options.render.split_backward_tiles = false;
+    options.sh_interval = 0;
+    options.seed = 43;
+    const auto initial = test_cloud(cpu, 2);
+    // V1 through V3 predate warp reduction and backward tile splitting.
+    for (int version : {1, 2, 3}) {
+        SCOPED_TRACE(version);
+        options.render.tight_tile_culling = version >= 2;
+        options.render.two_stage_tile_sort = version >= 3;
+        const zsplat::Trainer trainer(initial, options);
+        trainer.save_checkpoint(path_.string());
+        trainer.save_checkpoint(path_.string());
+        const auto restored =
+            zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        EXPECT_EQ(restored.options().render.tight_tile_culling, version >= 2);
+        EXPECT_EQ(restored.options().render.two_stage_tile_sort, version >= 3);
+        EXPECT_FALSE(restored.options().render.stop_the_pop_binning);
+        EXPECT_FALSE(restored.options().render.warp_reduce_gradients);
+        EXPECT_FALSE(restored.options().render.split_backward_tiles);
+        EXPECT_EQ(restored.iteration(), 0U);
+        EXPECT_EQ(restored.active_sh_degree(), 2);
+        EXPECT_EQ(restored.sample_view(27), trainer.sample_view(27));
+        EXPECT_EQ(restored.cloud().size(), initial.size());
+        EXPECT_EQ((restored.cloud().means() - initial.means())
+                      .abs()
+                      .max()
+                      .item<float>(),
+                  0.0F);
+        EXPECT_NE(restored.cloud().means().data_ptr(),
+                  initial.means().data_ptr());
+    }
+
+    std::filesystem::resize_file(path_, std::filesystem::file_size(path_) - 1);
+    EXPECT_THROW(zsplat::Trainer::load_checkpoint(path_.string(), cpu),
+                 std::runtime_error);
+}
+
+TEST_F(TrainingTest, PresetSnapshotsAndCheckpoint) {
+    struct Expected {
+        Preset preset;
+        Policy policy;
+        int64_t cap;
+        uint64_t from, interval, grow, stop, reset, sh;
+        float init_scale, opacity, means, scale, rotation, alpha, dc, end,
+            scale_end;
+    };
+    const Expected snapshots[] = {{Preset::Vanilla,
+                                   Policy::Legacy,
+                                   1000000,
+                                   500,
+                                   100,
+                                   15000,
+                                   15000,
+                                   3000,
+                                   1000,
+                                   1,
+                                   .1F,
+                                   .00016F,
+                                   .005F,
+                                   .001F,
+                                   .05F,
+                                   .0025F,
+                                   .0000016F,
+                                   .005F},
+                                  {Preset::Mrnf,
+                                   Policy::Mrnf,
+                                   5000000,
+                                   0,
+                                   163,
+                                   27500,
+                                   28500,
+                                   0,
+                                   1,
+                                   .1F,
+                                   .5F,
+                                   .0000217871F,
+                                   .00828016F,
+                                   .0015F,
+                                   .025F,
+                                   .005F / std::sqrt(5.F),
+                                   .0000002F,
+                                   .005F},
+                                  {Preset::Mcmc,
+                                   Policy::Mcmc,
+                                   1000000,
+                                   500,
+                                   100,
+                                   25000,
+                                   25000,
+                                   0,
+                                   1000,
+                                   .1F,
+                                   .5F,
+                                   .000016F,
+                                   .005F,
+                                   .001F,
+                                   .025F,
+                                   .0025F,
+                                   .00000016F,
+                                   .005F},
+                                  {Preset::Igs,
+                                   Policy::Igs,
+                                   4000000,
+                                   500,
+                                   500,
+                                   15000,
+                                   15000,
+                                   3000,
+                                   1000,
+                                   .1F,
+                                   .1F,
+                                   .000016F,
+                                   .02F,
+                                   .0015F,
+                                   .025F,
+                                   .005F,
+                                   .0000016F,
+                                   .002F}};
+    const zt::Device cpu(zt::kCPU);
+    for (auto x : snapshots) {
+        SCOPED_TRACE(static_cast<int>(x.preset));
+        auto o = zsplat::training_preset(x.preset, 2);
+        zsplat::Trainer(test_cloud(cpu, 3), o).save_checkpoint(path_.string());
+        const auto restored =
+            zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        const auto& r = restored.options();
+        EXPECT_EQ(r.preset, x.preset);
+        if (x.preset == Preset::Mcmc) {
+            EXPECT_EQ(r.mcmc_sampling, zsplat::McmcSampling::Error);
+            EXPECT_TRUE(r.position_noise);
+        }
+        EXPECT_EQ(r.density_policy, x.policy);
+        EXPECT_EQ(r.total_steps, 30000u);
+        EXPECT_EQ(r.max_gaussians, x.cap);
+        EXPECT_EQ(r.densify_from, x.from);
+        EXPECT_EQ(r.densify_interval, x.interval);
+        EXPECT_EQ(r.grow_until, x.grow);
+        EXPECT_EQ(r.densify_until, x.stop);
+        EXPECT_EQ(r.opacity_reset_interval, x.reset);
+        EXPECT_EQ(r.sh_interval, x.sh);
+        EXPECT_FLOAT_EQ(r.init_scale, x.init_scale);
+        EXPECT_FLOAT_EQ(r.init_opacity, x.opacity);
+        auto first = training_schedule(r, 1, 3),
+             last = training_schedule(r, 30000, 3);
+        EXPECT_FLOAT_EQ(first.rates[0], x.means * 2);
+        EXPECT_FLOAT_EQ(first.rates[1], x.scale);
+        EXPECT_FLOAT_EQ(first.rates[2], x.rotation);
+        EXPECT_FLOAT_EQ(first.rates[3], x.alpha);
+        EXPECT_FLOAT_EQ(first.rates[4], x.dc);
+        EXPECT_FLOAT_EQ(first.rates[5], x.dc / 20);
+        EXPECT_FLOAT_EQ(last.rates[0], x.end * 2);
+        EXPECT_FLOAT_EQ(last.rates[1], x.scale_end);
+        float late = x.preset == Preset::Mrnf ? .3F : 1.F;
+        EXPECT_FLOAT_EQ(last.rates[3], late * x.alpha);
+        EXPECT_FLOAT_EQ(last.rates[4], late * x.dc);
+        EXPECT_FLOAT_EQ(last.rates[5], late * (x.dc / 20));
+        EXPECT_FALSE(last.reset);
+        EXPECT_FALSE(last.refine);
+        EXPECT_ANY_THROW(training_schedule(r, 30001, 3));
+        for (uint64_t i = 1; i <= 30000; i++) {
+            auto at = training_schedule(r, i, 3);
+            ASSERT_EQ(at.sh_degree,
+                      static_cast<int>(std::min<uint64_t>(3, i / x.sh)));
+            bool due = i >= x.from && i < x.stop && i % x.interval == 0;
+            ASSERT_EQ(at.refine, due);
+            ASSERT_EQ(at.grow, due && i < x.grow);
+            ASSERT_EQ(at.reset, x.reset && i % x.reset == 0 && i < x.stop);
+        }
+    }
+}
+
+TEST(TrainingSchedule, ScalesOnceAndSeparatesGrowthFromPruning) {
+    auto o = zsplat::training_preset(Preset::Mrnf, 1, 15000, 1000000);
+    EXPECT_FLOAT_EQ(o.grow_fraction, .0758F);
+    EXPECT_FLOAT_EQ(o.sh_dc_lr, .005F);
+    EXPECT_EQ(o.densify_interval, 82u);
+    EXPECT_EQ(o.grow_until, 13750u);
+    EXPECT_EQ(o.densify_until, 14250u);
+    EXPECT_EQ(o.sh_interval, 1u);
+    EXPECT_TRUE(training_schedule(o, 13776, 3).refine);
+    EXPECT_FALSE(training_schedule(o, 13776, 3).grow);
+    EXPECT_FLOAT_EQ(training_schedule(o, 13750, 3).rates[3], o.opacity_lr);
+    EXPECT_LT(training_schedule(o, 13751, 3).rates[3], o.opacity_lr);
+    EXPECT_FLOAT_EQ(zsplat::training_preset(Preset::Mrnf).grow_fraction, .12F);
+    auto legacy = zsplat::training_preset(Preset::Legacy, 2);
+    EXPECT_TRUE(training_schedule(legacy, 33000, 3).reset);
+    EXPECT_EQ(training_schedule(legacy, 1, 3).rates,
+              training_schedule(legacy, 40000, 3).rates);
+    EXPECT_ANY_THROW(zsplat::training_preset(Preset::Legacy, 1, 99));
+    EXPECT_ANY_THROW(zsplat::training_preset(Preset::Mrnf, -1));
+}
+
+TEST_F(TrainingTest, OptionalLossConfigurationAndCheckpoint) {
+    zsplat::ColmapTrainingConfig config;
+    config.preset = "mrnf";
+    config.losses = "preset,depth=0,opacity=0.02";
+    auto o = resolve_training(config, 2);
+    EXPECT_EQ(o.depth, 0);
+    EXPECT_FLOAT_EQ(o.opacity_regularization, .02F);
+    EXPECT_GT(o.exposure, 0);
+    const zt::Device cpu(zt::kCPU);
+    zsplat::Trainer(test_cloud(cpu, 1), o).save_checkpoint(path_.string());
+    auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    for (auto f : zsplat::loss_fields)
+        EXPECT_EQ(o.*f.value, restored.options().*f.value);
+    for (auto bad : {"unknown=1",
+                     "sh=1,sh=2",
+                     "gradient=-1",
+                     "scale_decay=1.1",
+                     "exposure=nan",
+                     "fine=1x",
+                     "scale="}) {
+        config.losses = bad;
+        EXPECT_ANY_THROW(resolve_training(config, 2));
+    }
+    config.checkpoint = path_;
+    config.preset = "legacy";
+    config.losses = "rank=0";
+    EXPECT_ANY_THROW(resolve_training(config, 2));
+}
+
+TEST(TrainingLoss, ExposureChainAndZeroWeightsMatchPhotometric) {
+    auto raw = zt::full({3, 4, 5}, .3F);
+    raw[0][1][2].fill_(.45F);
+    auto target = zt::full({3, 4, 5}, .7F);
+    zt::Tensor baseline;
+    auto original =
+        zsplat::photometric_loss(raw, target, .2F, baseline).item<float>();
+    auto grad = baseline.clone();
+    zsplat::TrainingStep step{};
+    zsplat::detail::structure_loss(raw - target, {}, grad, step);
+    EXPECT_EQ((grad - baseline).abs().sum().item<float>(), 0);
+    EXPECT_EQ(original + step.losses.gradient + step.losses.fine, original);
+    float derivative = 0;
+    auto eval = [&](float log_gain) {
+        step.exposure_gain = std::exp(log_gain);
+        auto corrected = raw * step.exposure_gain;
+        float photo = zsplat::photometric_loss(corrected, target, .2F, grad)
+                          .item<float>();
+        derivative = zsplat::detail::exposure_backward(
+            corrected, log_gain, .02F, grad, step);
+        return photo + step.losses.exposure;
+    };
+    eval(.1F);
+    auto analytic = derivative;
+    auto pixel = grad[0][1][2].item<float>();
+    constexpr float eps = .002F;
+    auto plus = eval(.1F + eps);
+    auto minus = eval(.1F - eps);
+    EXPECT_NEAR(analytic, (plus - minus) / (2 * eps), 1e-4F);
+    raw[0][1][2].fill_(.45F + eps);
+    plus = eval(.1F);
+    raw[0][1][2].fill_(.45F - eps);
+    minus = eval(.1F);
+    EXPECT_NEAR(pixel, (plus - minus) / (2 * eps), 1e-4F);
+}
+
+TEST(TrainingLoss, StructureFiniteDifferencesAndDisabledPath) {
+    auto residual = zt::zeros({3, 3, 4});
+    auto* x = residual.data_ptr<float>();
+    for (int i = 0; i < 36; ++i) x[i] = float((i + 1) * (i + 1)) * .001F;
+    for (auto field :
+         {&zsplat::LossWeights::gradient, &zsplat::LossWeights::fine}) {
+        zsplat::TrainingOptions o;
+        zt::Tensor grad;
+        auto eval = [&]() {
+            grad = zt::ones_like(residual);
+            zsplat::TrainingStep step{};
+            zsplat::detail::structure_loss(residual, o, grad, step);
+            return step.losses.*field;
+        };
+        EXPECT_EQ(eval(), 0);
+        EXPECT_EQ((grad - 1.F).abs().sum().item<float>(), 0);
+        o.*field = .7F;
+        EXPECT_GT(eval(), 0);
+        auto analytic = grad - 1.F;
+        constexpr float eps = .0005F;
+        for (auto i : {0, 1, 5, 11, 24, 35}) {
+            float v = x[i];
+            x[i] = v + eps;
+            float plus = eval();
+            x[i] = v - eps;
+            float minus = eval();
+            x[i] = v;
+            EXPECT_NEAR(analytic.data_ptr<float>()[i],
+                        (plus - minus) / (2 * eps),
+                        4e-5F);
+        }
+    }
+}
+
+TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
+    auto cloud = test_cloud(zt::Device(zt::kCPU), 1);
+    auto rest = cloud.sh_rest();
+    rest.fill_(.4F);
+    auto o = training_preset(Preset::Mrnf, 2, 11);
+    o.scale_decay = 1;
+    zsplat::RenderGradients g;
+    auto eval = [&](uint64_t iteration) {
+        g.log_scales = zt::zeros_like(cloud.log_scales());
+        g.opacity_logits = zt::zeros_like(cloud.opacity_logits());
+        g.sh_dc = zt::zeros_like(cloud.sh_dc());
+        g.sh_rest = zt::zeros_like(rest);
+        g.density_stats = zt::zeros({3, 5});
+        g.density_stats[0][2].fill_(4.F);
+        zsplat::TrainingStep step{};
+        step.iteration = iteration;
+        zsplat::detail::regularize(cloud, o, g, step);
+        return step;
+    };
+    using W = zsplat::LossWeights;
+    auto check = [&](zsplat::LossField::Member field,
+                     zt::Tensor x,
+                     zt::Tensor& grad,
+                     int i) {
+        o.*field = .7F;
+        auto step = eval(6);
+        EXPECT_GT(step.losses.*field, 0);
+        float analytic = grad.data_ptr<float>()[i];
+        auto& value = x.data_ptr<float>()[i];
+        float v = value;
+        constexpr float eps = .002F;
+        value = v + eps;
+        float plus = eval(6).losses.*field;
+        value = v - eps;
+        float minus = eval(6).losses.*field;
+        value = v;
+        EXPECT_NEAR(analytic, (plus - minus) / (2 * eps), 6e-5F);
+        o.*field = 0;
+    };
+    check(&W::scale_regularization, cloud.log_scales(), g.log_scales, 3);
+    check(&W::rank, cloud.log_scales(), g.log_scales, 3);
+    check(&W::opacity_regularization,
+          cloud.opacity_logits(),
+          g.opacity_logits,
+          0);
+    check(&W::entropy, cloud.opacity_logits(), g.opacity_logits, 0);
+    EXPECT_EQ(g.opacity_logits[1].item<float>(), 0);
+    check(&W::dc, cloud.sh_dc(), g.sh_dc, 0);
+    check(&W::sh, rest, g.sh_rest, 1);
+    o.scale_regularization = 1;
+    EXPECT_EQ(eval(1).scale_weight, 1);
+    EXPECT_EQ(eval(6).scale_weight, .5F);
+    EXPECT_EQ(eval(11).losses.scale_regularization, 0);
+}
+
+#ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    auto cloud = test_cloud(cuda, 0);
+    zsplat::TrainingOptions o;
+    o.dssim_weight = 0;
+    o.exposure = .001F;
+    o.means_lr = o.rotations_lr = o.opacity_lr = o.log_scales_lr = o.sh_dc_lr =
+        0;
+    o.densify_interval = 0;
+    zsplat::Trainer trainer(cloud, o);
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    render(cloud, camera, o.render, context, image);
+    EXPECT_ANY_THROW(trainer.step(camera, image));
+    auto dark = image * .8F, bright = image * 1.2F;
+    for (int i = 0; i < 100; ++i) {
+        trainer.step(camera, dark, 17);
+        trainer.step(camera, bright, 9000000001LL);
+        if (i == 30) {
+            trainer.save_checkpoint(path_.string());
+            auto other = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+            trainer.step(camera, dark, 17);
+            other.step(camera, dark, 17);
+            EXPECT_EQ(trainer.exposure_gain(17), other.exposure_gain(17));
+            trainer = std::move(other);
+        }
+    }
+    EXPECT_NEAR(trainer.exposure_gain(17), .8F, .01F);
+    EXPECT_NEAR(trainer.exposure_gain(9000000001LL), 1.2F, .01F);
+    EXPECT_EQ(trainer.exposure_gain(1), 1);
+}
+
+TEST(TrainingLoss, DepthFiniteDifferencesIncludeBlendAndCenter) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    auto cloud = test_cloud(cuda, 0);
+    auto z = cloud.means()[1][2];
+    auto logit = cloud.opacity_logits()[0];
+    z.fill_(4.F);
+    zsplat::RenderGradients g;
+    auto eval = [&]() {
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        render(cloud, camera, {}, context, image);
+        raster_backward(context, zt::zeros_like(image), g);
+        zsplat::TrainingStep step{};
+        zsplat::detail::depth_loss(cloud, camera, context, 2, .7F, g, step);
+        return step.losses.depth;
+    };
+    auto check = [&](zt::Tensor x, zt::Tensor& grad, int index) {
+        EXPECT_GT(eval(), 0);
+        float analytic = grad.reshape({grad.numel()})[index].item<float>();
+        float v = x.item<float>();
+        constexpr float eps = .01F;
+        x.fill_(v + eps);
+        float plus = eval();
+        x.fill_(v - eps);
+        float minus = eval();
+        x.fill_(v);
+        EXPECT_NEAR(analytic, (plus - minus) / (2 * eps), 1e-4F);
+    };
+    check(z, g.means, 5);
+    check(logit, g.opacity_logits, 0);
+}
+
+TEST_F(TrainingTest, PlannedResumeAcrossRefineAndReset) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
+    target.slice(1, 0, 8).fill_(.9F);
+    for (auto preset :
+         {Preset::Vanilla, Preset::Igs, Preset::Mrnf, Preset::Mcmc}) {
+        SCOPED_TRACE(static_cast<int>(preset));
+        auto o = training_preset(preset, 1, 10, 6);
+        o.densify_from = 2;
+        o.densify_interval = 2;
+        o.grow_until = 4;
+        o.densify_until = 8;
+        o.opacity_reset_interval = 3;
+        o.densify_grad_threshold = 0;
+        o.sh_interval = 2;
+        zsplat::Trainer a(test_cloud(cuda, 2), o);
+        a.step(camera, target);
+        a.save_checkpoint(path_.string());
+        auto b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        for (int i = 2; i <= 10; i++) {
+            if (i == 3 || i == 4 || i == 7) {
+                b.save_checkpoint(path_.string());
+                b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+            }
+            auto x = a.step(camera, target), y = b.step(camera, target);
+            EXPECT_EQ(x.gaussians, y.gaussians);
+            EXPECT_EQ(x.split, y.split);
+            EXPECT_EQ(x.relocated, y.relocated);
+            EXPECT_EQ(x.appended, y.appended);
+            EXPECT_EQ(x.candidates, y.candidates);
+            if (preset == Preset::Mcmc && i == 2) {
+                EXPECT_EQ(x.relocated, 1);
+                EXPECT_EQ(x.appended, 1);
+            }
+            EXPECT_EQ(x.pruned, y.pruned);
+            EXPECT_EQ(a.active_sh_degree(), std::min(i / 2, 2));
+            EXPECT_EQ(a.active_sh_degree(), b.active_sh_degree());
+            if (i == 2) EXPECT_GT(x.split + x.relocated, 0);
+            if (i >= 4)
+                EXPECT_EQ(x.split + x.cloned + x.relocated + x.exchanged, 0);
+            if (i == 3 || i == 6)
+                EXPECT_LE(
+                    b.cloud().opacity_logits().sigmoid().max().item<float>(),
+                    o.reset_opacity + 1e-6F);
+            EXPECT_LT((a.cloud().means() - b.cloud().means())
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      1e-5F);
+        }
+        EXPECT_ANY_THROW(b.step(camera, target));
+        EXPECT_EQ(b.iteration(), 10u);
+    }
+}
+
+TEST_F(TrainingTest, OptimizesSingleViewAndFreezesZeroRateParameters) {
+    const auto initial = test_cloud(zt::Device(zt::kCUDA), 0);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    zsplat::RenderContext context;
+    zt::Tensor target;
+    auto target_cloud = zsplat::GaussianCloud(initial.means(),
+                                              initial.log_scales(),
+                                              initial.rotations(),
+                                              initial.opacity_logits(),
+                                              initial.sh_dc() + 0.6F,
+                                              initial.sh_rest(),
+                                              0);
+    zsplat::render(target_cloud, camera, {}, context, target);
+
+    zsplat::TrainingOptions options;
+    options.means_lr = 0;
+    options.log_scales_lr = 0;
+    options.rotations_lr = 0;
+    options.opacity_lr = 0;
+    options.sh_dc_lr = 0.04F;
+    options.densify_interval = 0;
+    options.opacity_reset_interval = 0;
+    zsplat::Trainer trainer(initial, options);
+    const float first = trainer.step(camera, target).loss;
+    for (int step = 0; step < 12; ++step) {
+        trainer.step(camera, target);
+    }
+    const auto last = trainer.step(camera, target);
+    EXPECT_LT(last.loss, 0.35F * first);
+    EXPECT_EQ(last.gaussians, 3);
+    EXPECT_EQ(
+        (trainer.cloud().means() - initial.means()).abs().max().item<float>(),
+        0.0F);
+}
+
+TEST_F(TrainingTest, ResumeMatchesContinuousTrainingAfterDensityChanges) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto initial = test_cloud(cuda, 2);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const auto target =
+        zt::full({3, 16, 20}, 0.4F, zt::TensorOptions().device(cuda));
+
+    zsplat::TrainingOptions options;
+    options.dssim_weight = 0;
+    options.sh_interval = 2;
+    options.densify_from = 2;
+    options.densify_until = 5;
+    options.densify_interval = 2;
+    options.densify_grad_threshold = 0;
+    options.clone_scale_fraction = 0.2F;
+    options.opacity_reset_interval = 5;
+    zsplat::Trainer trainer(initial, options);
+    trainer.step(camera, target);
+    EXPECT_EQ(trainer.active_sh_degree(), 0);
+    const auto density = trainer.step(camera, target);
+    EXPECT_EQ(density.cloned, 1);
+    EXPECT_EQ(density.split, 1);
+    EXPECT_EQ(density.pruned, 1);
+    EXPECT_EQ(density.gaussians, 4);
+
+    trainer.step(camera, target);
+    EXPECT_EQ(trainer.active_sh_degree(), 1);
+    trainer.save_checkpoint(path_.string());
+    auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    EXPECT_TRUE(restored.options().render.tight_tile_culling);
+    EXPECT_TRUE(restored.options().render.two_stage_tile_sort);
+    EXPECT_TRUE(restored.options().render.warp_reduce_gradients);
+    EXPECT_TRUE(restored.options().render.split_backward_tiles);
+    EXPECT_EQ(restored.active_sh_degree(), trainer.active_sh_degree());
+    EXPECT_EQ(restored.sample_view(19), trainer.sample_view(19));
+    const auto continuous = trainer.step(camera, target);
+    const auto resumed = restored.step(camera, target);
+    EXPECT_EQ(continuous.iteration, resumed.iteration);
+    EXPECT_EQ(continuous.gaussians, resumed.gaussians);
+    EXPECT_EQ(continuous.cloned, resumed.cloned);
+    EXPECT_EQ(continuous.split, resumed.split);
+    EXPECT_EQ(continuous.pruned, resumed.pruned);
+    EXPECT_GT(continuous.cloned + continuous.split, 0);
+    EXPECT_EQ(trainer.active_sh_degree(), 2);
+    EXPECT_EQ(restored.active_sh_degree(), 2);
+    EXPECT_NEAR(continuous.loss, resumed.loss, 1e-6F);
+
+    const auto a = trainer.cloud();
+    const auto b = restored.cloud();
+    EXPECT_LT((a.means() - b.means()).abs().max().item<float>(), 1e-6F);
+    EXPECT_LT((a.log_scales() - b.log_scales()).abs().max().item<float>(),
+              1e-6F);
+    // Atomic gradient accumulation can change Adam's quaternion update
+    // slightly across separate launches.
+    EXPECT_LT((a.rotations() - b.rotations()).abs().max().item<float>(), 1e-5F);
+    EXPECT_LT((a.sh_dc() - b.sh_dc()).abs().max().item<float>(), 1e-6F);
+    EXPECT_LT((a.sh_rest() - b.sh_rest()).abs().max().item<float>(), 1e-6F);
+    EXPECT_LT(
+        (a.opacity_logits() - b.opacity_logits()).abs().max().item<float>(),
+        1e-6F);
+
+    trainer.step(camera, target);
+    EXPECT_LE(trainer.cloud().opacity_logits().sigmoid().max().item<float>(),
+              options.reset_opacity + 1e-7F);
+}
+
+#endif
+
+}  // namespace zsplat_test

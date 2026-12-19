@@ -31,20 +31,24 @@ add_library(zsplat
     src/Init.cpp
     src/PinholeCamera.cpp
     src/Ply.cpp
-    src/Raster.cpp
-    src/Training.cpp
-    src/TrainingCheckpoint.cpp
-    src/TrainingLoss.cpp)
+    src/raster/Raster.cpp
+    src/density/Density.cpp
+    src/training/TrainingSchedule.cpp
+    src/training/Training.cpp
+    src/training/TrainingCheckpoint.cpp
+    src/training/TrainingLoss.cpp)
 add_library(zsplat::zsplat ALIAS zsplat)
 target_compile_features(zsplat PUBLIC cxx_std_17)
 target_include_directories(zsplat PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>")
-target_include_directories(zsplat PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniply")
+target_include_directories(zsplat PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniply")
 target_link_libraries(zsplat PUBLIC zt::ztensor)
 target_link_libraries(zsplat PRIVATE zsplat_miniply)
 # Strict warnings, mirroring ztensor's configuration (build tree only).
 target_link_libraries(zsplat PRIVATE $<BUILD_INTERFACE:zt::warnings>)
 
-# CUDA rasterizer backend, enabled together with ztensor's CUDA module.
+# CUDA rasterization and densification backends, enabled together with ztensor's CUDA module.
 # CUB ships with the CUDA toolkit and comes along with CUDA::cudart's
 # interface include directories.
 if(BUILD_CUDA_MODULE)
@@ -55,15 +59,15 @@ if(BUILD_CUDA_MODULE)
         set(CMAKE_CUDA_ARCHITECTURES native)
     endif()
     find_package(CUDAToolkit REQUIRED)
-    target_sources(zsplat PRIVATE src/RasterCUDA.cu)
+    target_sources(zsplat PRIVATE src/raster/RasterCUDA.cu src/density/DensityCUDA.cu)
     target_link_libraries(zsplat PRIVATE CUDA::cudart)
 endif()
 
 option(ZSPLAT_BUILD_EXAMPLES "Build zsplat examples" ON)
 option(ZSPLAT_BUILD_VIEWER "Build the Qt/Vulkan Gaussian viewer" OFF)
 if(TARGET CUDA::nvjpeg AND (ZSPLAT_BUILD_EXAMPLES OR ZSPLAT_BUILD_VIEWER))
-    add_library(zsplat_colmap_training STATIC src/ColmapTraining.cpp)
-    target_include_directories(zsplat_colmap_training PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_library(zsplat_colmap_training STATIC src/training/ColmapTraining.cpp)
+    target_include_directories(zsplat_colmap_training PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/training")
     target_link_libraries(zsplat_colmap_training PUBLIC zsplat::zsplat
                           PRIVATE CUDA::nvjpeg CUDA::cudart zt::warnings)
 endif()
@@ -104,9 +108,11 @@ if(BUILD_TESTING)
         tests/test_init.cpp
         tests/test_pinhole_camera.cpp
         tests/test_ply.cpp
-        tests/test_training.cpp)
+        tests/density/test_density.cpp
+        tests/training/test_training.cpp)
+    target_include_directories(zsplat_tests PRIVATE src tests)
     if(BUILD_CUDA_MODULE)
-        target_sources(zsplat_tests PRIVATE tests/test_raster.cpp)
+        target_sources(zsplat_tests PRIVATE tests/raster/test_raster.cpp)
     endif()
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
     target_link_libraries(zsplat_tests PRIVATE zt::warnings)
