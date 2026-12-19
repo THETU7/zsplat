@@ -7,7 +7,9 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "../src/ColmapTraining.h"
 #include "../src/Density.h"
+#include "../src/TrainingLoss.h"
 #include "zsplat/Training.h"
 
 #include <gtest/gtest.h>
@@ -380,7 +382,227 @@ TEST_F(TrainingTest, IgsBudgetAndLegacyCheckpoint) {
     EXPECT_EQ(restored.options().reset_opacity, .01F);
 }
 
+TEST_F(TrainingTest, OptionalLossConfigurationAndCheckpoint) {
+    zsplat::ColmapTrainingConfig config;
+    config.preset = "mrnf";
+    config.losses = "preset,depth=0,opacity=0.02";
+    auto o = resolve_training(config, 2);
+    EXPECT_EQ(o.depth, 0);
+    EXPECT_FLOAT_EQ(o.opacity_regularization, .02F);
+    EXPECT_GT(o.exposure, 0);
+    const zt::Device cpu(zt::kCPU);
+    zsplat::Trainer(test_cloud(cpu, 1), o).save_checkpoint(path_.string());
+    auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    for (auto f : zsplat::loss_fields)
+        EXPECT_EQ(o.*f.value, restored.options().*f.value);
+    for (auto bad : {"unknown=1",
+                     "sh=1,sh=2",
+                     "gradient=-1",
+                     "scale_decay=1.1",
+                     "exposure=nan",
+                     "fine=1x",
+                     "scale="}) {
+        config.losses = bad;
+        EXPECT_ANY_THROW(resolve_training(config, 2));
+    }
+    config.checkpoint = path_;
+    config.preset = "legacy";
+    config.losses = "rank=0";
+    EXPECT_ANY_THROW(resolve_training(config, 2));
+}
+
+TEST(TrainingLoss, ExposureChainAndZeroWeightsMatchPhotometric) {
+    auto raw = zt::full({3, 4, 5}, .3F);
+    raw[0][1][2].fill_(.45F);
+    auto target = zt::full({3, 4, 5}, .7F);
+    zt::Tensor baseline;
+    auto original =
+        zsplat::photometric_loss(raw, target, .2F, baseline).item<float>();
+    auto grad = baseline.clone();
+    zsplat::TrainingStep step{};
+    zsplat::detail::structure_loss(raw - target, {}, grad, step);
+    EXPECT_EQ((grad - baseline).abs().sum().item<float>(), 0);
+    EXPECT_EQ(original + step.losses.gradient + step.losses.fine, original);
+    float derivative = 0;
+    auto eval = [&](float log_gain) {
+        step.exposure_gain = std::exp(log_gain);
+        auto corrected = raw * step.exposure_gain;
+        float photo = zsplat::photometric_loss(corrected, target, .2F, grad)
+                          .item<float>();
+        derivative = zsplat::detail::exposure_backward(
+            corrected, log_gain, .02F, grad, step);
+        return photo + step.losses.exposure;
+    };
+    eval(.1F);
+    auto analytic = derivative;
+    auto pixel = grad[0][1][2].item<float>();
+    constexpr float eps = .002F;
+    auto plus = eval(.1F + eps);
+    auto minus = eval(.1F - eps);
+    EXPECT_NEAR(analytic, (plus - minus) / (2 * eps), 1e-4F);
+    raw[0][1][2].fill_(.45F + eps);
+    plus = eval(.1F);
+    raw[0][1][2].fill_(.45F - eps);
+    minus = eval(.1F);
+    EXPECT_NEAR(pixel, (plus - minus) / (2 * eps), 1e-4F);
+}
+
+TEST(TrainingLoss, StructureFiniteDifferencesAndDisabledPath) {
+    auto residual = zt::zeros({3, 3, 4});
+    auto* x = residual.data_ptr<float>();
+    for (int i = 0; i < 36; ++i) x[i] = float((i + 1) * (i + 1)) * .001F;
+    for (auto field :
+         {&zsplat::LossWeights::gradient, &zsplat::LossWeights::fine}) {
+        zsplat::TrainingOptions o;
+        zt::Tensor grad;
+        auto eval = [&]() {
+            grad = zt::ones_like(residual);
+            zsplat::TrainingStep step{};
+            zsplat::detail::structure_loss(residual, o, grad, step);
+            return step.losses.*field;
+        };
+        EXPECT_EQ(eval(), 0);
+        EXPECT_EQ((grad - 1.F).abs().sum().item<float>(), 0);
+        o.*field = .7F;
+        EXPECT_GT(eval(), 0);
+        auto analytic = grad - 1.F;
+        constexpr float eps = .0005F;
+        for (auto i : {0, 1, 5, 11, 24, 35}) {
+            float v = x[i];
+            x[i] = v + eps;
+            float plus = eval();
+            x[i] = v - eps;
+            float minus = eval();
+            x[i] = v;
+            EXPECT_NEAR(analytic.data_ptr<float>()[i],
+                        (plus - minus) / (2 * eps),
+                        4e-5F);
+        }
+    }
+}
+
+TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
+    auto cloud = test_cloud(zt::Device(zt::kCPU), 1);
+    auto rest = cloud.sh_rest();
+    rest.fill_(.4F);
+    auto o = training_preset(Preset::Mrnf, 2, 11);
+    o.scale_decay = 1;
+    zsplat::RenderGradients g;
+    auto eval = [&](uint64_t iteration) {
+        g.log_scales = zt::zeros_like(cloud.log_scales());
+        g.opacity_logits = zt::zeros_like(cloud.opacity_logits());
+        g.sh_dc = zt::zeros_like(cloud.sh_dc());
+        g.sh_rest = zt::zeros_like(rest);
+        g.density_stats = zt::zeros({3, 5});
+        g.density_stats[0][2].fill_(4.F);
+        zsplat::TrainingStep step{};
+        step.iteration = iteration;
+        zsplat::detail::regularize(cloud, o, g, step);
+        return step;
+    };
+    using W = zsplat::LossWeights;
+    auto check = [&](zsplat::LossField::Member field,
+                     zt::Tensor x,
+                     zt::Tensor& grad,
+                     int i) {
+        o.*field = .7F;
+        auto step = eval(6);
+        EXPECT_GT(step.losses.*field, 0);
+        float analytic = grad.data_ptr<float>()[i];
+        auto& value = x.data_ptr<float>()[i];
+        float v = value;
+        constexpr float eps = .002F;
+        value = v + eps;
+        float plus = eval(6).losses.*field;
+        value = v - eps;
+        float minus = eval(6).losses.*field;
+        value = v;
+        EXPECT_NEAR(analytic, (plus - minus) / (2 * eps), 6e-5F);
+        o.*field = 0;
+    };
+    check(&W::scale_regularization, cloud.log_scales(), g.log_scales, 3);
+    check(&W::rank, cloud.log_scales(), g.log_scales, 3);
+    check(&W::opacity_regularization,
+          cloud.opacity_logits(),
+          g.opacity_logits,
+          0);
+    check(&W::entropy, cloud.opacity_logits(), g.opacity_logits, 0);
+    EXPECT_EQ(g.opacity_logits[1].item<float>(), 0);
+    check(&W::dc, cloud.sh_dc(), g.sh_dc, 0);
+    check(&W::sh, rest, g.sh_rest, 1);
+    o.scale_regularization = 1;
+    EXPECT_EQ(eval(1).scale_weight, 1);
+    EXPECT_EQ(eval(6).scale_weight, .5F);
+    EXPECT_EQ(eval(11).losses.scale_regularization, 0);
+}
+
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    auto cloud = test_cloud(cuda, 0);
+    zsplat::TrainingOptions o;
+    o.dssim_weight = 0;
+    o.exposure = .001F;
+    o.means_lr = o.rotations_lr = o.opacity_lr = o.log_scales_lr = o.sh_dc_lr =
+        0;
+    o.densify_interval = 0;
+    zsplat::Trainer trainer(cloud, o);
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    render(cloud, camera, o.render, context, image);
+    EXPECT_ANY_THROW(trainer.step(camera, image));
+    auto dark = image * .8F, bright = image * 1.2F;
+    for (int i = 0; i < 100; ++i) {
+        trainer.step(camera, dark, 17);
+        trainer.step(camera, bright, 9000000001LL);
+        if (i == 30) {
+            trainer.save_checkpoint(path_.string());
+            auto other = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+            trainer.step(camera, dark, 17);
+            other.step(camera, dark, 17);
+            EXPECT_EQ(trainer.exposure_gain(17), other.exposure_gain(17));
+            trainer = std::move(other);
+        }
+    }
+    EXPECT_NEAR(trainer.exposure_gain(17), .8F, .01F);
+    EXPECT_NEAR(trainer.exposure_gain(9000000001LL), 1.2F, .01F);
+    EXPECT_EQ(trainer.exposure_gain(1), 1);
+}
+
+TEST(TrainingLoss, DepthFiniteDifferencesIncludeBlendAndCenter) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    auto cloud = test_cloud(cuda, 0);
+    auto z = cloud.means()[1][2];
+    auto logit = cloud.opacity_logits()[0];
+    z.fill_(4.F);
+    zsplat::RenderGradients g;
+    auto eval = [&]() {
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        render(cloud, camera, {}, context, image);
+        raster_backward(context, zt::zeros_like(image), g);
+        zsplat::TrainingStep step{};
+        zsplat::detail::depth_loss(cloud, camera, context, 2, .7F, g, step);
+        return step.losses.depth;
+    };
+    auto check = [&](zt::Tensor x, zt::Tensor& grad, int index) {
+        EXPECT_GT(eval(), 0);
+        float analytic = grad.reshape({grad.numel()})[index].item<float>();
+        float v = x.item<float>();
+        constexpr float eps = .01F;
+        x.fill_(v + eps);
+        float plus = eval();
+        x.fill_(v - eps);
+        float minus = eval();
+        x.fill_(v);
+        EXPECT_NEAR(analytic, (plus - minus) / (2 * eps), 1e-4F);
+    };
+    check(z, g.means, 5);
+    check(logit, g.opacity_logits, 0);
+}
+
 TEST_F(TrainingTest, IgsViewMediansAndFallbackTiers) {
     const zt::Device cuda(zt::kCUDA);
     auto opt = zt::TensorOptions().device(cuda);
@@ -529,27 +751,29 @@ TEST_F(TrainingTest, McmcReplaysEntireStateAcrossWindows) {
     o.densify_from = 3;
     o.densify_interval = 3;
     o.seed = 312;
-    auto snapshot = [&](const zsplat::Trainer& t) {
-        t.save_checkpoint(path_.string());
-        std::ifstream file(path_, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(file), {});
-    };
-    zsplat::Trainer continuous(test_cloud(cuda, 1), o),
-        split(test_cloud(cuda, 1), o);
-    for (int i = 1; i <= 9; ++i) {
-        auto a = continuous.step(camera, target);
-        auto b = split.step(camera, target);
-        EXPECT_EQ(a.appended, b.appended);
-        EXPECT_EQ(a.relocated, b.relocated);
-        if (i % 3 == 0) EXPECT_EQ(a.appended, 1);
-        // One pixel avoids nondeterministic parallel reductions. Include
-        // both Adam moments, the partial window and all parameters.
-        auto expected = snapshot(continuous);
-        EXPECT_TRUE(snapshot(split) == expected) << i;
-        split = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    for (auto spec : {"", "preset,exposure=.001"}) {
+        zsplat::configure_losses(o, spec);
+        auto snapshot = [&](const zsplat::Trainer& t) {
+            t.save_checkpoint(path_.string());
+            std::ifstream file(path_, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(file), {});
+        };
+        zsplat::Trainer continuous(test_cloud(cuda, 1), o),
+            split(test_cloud(cuda, 1), o);
+        for (int i = 1; i <= 9; ++i) {
+            auto a = continuous.step(camera, target, i % 2);
+            auto b = split.step(camera, target, i % 2);
+            EXPECT_EQ(a.appended, b.appended);
+            EXPECT_EQ(a.relocated, b.relocated);
+            if (i % 3 == 0) EXPECT_EQ(a.appended, 1);
+            // One pixel avoids nondeterministic parallel reductions. Include
+            // both Adam moments, the partial window and all parameters.
+            auto expected = snapshot(continuous);
+            EXPECT_TRUE(snapshot(split) == expected) << i;
+            split = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        }
     }
 }
-
 TEST_F(TrainingTest, McmcJointCopiesMatchCpuAndResetBothMoments) {
     const zt::Device cuda(zt::kCUDA);
     auto cloud = test_cloud(cuda, 1);

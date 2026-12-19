@@ -3,6 +3,8 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,18 +43,53 @@ struct ColmapTrainingConfig {
     uint64_t total_steps = 0;
     bool abs_gradient = false;
     std::optional<bool> position_noise{};
-    std::string mcmc_sampling{};
+    std::string mcmc_sampling{}, losses{};
     std::optional<int64_t> max_gaussians{};
     // Unset uses RenderOptions for new runs and the saved mode on resume.
     std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
 
+inline void configure_losses(TrainingOptions& o, const std::string& spec) {
+    std::istringstream input(spec);
+    std::string token;
+    std::set<std::string> seen;
+    if (!spec.empty() && spec.back() == ',')
+        throw std::invalid_argument("empty loss name");
+    while (std::getline(input, token, ',')) {
+        if (token == "preset" && seen.empty()) {
+            static_cast<LossWeights&>(o) = loss_preset(o.preset);
+            seen.insert(token);
+            continue;
+        }
+        auto sep = token.find('=');
+        auto key = token.substr(0, sep);
+        bool found = false;
+        for (auto field : loss_fields) {
+            if (key != field.name) continue;
+            if (sep == std::string::npos || !seen.insert(key).second)
+                throw std::invalid_argument("expected unique loss name=weight");
+            auto value = token.substr(sep + 1);
+            size_t end = 0;
+            try {
+                o.*field.value = std::stof(value, &end);
+            } catch (const std::exception&) {
+                throw std::invalid_argument("invalid loss weight: " + value);
+            }
+            if (end != value.size())
+                throw std::invalid_argument("invalid loss weight: " + value);
+            found = true;
+        }
+        if (!found) throw std::invalid_argument("unknown loss: " + key);
+    }
+    validate_losses(o, o.total_steps);
+}
+
 inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                                         float extent) {
     if (!c.checkpoint.empty() &&
-        (c.position_noise || !c.mcmc_sampling.empty() || c.max_gaussians ||
-         !c.density_policy.empty() || c.abs_gradient || c.total_steps ||
-         c.preset != "legacy"))
+        (!c.losses.empty() || c.position_noise || !c.mcmc_sampling.empty() ||
+         c.max_gaussians || !c.density_policy.empty() || c.abs_gradient ||
+         c.total_steps || c.preset != "legacy"))
         throw std::invalid_argument("resume restores training plan");
     if (c.max_gaussians && *c.max_gaussians < 1)
         throw std::invalid_argument("invalid max_gaussians");
@@ -79,6 +116,7 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
     else if (!c.mcmc_sampling.empty() && c.mcmc_sampling != "error")
         throw std::invalid_argument("mcmc_sampling must be error or opacity");
     o.position_noise = c.position_noise.value_or(o.multi_mcmc());
+    configure_losses(o, c.losses);
     o.abs_gradient = c.abs_gradient;
     return o;
 }
@@ -101,7 +139,7 @@ struct ColmapTrainingHooks {
 
 struct HoldoutResult {
     int64_t image_id;
-    float psnr;
+    float psnr, edge_mse;
     zt::Tensor rgb;
 };
 

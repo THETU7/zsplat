@@ -117,6 +117,18 @@ QJsonObject training_status(const TrainingTask& task) {
         {"loss",
          progress.loss ? QJsonValue(*progress.loss)
                        : QJsonValue(QJsonValue::Null)}};
+    QJsonObject weights, terms;
+    for (auto field : loss_fields) {
+        weights[field.name] = progress.weights.*field.value;
+        if (field.value != &LossWeights::scale_decay)
+            terms[field.name] = progress.terms.*field.value;
+    }
+    terms["photometric"] = progress.photometric;
+    result["loss_weights"] = weights;
+    result["loss_terms"] = terms;
+    result["exposure_gain"] = progress.gain;
+    result["image_id"] = static_cast<qint64>(progress.image_id);
+    result["scale_weight"] = progress.scale_weight;
     if (!task.model_path.isEmpty())
         result["artifacts"] =
             QJsonObject{{"model_ply", task.model_path},
@@ -616,6 +628,13 @@ void ViewerWindow::register_tools(McpServer& server) {
           "New training: legacy (default), topk, weighted, error, edge, igs+, "
           "mcmc, mrnf",
           false},
+         {"losses",
+          "string",
+          "New runs: optional preset then comma-separated name=weight "
+          "overrides (0 disables). exposure, scale, scale_decay (fraction "
+          "0..1, finite plan), gradient, fine, rank, depth, sh, dc, entropy, "
+          "opacity. Default all off.",
+          false},
          {"mcmc_sampling",
           "string",
           "MCMC preset and policy only: error (default) or opacity",
@@ -666,6 +685,7 @@ void ViewerWindow::register_tools(McpServer& server) {
             }
             if (args.contains("max_gaussians"))
                 config.max_gaussians = args.value("max_gaussians").toInteger();
+            config.losses = path("losses");
             if (args.contains("mcmc_sampling"))
                 config.mcmc_sampling = path("mcmc_sampling");
             if (args.contains("position_noise"))

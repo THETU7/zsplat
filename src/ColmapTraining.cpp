@@ -210,11 +210,13 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         const auto target = decoder.load((config.images / view.name).string(),
                                          view.camera.intrinsics(),
                                          config.device);
-        const auto result = trainer.step(view.camera, target);
+        const auto result = trainer.step(view.camera, target, view.id);
         if (hooks.step) hooks.step(result, view.id, trainer);
         if (i != config.steps - 1 && result.iteration % 1000 == 0)
             trainer.save_checkpoint(checkpoint);
     }
+    ZT_CHECK(cudaStreamSynchronize(zt::cuda::GetStream()) == cudaSuccess,
+             "training synchronization failed");
     const std::chrono::duration<double> elapsed =
         std::chrono::steady_clock::now() - started;
     const auto rate = static_cast<double>(config.steps) / elapsed.count();
@@ -234,7 +236,22 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
                                      config.device);
     const auto diff = image.clamp(zt::Scalar(0.0F), zt::Scalar(1.0F)) - target;
     const float psnr = -10.0F * std::log10((diff * diff).mean().item<float>());
-    return {true, HoldoutResult{holdout.id, psnr, image.cpu()}, rate};
+    // Fixed target-only edge mask: RGB mean change > 0.1 on either axis.
+    auto mask = zt::zeros_like(target[0]);
+    for (int dim : {1, 2}) {
+        auto n = target.size(dim);
+        if (n < 2) continue;
+        auto edge = (target.slice(dim, 1, n) - target.slice(dim, 0, n - 1))
+                        .abs()
+                        .mean({0});
+        auto dst = mask.slice(dim - 1, 1, n);
+        dst.copy_(dst.maximum(edge));
+    }
+    mask = (mask > .1F).to(zt::kFloat);
+    auto edge_mse =
+        ((diff * diff * mask).sum() / (3.F * mask.sum().maximum(1.F)))
+            .item<float>();
+    return {true, HoldoutResult{holdout.id, psnr, edge_mse, image.cpu()}, rate};
 }
 
 }  // namespace zsplat

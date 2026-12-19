@@ -87,6 +87,7 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.training_views = trainer.options().training_views;
                 progress_.max_gaussians = trainer.options().max_gaussians;
                 const auto& settings = trainer.options();
+                progress_.weights = settings;
                 progress_.preset =
                     preset_names.at(static_cast<size_t>(settings.preset));
                 progress_.igs_budget = settings.scheduled_igs();
@@ -106,7 +107,7 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
             publish(trainer);
         };
         hooks.step = [&](const TrainingStep& step,
-                         int64_t,
+                         int64_t image_id,
                          const Trainer& trainer) {
             {
                 const std::lock_guard<std::mutex> lock(mutex_);
@@ -117,6 +118,11 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                         .rates;
                 progress_.gaussians = step.gaussians;
                 progress_.loss = step.loss;
+                progress_.terms = step.losses;
+                progress_.gain = step.exposure_gain;
+                progress_.image_id = image_id;
+                progress_.photometric = step.photometric;
+                progress_.scale_weight = step.scale_weight;
                 progress_.cloned += step.cloned;
                 progress_.split += step.split;
                 progress_.pruned += step.pruned;

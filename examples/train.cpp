@@ -87,6 +87,13 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                       << result.exchanged << ", refilled " << result.refilled
                       << ", appended " << result.appended << ", relocated "
                       << result.relocated;
+            std::cout << ", photometric " << result.photometric << ", gain "
+                      << result.exposure_gain << ", scale_weight "
+                      << result.scale_weight;
+            for (auto f : zsplat::loss_fields)
+                if (f.value != &zsplat::LossWeights::scale_decay)
+                    std::cout << ", " << f.name << " "
+                              << result.losses.*f.value;
             if (result.igs_target)
                 std::cout << ", igs_target " << result.igs_target
                           << ", igs_recovery " << result.igs_recovery
@@ -108,6 +115,8 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
             << ", noise " << o.position_noise << ", total " << o.total_steps
             << ", cap " << o.max_gaussians << ", extent " << o.scene_extent
             << ", init " << o.init_scale << " " << o.init_opacity;
+        for (auto f : zsplat::loss_fields)
+            std::cout << ", " << f.name << "=" << o.*f.value;
         if (o.scheduled_igs())
             std::cout << ", quadratic IGS+ budget, reset opacity "
                       << o.reset_opacity;
@@ -132,7 +141,7 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
     zsplat_example::write_ppm(holdout.rgb,
                               (output_dir / "holdout.ppm").string());
     std::cout << "held-out image " << holdout.image_id << ", PSNR "
-              << holdout.psnr << " dB\n";
+              << holdout.psnr << " dB, edge MSE " << holdout.edge_mse << "\n";
     std::cout << "Training throughput: " << result.steps_per_second
               << " steps/s\n";
 }
@@ -152,6 +161,8 @@ int main(int argc, char** argv) {
                 const std::string arg = argv[i];
                 if (arg == "--preset" && i + 1 < argc)
                     config.preset = argv[++i];
+                else if (arg == "--losses" && i + 1 < argc)
+                    config.losses = argv[++i];
                 else if (arg == "--total-steps" && i + 1 < argc)
                     config.total_steps = parse_steps(argv[++i]);
                 else if (arg == "--density-policy" && i + 1 < argc)
@@ -193,6 +204,7 @@ int main(int argc, char** argv) {
                   << "       zsplat_train colmap <scene_dir> <image_dir> "
                      "<output_dir> <steps> [checkpoint] [--preset "
                      "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
+                     "[--losses preset|name=weight,...] "
                      "[--mip-variance "
                      "pixels_squared] [--smooth-3d] [--density-policy "
                      "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "

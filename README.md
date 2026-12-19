@@ -122,6 +122,36 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 从稀疏点初始化时将配置中的 `init_scale`、`init_opacity` 传给 `init_from_points`。
 直接构造 Trainer 时会保留传入高斯的初值。
 
+### 曝光和可选损失
+
+新任务可用 `--losses` 传逗号分隔的 `名称=权重`。省略时所有新增项关闭。
+首项写 `preset` 可先加载下表中的实验组合，再覆盖单项。权重须有限且非负，0 关闭。
+续训省略此选项。V13 保存权重及按图像 ID 索引的曝光和 Adam 状态。
+新增项全部关闭时仍写原版本，V1–V12 恢复时也全部关闭。
+
+```sh
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/loss-test 200 \
+    --preset mrnf --total-steps 200 --max-gaussians 58000 --losses preset,depth=0
+```
+
+| 训练预设 | `--losses preset` |
+| --- | --- |
+| mrnf | `exposure=.001,scale=.01,scale_decay=1,gradient=.05,fine=.02,rank=.001,depth=.01,sh=.001,dc=.0001,entropy=.001` |
+| mcmc | `scale=.01,opacity=.01` |
+| igs+ | `gradient=.05,fine=.02` |
+| vanilla、legacy | 全关 |
+
+各策略也可单独指定任意项。只有 `scale_decay` 需要有限计划，范围 [0,1]。
+C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别对应
+`scale_regularization`、`opacity_regularization`），或用
+`static_cast<zsplat::LossWeights&>(options) = zsplat::loss_preset(options.preset);`。
+曝光开启时调用 `trainer.step(camera, target, image_id)`，同一张图的非负 ID 跨续训保持不变。
+`trainer.exposure_gain(id)` 查询当前增益，未见图像返回 1。留出图、预览与导出始终使用原模型。
+
+日志中 `loss` 等于 `photometric` 加各项加权贡献。`gain` 为本步前向增益，
+`scale_weight` 为当前尺度权重。留出评估打印 PSNR 和边缘 RGB MSE。
+详见[公式和双场景消融](docs/DENSIFICATION_ROADMAP.md#2e--曝光损失与正则化)。
+
 ### 致密化策略
 
 新训练通过 `--density-policy` 选择策略。梯度策略包括 `legacy`、`topk`、`weighted`。`legacy` 按输入行顺序分配剩余名额。

@@ -130,12 +130,20 @@ def check_training(client, scene, images, output):
     resumed = start("mcmc-resume", 1, checkpoint_path=state["artifacts"]["training_checkpoint"])
     state = wait_for_task(client, resumed, "complete")
     assert state["mcmc_sampling"] == "opacity" and not state["position_noise"]
-    planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000)
+    client.call("training.start", **args, output_path=str(output / "bad-loss"),
+                losses="depth=-1", error="invalid_argument")
+    planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000,
+                    losses="preset,dc=0")
     state = wait_for_task(client, planned, "complete")
     assert state["preset"] == state["density_policy"] == "mrnf"
     assert state["total_steps"] == 8 and state["active_sh_degree"] == 2
     resumed = start("planned-resume", 6, checkpoint_path=state["artifacts"]["training_checkpoint"])
     final = wait_for_task(client, resumed, "complete")
+    assert final["loss_weights"] == state["loss_weights"]
+    assert final["loss_weights"]["depth"] > 0 and final["loss_weights"]["dc"] == 0
+    assert final["scale_weight"] == 0 and state["scale_weight"] > 0
+    assert final["image_id"] != 1 and final["exposure_gain"] > 0
+    assert abs(sum(final["loss_terms"].values()) - final["loss"]) < 1e-6
     assert final["training_iteration"] == final["total_steps"] == 8
     assert final["training_views"] == state["training_views"] > 1
     assert final["learning_rates"]["means"] < state["learning_rates"]["means"]

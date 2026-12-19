@@ -196,6 +196,19 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 `grow_until`、`refine_until`、`active_sh_degree`。完成更新后 `learning_rates`
 报告最近一步各参数组的实际学习率。`target_iteration` 仍表示本次任务的目标迭代。
 
+### 曝光与损失
+
+新建训练时，**Loss weights** 与 `training.start` 的可选字符串 `losses`
+共用[权重解析和预设](../README.md#曝光和可选损失)。例如
+`{"preset":"mrnf","losses":"preset,depth=0,gradient=.03"}`。
+留空关闭所有附加项。续训时输入框禁用，Agent 省略该参数。
+悬停 **Loss** 查看最近一步的分项。调用 `training.get_status` 读取
+`loss_weights`（解析后配置）、`scale_weight`（当前尺度权重）、
+`image_id`、`exposure_gain`（前向增益）和 `loss_terms`。
+有训练结果时，`loss_terms` 各项之和为 `loss`，包括校正后的 `photometric`；
+`exposure` 仅计对数增益先验。预览保持单位增益。
+
+
 ## 致密化策略
 
 新训练对话框的 **Density policy** 和 **AbsGS** 分别对应 `training.start` 的

@@ -1,5 +1,6 @@
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -25,6 +26,7 @@ constexpr std::array<char, 8> kMagicV9{'Z', 'S', 'T', 'R', 'A', 'I', 'N', '9'};
 constexpr std::array<char, 8> kMagicV10{'Z', 'S', 'T', 'R', 'A', 'I', '1', '0'};
 constexpr std::array<char, 8> kMagicV11{'Z', 'S', 'T', 'R', 'A', 'I', '1', '1'};
 constexpr std::array<char, 8> kMagicV12{'Z', 'S', 'T', 'R', 'A', 'I', '1', '2'};
+constexpr std::array<char, 8> kMagicV13{'Z', 'S', 'T', 'R', 'A', 'I', '1', '3'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -161,6 +163,21 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
+    // V13 prefixes the unchanged V1–V12 payload with image-level state.
+    bool extended = false;
+    for (auto f : loss_fields) extended |= options_.*f.value != 0;
+    if (extended) {
+        write_value(stream, kMagicV13);
+        for (auto f : loss_fields) write_value(stream, options_.*f.value);
+        write_value(stream, static_cast<uint64_t>(exposures_.size()));
+        for (const auto& [id, e] : exposures_) {
+            write_value(stream, id);
+            write_value(stream, e.updates);
+            write_value(stream, e.log_gain);
+            write_value(stream, e.first);
+            write_value(stream, e.second);
+        }
+    }
     write_value(stream,
                 options_.scheduled_igs()   ? kMagicV12
                 : options_.multi_mcmc()    ? kMagicV11
@@ -230,6 +247,33 @@ Trainer Trainer::load_checkpoint(const std::string& path,
 
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
+    TrainingOptions options;
+    std::map<int64_t, Exposure> exposures;
+    uint64_t updates = 0;
+    if (magic == kMagicV13) {
+        for (auto f : loss_fields) read_value(stream, options.*f.value);
+        uint64_t count = 0;
+        read_value(stream, count);
+        ZT_CHECK(!count || options.exposure > 0, "unexpected exposure state");
+        for (uint64_t i = 0; i < count; ++i) {
+            int64_t id = 0;
+            Exposure e;
+            read_value(stream, id);
+            read_value(stream, e.updates);
+            read_value(stream, e.log_gain);
+            read_value(stream, e.first);
+            read_value(stream, e.second);
+            ZT_CHECK(id >= 0 && e.updates &&
+                         e.updates <=
+                             std::numeric_limits<uint64_t>::max() - updates &&
+                         std::abs(e.log_gain) <= 4 && std::isfinite(e.first) &&
+                         std::isfinite(e.second) && e.second >= 0 &&
+                         exposures.emplace(id, e).second,
+                     "invalid exposure state");
+            updates += e.updates;
+        }
+        read_value(stream, magic);
+    }
     const bool adaptive = magic == kMagicV10;
     const bool multi = magic == kMagicV11;
     const bool igs = magic == kMagicV12;
@@ -252,7 +296,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
              "invalid dimensions in training checkpoint");
     state.active_sh_degree = active_degree;
 
-    TrainingOptions options;
+    ZT_CHECK(!options.exposure || updates == state.iteration,
+             "invalid exposure update count");
     visit_options(options, [&](auto& value) { read_value(stream, value); });
 
     uint8_t mode = 0;
@@ -358,6 +403,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
              "invalid training checkpoint payload length");
 
     Trainer trainer(options, max_degree, std::move(state));
+    trainer.exposures_ = std::move(exposures);
     auto& restored = trainer.state_;
     for (auto* group :
          {&restored.parameters, &restored.first, &restored.second}) {

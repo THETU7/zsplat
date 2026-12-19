@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -23,7 +24,34 @@ enum class DensityPolicy : uint8_t {
 inline bool uses_maps(DensityPolicy p) { return p >= DensityPolicy::Error; }
 enum class TrainingPreset : uint8_t { Legacy, Vanilla, Mrnf, Mcmc, Igs };
 enum class McmcSampling : uint8_t { Legacy, Opacity, Error };
-struct TrainingOptions {
+// Zero disables each term. Exposure weights the squared log-gain prior.
+// scale_decay is the fraction removed linearly over the complete plan.
+struct LossWeights {
+    float exposure = 0, scale_regularization = 0, scale_decay = 0, gradient = 0,
+          fine = 0, rank = 0, depth = 0, sh = 0, dc = 0, entropy = 0,
+          opacity_regularization = 0;
+};
+struct LossField {
+    const char* name;
+    using Member = float LossWeights::*;
+    Member value;
+};
+inline constexpr std::array<LossField, 11> loss_fields{
+    {{"exposure", &LossWeights::exposure},
+     {"scale", &LossWeights::scale_regularization},
+     {"scale_decay", &LossWeights::scale_decay},
+     {"gradient", &LossWeights::gradient},
+     {"fine", &LossWeights::fine},
+     {"rank", &LossWeights::rank},
+     {"depth", &LossWeights::depth},
+     {"sh", &LossWeights::sh},
+     {"dc", &LossWeights::dc},
+     {"entropy", &LossWeights::entropy},
+     {"opacity", &LossWeights::opacity_regularization}}};
+// Optional experimental profile. training_preset alone keeps these off.
+LossWeights loss_preset(TrainingPreset);
+void validate_losses(const LossWeights&, uint64_t total_steps);
+struct TrainingOptions : LossWeights {
     // Resolved values. Legacy keeps the original unlimited constant schedule.
     TrainingPreset preset = TrainingPreset::Legacy;
     uint64_t total_steps = 0, grow_until = 0;
@@ -36,8 +64,6 @@ struct TrainingOptions {
                density_policy == DensityPolicy::Mrnf && training_views > 0;
     }
     McmcSampling mcmc_sampling = McmcSampling::Legacy;
-    // Reserved for 2E. Nonzero weights are not supported yet.
-    float scale_regularization = 0, opacity_regularization = 0;
     bool multi_mcmc() const {
         return preset == TrainingPreset::Mcmc &&
                density_policy == DensityPolicy::Mcmc &&
@@ -112,6 +138,9 @@ struct TrainingStep {
     // IGS+ target for this Refine (zero otherwise), and fallback draws.
     int64_t igs_target = 0, edge_fallback = 0, uniform_fallback = 0;
     bool igs_recovery = false;
+    float photometric = 0, exposure_gain = 1, scale_weight = 0;
+    LossWeights
+        losses{};  // Weighted contributions (scale_decay is metadata only).
 };
 
 // Mean (1-weight)*L1 + weight*(1-SSIM)/2, with a zero-padded 11x11
@@ -146,7 +175,12 @@ public:
 
     // Target is float32 RGB [3,H,W] on the cloud's device. Same trainer
     // operations must be serialized on the caller's current zt CUDA stream.
-    TrainingStep step(const PinholeCamera& camera, const zt::Tensor& target);
+    // Exposure requires a stable nonnegative training image ID. Never pass
+    // held-out targets to step. cloud() and active_cloud() are uncorrected.
+    TrainingStep step(const PinholeCamera& camera,
+                      const zt::Tensor& target,
+                      int64_t image_id = -1);
+    float exposure_gain(int64_t image_id) const;
 
     // Versioned binary snapshot (native byte order), including the options,
     // iteration, SH degree, parameters, Adam moments and density statistics.
@@ -179,6 +213,12 @@ private:
     GaussianCloud cloud_for(const State& state, int degree) const;
     void update_density(State& next, TrainingStep& result, bool grow) const;
 
+    struct Exposure {
+        uint64_t updates = 0;
+        float log_gain = 0, first = 0, second = 0;
+    };
+    // Updated only on successful step, independent of Gaussian row order.
+    std::map<int64_t, Exposure> exposures_;
     TrainingOptions options_;
     int max_sh_degree_;
     State state_;

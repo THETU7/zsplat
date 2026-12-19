@@ -146,6 +146,14 @@ void TrainingPanel::configure() {
     auto* policy = new QComboBox(&dialog);
     policy->addItem(tr("Preset default"));
     for (auto name : policy_names) policy->addItem(QString::fromLatin1(name));
+    auto* losses =
+        new QLineEdit(QString::fromStdString(config_.losses), &dialog);
+    losses->setPlaceholderText(tr("Off, or e.g. preset,depth=0,sh=0.001"));
+    losses->setToolTip(
+        tr("Optional preset followed by comma-separated name=weight overrides. "
+           "Zero disables. Names: exposure, scale, scale_decay (0–1), "
+           "gradient, fine, rank, depth, sh, dc, entropy, opacity."));
+    form->addRow(tr("Loss weights"), losses);
     auto* sampling = new QComboBox(&dialog);
     sampling->addItems({"error", "opacity"});
     sampling->setCurrentText(QString::fromStdString(config_.mcmc_sampling));
@@ -179,6 +187,7 @@ void TrainingPanel::configure() {
         balanced->setEnabled(mip->isEnabled());
         smooth->setEnabled(mip->isEnabled());
         policy->setEnabled(mip->isEnabled());
+        losses->setEnabled(mip->isEnabled());
         preset->setEnabled(mip->isEnabled());
         auto kind = parse_preset(preset->currentText().toStdString());
         total->setEnabled(mip->isEnabled() && kind != TrainingPreset::Legacy);
@@ -217,6 +226,7 @@ void TrainingPanel::configure() {
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
                 config.smooth_3d = smooth->isChecked();
+                config.losses = losses->text().trimmed().toStdString();
                 config.preset = preset->currentText().toStdString();
                 if (total->isEnabled())
                     config.total_steps = static_cast<uint64_t>(total->value());
@@ -356,6 +366,15 @@ void TrainingPanel::tick() {
         if (displayed) model_iteration_->setText(QString::number(*displayed));
         if (progress.loss) {
             loss_->setText(QString::number(*progress.loss, 'g', 5));
+            QString details = tr("Photometric %1, gain %2")
+                                  .arg(progress.photometric)
+                                  .arg(progress.gain);
+            for (auto f : loss_fields)
+                if (progress.weights.*f.value > 0 &&
+                    f.value != &LossWeights::scale_decay)
+                    details += QString("\n%1 %2").arg(f.name).arg(
+                        progress.terms.*f.value);
+            loss_->setToolTip(details);
             density_->setText(tr("%1 / %2 / %3 / %4")
                                   .arg(progress.cloned)
                                   .arg(progress.split)

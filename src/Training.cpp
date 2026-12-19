@@ -10,6 +10,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "Density.h"
+#include "TrainingLoss.h"
 #ifdef BUILD_CUDA_MODULE
 #include "RasterCUDA.h"
 #endif
@@ -88,9 +89,7 @@ void validate_options(const TrainingOptions& options) {
                  (options.mcmc_sampling == McmcSampling::Legacy ||
                   options.multi_mcmc()),
              "invalid MCMC sampling");
-    ZT_CHECK(options.scale_regularization == 0 &&
-                 options.opacity_regularization == 0,
-             "regularization is not implemented");
+    validate_losses(options, options.total_steps);
     ZT_CHECK(std::isfinite(options.render.scale_modifier) &&
                  options.render.scale_modifier > 0.0F,
              "render scale modifier must be finite and positive");
@@ -384,8 +383,15 @@ std::size_t Trainer::sample_view(std::size_t view_count) const {
                                                       view_count - 1)(random);
 }
 
+float Trainer::exposure_gain(int64_t id) const {
+    auto it = exposures_.find(id);
+    return it == exposures_.end() ? 1.F : std::exp(it->second.log_gain);
+}
 TrainingStep Trainer::step(const PinholeCamera& camera,
-                           const zt::Tensor& target) {
+                           const zt::Tensor& target,
+                           int64_t image_id) {
+    ZT_CHECK(!options_.exposure || image_id >= 0,
+             "exposure requires a training image ID");
     const auto& intrinsics = camera.intrinsics();
     const auto device = state_.parameters[kMeans].device();
     ZT_CHECK(device.is_cuda(), "training steps require a CUDA cloud");
@@ -410,6 +416,14 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     zt::Tensor image;
     const auto active = cloud_for(next, next.active_sh_degree);
     render(active, camera, options_.render, context, image);
+    TrainingStep result{next.iteration, 0, context.size, 0, 0, 0};
+    Exposure exposure;
+    if (options_.exposure) {
+        auto it = exposures_.find(image_id);
+        if (it != exposures_.end()) exposure = it->second;
+        result.exposure_gain = std::exp(exposure.log_gain);
+        image = image * result.exposure_gain;
+    }
     zt::Tensor image_gradient, contrast;
     const bool collecting = options_.densify_interval &&
                             next.iteration < options_.densify_until &&
@@ -424,8 +438,27 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                          options_.dssim_weight,
                          image_gradient,
                          (adaptive || peak_error) ? &contrast : nullptr);
-    const float loss_value = loss.item<float>();
-    ZT_CHECK(std::isfinite(loss_value), "training loss is not finite");
+    result.photometric = loss.item<float>();
+    if (options_.gradient || options_.fine)
+        detail::structure_loss(
+            image - target, options_, image_gradient, result);
+    if (options_.exposure) {
+        float grad = detail::exposure_backward(image,
+                                               exposure.log_gain,
+                                               options_.exposure,
+                                               image_gradient,
+                                               result);
+        ++exposure.updates;
+        exposure.first = .9F * exposure.first + .1F * grad;
+        exposure.second = .999F * exposure.second + .001F * grad * grad;
+        ZT_CHECK(std::isfinite(exposure.second), "invalid exposure gradient");
+        double n = static_cast<double>(exposure.updates);
+        auto delta =
+            .01 * exposure.first / (1 - std::pow(.9, n)) /
+            (std::sqrt(exposure.second / (1 - std::pow(.999, n))) + 1e-8);
+        exposure.log_gain = std::clamp(
+            static_cast<float>(exposure.log_gain - delta), -4.F, 4.F);
+    }
     RenderGradients grads;
     zt::Tensor maps;
 #ifdef BUILD_CUDA_MODULE
@@ -434,11 +467,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         maps = raster_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
-    raster_backward(context,
-                    image_gradient,
-                    grads,
-                    collecting && (options_.abs_gradient || maps.defined()),
-                    maps);
+    raster_backward(
+        context,
+        image_gradient,
+        grads,
+        options_.entropy > 0 ||
+            (collecting && (options_.abs_gradient || maps.defined())),
+        maps);
 #ifdef BUILD_CUDA_MODULE
     if (maps.defined())
         next.window = raster_cuda::accumulate(
@@ -450,6 +485,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                       std::min(intrinsics.width, intrinsics.height)));
 #endif
 
+    detail::depth_loss(active,
+                       camera,
+                       context,
+                       options_.scene_extent,
+                       options_.depth,
+                       grads,
+                       result);
     if (!options_.smoothing_views.empty() && active.size() > 0) {
         const auto ratio =
             ((next.parameters[kLogScales] - active.log_scales()) * 2.0F).exp();
@@ -462,6 +504,23 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
             d_log_opacity * (-next.parameters[kOpacity]).sigmoid();
     }
 
+    const auto& p = next.parameters;
+    if (options_.smoothing_views.empty())
+        detail::regularize(active, options_, grads, result);
+    else
+        detail::regularize({p[kMeans],
+                            p[kLogScales],
+                            p[kRotations],
+                            p[kOpacity],
+                            p[kShDc],
+                            active.sh_rest(),
+                            next.active_sh_degree},
+                           options_,
+                           grads,
+                           result);
+    result.loss = result.photometric;
+    for (auto field : loss_fields) result.loss += result.losses.*field.value;
+    ZT_CHECK(std::isfinite(result.loss), "training loss is not finite");
     const Parameters gradients = {grads.means,
                                   grads.log_scales,
                                   grads.rotations,
@@ -516,7 +575,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                  schedule.rates[kMeans],
                                  options_.seed + next.iteration);
 #endif
-    TrainingStep result{next.iteration, loss_value, context.size, 0, 0, 0};
+
     if (collecting) {
         const auto radius = context.radii.to(zt::kFloat);
         if (!uses_maps(options_.density_policy)) {
@@ -555,6 +614,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         next.second[kOpacity] = zt::zeros_like(next.second[kOpacity]);
     }
     result.gaussians = next.parameters[kMeans].size(0);
+    if (options_.exposure) exposures_[image_id] = exposure;
     state_ = std::move(next);
     return result;
 }
