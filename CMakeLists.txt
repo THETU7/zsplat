@@ -125,6 +125,7 @@ if(BUILD_TESTING)
         tests/test_ply.cpp
         tests/density/test_density.cpp
         tests/density/test_igs.cpp
+        tests/training/test_jpeg_cache.cpp
         tests/training/test_training.cpp)
     target_include_directories(zsplat_tests PRIVATE src tests)
     if(BUILD_CUDA_MODULE)

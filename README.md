@@ -61,6 +61,17 @@ SCENE=/path/to/360_v2/bicycle
     build-cuda/bicycle/training.ckpt
 ```
 
+COLMAP 训练按需在主机内存中缓存 JPEG 压缩数据，默认每个任务最多 512 MiB。
+启动 CLI、Viewer 或 MCP 服务前可设置环境变量 `ZSPLAT_JPEG_CACHE_MIB`，值为非负
+整数，设为 `0` 关闭缓存。超出容量时先淘汰最久未使用的图像，单张超过上限则
+直接读取，保留已有缓存。上限只计缓存的 JPEG 字节，不包括索引、读取中的临时
+数据和解码张量。命中后仍需 nvJPEG 解码。训练期间请保持源文件不变，任务结束
+后释放缓存，断点续训时重新填充。
+
+```sh
+ZSPLAT_JPEG_CACHE_MIB=128 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/cache128 600
+```
+
 [Mip-Splatting 抗混叠](docs/RASTER.md#mip-splatting-抗混叠) 的两项滤波默认都关闭。
 新训练可单独添加 `--mip-variance 0.1` 或 `--smooth-3d`，也可一起使用。
 续训由断点恢复。3D 平滑已写入 PLY，2D 方差需在渲染时指定相同的值。

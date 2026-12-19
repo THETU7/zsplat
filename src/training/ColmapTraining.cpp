@@ -6,14 +6,14 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <fstream>
-#include <iterator>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 
 #include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
+#include "JpegCache.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Init.h"
 #include "zsplat/Ply.h"
@@ -30,7 +30,7 @@ void check_jpeg(nvjpegStatus_t status, const std::string& context) {
 
 class JpegDecoder {
 public:
-    JpegDecoder() {
+    explicit JpegDecoder(JpegCache& cache) : cache_(cache) {
         nvjpegHandle_t handle = nullptr;
         check_jpeg(nvjpegCreateSimple(&handle), "decoder initialization");
         handle_.reset(handle);
@@ -42,20 +42,15 @@ public:
     zt::Tensor load(const std::string& path,
                     const PinholeIntrinsics& intrinsics,
                     const zt::Device& device) const {
-        std::ifstream file(path, std::ios::binary);
-        ZT_CHECK(file.good(), "could not open {}", path);
-        const std::vector<unsigned char> bytes(
-            (std::istreambuf_iterator<char>(file)),
-            std::istreambuf_iterator<char>());
-        ZT_CHECK(!bytes.empty() && !file.bad(), "could not read {}", path);
+        const auto bytes = cache_.load(path);
 
         int components = 0;
         nvjpegChromaSubsampling_t subsampling{};
         std::array<int, NVJPEG_MAX_COMPONENT> widths{};
         std::array<int, NVJPEG_MAX_COMPONENT> heights{};
         check_jpeg(nvjpegGetImageInfo(handle_.get(),
-                                      bytes.data(),
-                                      bytes.size(),
+                                      bytes->data(),
+                                      bytes->size(),
                                       &components,
                                       &subsampling,
                                       widths.data(),
@@ -80,8 +75,8 @@ public:
         const auto stream = zt::cuda::GetStream();
         check_jpeg(nvjpegDecode(handle_.get(),
                                 state_.get(),
-                                bytes.data(),
-                                bytes.size(),
+                                bytes->data(),
+                                bytes->size(),
                                 NVJPEG_OUTPUT_RGB,
                                 &output,
                                 stream),
@@ -95,6 +90,7 @@ public:
     }
 
 private:
+    JpegCache& cache_;
     std::unique_ptr<nvjpegHandle, decltype(&nvjpegDestroy)> handle_{
         nullptr, nvjpegDestroy};
     std::unique_ptr<nvjpegJpegState, decltype(&nvjpegJpegStateDestroy)> state_{
@@ -152,6 +148,7 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
                                   bool evaluate_holdout) {
     ZT_CHECK(config.steps > 0, "steps must be a positive integer");
     ZT_CHECK(config.device.is_cuda(), "COLMAP training requires CUDA");
+    JpegCache cache(jpeg_cache_limit(std::getenv("ZSPLAT_JPEG_CACHE_MIB")));
     auto scene = load_colmap_sparse(
         {(config.scene / "sparse/0").string(), config.images.string()});
     ZT_CHECK(scene.images.size() >= 2, "need training and held-out views");
@@ -202,7 +199,7 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     if (hooks.ready) hooks.ready(views, scene.points.xyz, trainer);
 
     std::filesystem::create_directories(config.output);
-    JpegDecoder decoder;
+    JpegDecoder decoder(cache);
     const auto checkpoint = (config.output / "training.ckpt").string();
     const auto started = std::chrono::steady_clock::now();
     for (uint64_t i = 0; i < config.steps; ++i) {
@@ -221,6 +218,11 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     const std::chrono::duration<double> elapsed =
         std::chrono::steady_clock::now() - started;
     const auto rate = static_cast<double>(config.steps) / elapsed.count();
+    ZT_LOG_INFO("JPEG cache: {} hits, {} misses, {} evictions, {} bytes",
+                cache.hits(),
+                cache.misses(),
+                cache.evictions(),
+                cache.used_bytes());
 
     if (stopped()) return {};
     if (hooks.finished) hooks.finished(trainer);
