@@ -92,6 +92,10 @@ void Trainer::update_density(State& next,
     commit_rows(next, reserved, detach, &plan);
 #ifdef BUILD_CUDA_MODULE
     density_cuda::synchronize_refine(device);
+    if (trace_refine_) {
+        result.source_rows = plan.index;
+        result.retained = plan.keep;
+    }
     memory.capacity = capacity();
     memory.allocations = allocations_;
     memory.milliseconds = std::chrono::duration<double, std::milli>(

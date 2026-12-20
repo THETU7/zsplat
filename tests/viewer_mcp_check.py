@@ -142,16 +142,26 @@ def check_training(client, scene, images, output):
     client.call("training.start", **args, output_path=str(output / "bad-loss"),
                 losses="depth=-1", error="invalid_argument")
     planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000,
-                    losses="preset,dc=0")
+                    losses="preset,dc=0", benchmark=True, seed=17)
     state = wait_for_task(client, planned, "complete")
     assert state["preset"] == state["density_policy"] == "mrnf"
+    assert state["benchmark"] and state["seed"] == 17
+    for key in ("split", "views", "curve", "refine"):
+        assert Path(state["artifacts"][key]).stat().st_size > 0
+    split = Path(state["artifacts"]["split"]).read_text().splitlines()[1:]
+    held = {int(row.split("\t")[1]) for row in split if row.startswith("test\t")}
+    assert len(held) == state["held_out"] == (len(split) + 7) // 8
+    assert state["training_views"] == len(split) - len(held)
+    assert state["image_id"] not in held
+    assert (output / "planned" / "2" / f"{min(held)}.rgb").is_file()
     assert state["total_steps"] == 8 and state["active_sh_degree"] == 2
     resumed = start("planned-resume", 6, checkpoint_path=state["artifacts"]["training_checkpoint"])
     final = wait_for_task(client, resumed, "complete")
     assert final["loss_weights"] == state["loss_weights"]
     assert final["loss_weights"]["depth"] > 0 and final["loss_weights"]["dc"] == 0
     assert final["scale_weight"] == 0 and state["scale_weight"] > 0
-    assert final["image_id"] != 1 and final["exposure_gain"] > 0
+    assert final["seed"] == 17 and final["held_out"] == len(held)
+    assert final["image_id"] not in held and final["exposure_gain"] > 0
     assert abs(sum(final["loss_terms"].values()) - final["loss"]) < 1e-6
     assert final["training_iteration"] == final["total_steps"] == 8
     assert final["training_views"] == state["training_views"] > 1

@@ -91,6 +91,8 @@ struct TrainingOptions : LossWeights {
     float sh_rest_lr = 0.000125F;
     float dssim_weight = 0.2F;
 
+    // COLMAP benchmark image IDs in filename order, every eighth held out.
+    std::vector<int64_t> benchmark_ids{};
     uint64_t seed = 0;
     // Zero activates all available SH coefficients immediately.
     uint64_t sh_interval = 1000;
@@ -149,6 +151,8 @@ struct TrainingStep {
     int64_t igs_target = 0, edge_fallback = 0, uniform_fallback = 0;
     bool igs_recovery = false;
     RefineMemory memory{};
+    // Optional read-only destination-to-source mapping and moment retention.
+    zt::Tensor source_rows{}, retained{};
     float photometric = 0, exposure_gain = 1, scale_weight = 0;
     LossWeights
         losses{};  // Weighted contributions (scale_decay is metadata only).
@@ -194,6 +198,10 @@ public:
                       const zt::Tensor& target,
                       int64_t image_id = -1);
     float exposure_gain(int64_t image_id) const;
+
+    // Opt in to the per-step source_rows and retained tensors. This does
+    // not alter the training trajectory and is not saved with checkpoints.
+    void trace_refine(bool enable) { trace_refine_ = enable; }
 
     // Runtime ceiling on additional Refine memory. Zero uses device headroom.
     // Reapply after loading a checkpoint.
@@ -251,6 +259,7 @@ private:
     int max_sh_degree_;
     State state_;         // Active prefix only, including checkpoint payload.
     RowBuffers storage_;  // Full row buffers, including free tail.
+    bool trace_refine_ = false;
     uint64_t allocations_ = 1, refine_budget_ = 0;
 };
 

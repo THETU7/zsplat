@@ -162,6 +162,13 @@ void TrainingPanel::configure() {
     noise->addItems({tr("Preset default"), tr("On"), tr("Off")});
     if (config_.position_noise)
         noise->setCurrentIndex(*config_.position_noise ? 1 : 2);
+    auto* seed = new QSpinBox(&dialog);
+    seed->setRange(0, 2147483647);
+    seed->setValue(static_cast<int>(config_.seed));
+    form->addRow(tr("Training seed"), seed);
+    auto* benchmark = new QCheckBox(&dialog);
+    benchmark->setChecked(config_.benchmark);
+    form->addRow(tr("Benchmark (hold out every 8th view)"), benchmark);
     auto* cap = new QSpinBox(&dialog);
     cap->setRange(0, 2147483647);
     cap->setSpecialValueText(tr("Preset default"));
@@ -205,6 +212,8 @@ void TrainingPanel::configure() {
                              effective == DensityPolicy::Mcmc);
         abs_gradient->setEnabled(mip->isEnabled() && !maps);
         noise->setEnabled(mip->isEnabled() && maps);
+        seed->setEnabled(mip->isEnabled());
+        benchmark->setEnabled(total->isEnabled());
         cap->setEnabled(mip->isEnabled());
         start->setEnabled(!scene->text().trimmed().isEmpty() &&
                           !images->text().trimmed().isEmpty() &&
@@ -229,6 +238,9 @@ void TrainingPanel::configure() {
                 static_cast<uint64_t>(steps->value())};
             config.refine_mib = memory->value();
             if (config.checkpoint.empty()) {
+                config.seed = seed->value();
+                config.benchmark =
+                    benchmark->isEnabled() && benchmark->isChecked();
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
                 config.smooth_3d = smooth->isChecked();

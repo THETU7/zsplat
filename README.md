@@ -86,6 +86,17 @@ CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新
 Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
 阶数、全部模型参数、Adam 动量和增密统计。
 
+### 多视角评测
+
+新建有调度的训练可加 `--seed 0 --benchmark`。例如以下命令在同一条 30000 步轨迹上采集 7000 和 30000 步结果。
+
+```bash
+./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" "$OUT" 30000 \
+  --preset vanilla --seed 0 --max-gaussians 500000 --benchmark
+```
+
+按文件名从第一张开始每八张留出一张。输出含划分、逐图指标、训练曲线、Refine 统计和待评分的渲染图。CLI 最后打印的单图 PSNR 仅供预览。多视角 LPIPS、参考实现和批量汇总见 [2G 对照](docs/2g/README.md)。普通训练仍按最小 ID 留出一张。
+
 ### 训练预设与总步数
 
 `--preset` 选择完整训练预设，`--density-policy` 可单独覆盖候选策略。省略预设时沿用

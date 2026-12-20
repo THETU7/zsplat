@@ -88,6 +88,10 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.refine_mib = config.refine_mib;
                 progress_.max_gaussians = trainer.options().max_gaussians;
                 const auto& settings = trainer.options();
+                progress_.seed = settings.seed;
+                progress_.benchmark = config.benchmark;
+                progress_.held_out =
+                    settings.benchmark_ids.empty() ? 1 : (views.size() + 7) / 8;
                 progress_.weights = settings;
                 progress_.preset =
                     preset_names.at(static_cast<size_t>(settings.preset));

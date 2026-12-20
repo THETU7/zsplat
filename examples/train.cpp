@@ -168,7 +168,14 @@ int main(int argc, char** argv) {
                 argv[2], argv[3], argv[4], {}, parse_steps(argv[5])};
             for (int i = 6; i < argc; ++i) {
                 const std::string arg = argv[i];
-                if (arg == "--preset" && i + 1 < argc)
+                if (arg == "--benchmark")
+                    config.benchmark = true;
+                else if (arg == "--seed" && i + 1 < argc) {
+                    std::string value = argv[++i];
+                    auto seed = value == "0" ? 0 : parse_steps(value);
+                    ZT_CHECK(seed <= 2147483647, "invalid seed");
+                    config.seed = static_cast<int64_t>(seed);
+                } else if (arg == "--preset" && i + 1 < argc)
                     config.preset = argv[++i];
                 else if (arg == "--losses" && i + 1 < argc)
                     config.losses = argv[++i];
@@ -217,7 +224,8 @@ int main(int argc, char** argv) {
         }
         std::cerr << "usage: zsplat_train synthetic [steps]\n"
                   << "       zsplat_train colmap <scene_dir> <image_dir> "
-                     "<output_dir> <steps> [checkpoint] [--preset "
+                     "<output_dir> <steps> [checkpoint] [--benchmark] [--seed "
+                     "N] [--preset "
                      "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
                      "[--losses preset|name=weight,...] "
                      "[--mip-variance "

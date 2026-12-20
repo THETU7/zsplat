@@ -8,6 +8,7 @@
 #include <QComboBox>
 #include <QCommandLineParser>
 #include <QDebug>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QInputDialog>
@@ -72,6 +73,9 @@ QJsonObject training_status(const TrainingTask& task) {
     QJsonObject result{
         {"task_id", task.id},
         {"phase", phase},
+        {"seed", iteration_value(progress.seed)},
+        {"benchmark", progress.benchmark},
+        {"held_out", iteration_value(progress.held_out)},
         {"mip_variance", progress.mip_variance},
         {"smooth_3d", progress.smooth_3d},
         {"preset", QString::fromStdString(progress.preset)},
@@ -144,10 +148,18 @@ QJsonObject training_status(const TrainingTask& task) {
     result["exposure_gain"] = progress.gain;
     result["image_id"] = static_cast<qint64>(progress.image_id);
     result["scale_weight"] = progress.scale_weight;
-    if (!task.model_path.isEmpty())
-        result["artifacts"] =
-            QJsonObject{{"model_ply", task.model_path},
-                        {"training_checkpoint", task.checkpoint_path}};
+    if (!task.model_path.isEmpty()) {
+        QJsonObject artifacts{{"model_ply", task.model_path},
+                              {"training_checkpoint", task.checkpoint_path}};
+        if (progress.benchmark) {
+            auto dir = QFileInfo(task.model_path).dir();
+            artifacts["split"] = dir.filePath("split.tsv");
+            artifacts["curve"] = dir.filePath("curve.csv");
+            artifacts["views"] = dir.filePath("views.csv");
+            artifacts["refine"] = dir.filePath("refine.csv");
+        }
+        result["artifacts"] = artifacts;
+    }
     if (!progress.error.empty())
         result["failure_reason"] = QString::fromStdString(progress.error);
     return result;
@@ -659,6 +671,15 @@ void ViewerWindow::register_tools(McpServer& server) {
           "Continuous covariance noise (MCMC preset, default on) or jitter new "
           "map-policy pairs (default off)",
           false},
+         {"seed",
+          "integer",
+          "New training random seed (0 to 2147483647)",
+          false},
+         {"benchmark",
+          "boolean",
+          "Fresh scheduled training only. Hold out every eighth filename and "
+          "write split.tsv, curve.csv, views.csv and refine.csv to output_path",
+          false},
          {"refine_mib",
           "integer",
           "Additional Refine memory budget in MiB, including on resume (0 uses "
@@ -703,6 +724,8 @@ void ViewerWindow::register_tools(McpServer& server) {
                     throw std::invalid_argument("total_steps must be positive");
                 config.total_steps = static_cast<uint64_t>(total);
             }
+            config.benchmark = args.value("benchmark").toBool();
+            config.seed = args.value("seed").toInteger(0);
             config.refine_mib = args.value("refine_mib").toInteger(0);
             if (args.contains("max_gaussians"))
                 config.max_gaussians = args.value("max_gaussians").toInteger();

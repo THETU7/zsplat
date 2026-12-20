@@ -288,6 +288,28 @@ TEST(TrainingSchedule, ScalesOnceAndSeparatesGrowthFromPruning) {
     EXPECT_ANY_THROW(zsplat::training_preset(Preset::Mrnf, -1));
 }
 
+TEST_F(TrainingTest, BenchmarkSplitAndSeed) {
+    const zt::Device cpu(zt::kCPU);
+    zsplat::ColmapTrainingConfig config;
+    config.benchmark = true;
+    EXPECT_ANY_THROW(resolve_training(config, 1));
+    config.preset = "vanilla";
+    config.seed = -1;
+    EXPECT_ANY_THROW(resolve_training(config, 1));
+    config.seed = 17;
+    auto options = resolve_training(config, 1);
+    options.benchmark_ids = {9, 2, 7};
+    options.exposure = .01F;
+    zsplat::Trainer(test_cloud(cpu, 3), options)
+        .save_checkpoint(path_.string());
+    auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_EQ(restored.options().seed, 17U);
+    EXPECT_EQ(restored.options().benchmark_ids, options.benchmark_ids);
+    config.checkpoint = path_;
+    config.preset = "legacy";
+    EXPECT_ANY_THROW(resolve_training(config, 1));
+}
+
 TEST_F(TrainingTest, OptionalLossConfigurationAndCheckpoint) {
     zsplat::ColmapTrainingConfig config;
     config.preset = "mrnf";

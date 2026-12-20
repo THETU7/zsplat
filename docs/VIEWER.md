@@ -186,6 +186,8 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 
 ## 训练预设与调度
 
+**Training seed** 和 **Benchmark** 分别对应 `training.start` 的 `seed`（0 至 2147483647）和 `benchmark`（默认 false）。多视角评测要求新建非 legacy 预设。用任务 ID 调用 `training.get_status` 查看 `seed`、`benchmark`、`held_out` 和训练进度，可用 `training.stop` 取消。完成后 `artifacts` 另含 `split`、`views`、`curve`、`refine` 四个路径。[评测断点](2g/README.md) 用 V14 前缀保存按文件名排序的图像 ID。续训自动恢复划分和种子，拒绝 ID 序列变化。续训不重启评测和行追踪，正式比较使用连续完整训练。
+
 训练窗口的 **Training preset** 对应 `training.start` 的 `preset`，可选
 `legacy`（默认）、`vanilla`、`mrnf`、`mcmc`、`igs+`。后四项支持 **Total plan steps**
 （`total_steps`，默认 30000）。**Additional iterations**（`steps`）只控制本次执行量。

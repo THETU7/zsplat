@@ -36,6 +36,8 @@ struct ColmapTrainingConfig {
     std::filesystem::path checkpoint;
     uint64_t steps = 0;
     zt::Device device{zt::kCUDA};
+    bool benchmark = false;
+    int64_t seed = 0;
     float mip_variance = 0;
     bool smooth_3d = false;
     std::string density_policy{};
@@ -87,12 +89,18 @@ inline void configure_losses(TrainingOptions& o, const std::string& spec) {
 
 inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                                         float extent) {
+    if (c.seed < 0 || c.seed > 2147483647)
+        throw std::invalid_argument("invalid training seed");
+    if (c.benchmark && (c.preset == "legacy" || !c.checkpoint.empty()))
+        throw std::invalid_argument(
+            "benchmark requires a fresh scheduled preset");
     if (c.refine_mib < 0 || c.refine_mib > 2147483647)
         throw std::invalid_argument("invalid refine_mib");
     if (!c.checkpoint.empty() &&
-        (!c.losses.empty() || c.position_noise || !c.mcmc_sampling.empty() ||
-         c.max_gaussians || !c.density_policy.empty() || c.abs_gradient ||
-         c.total_steps || c.preset != "legacy"))
+        (c.seed || !c.losses.empty() || c.position_noise ||
+         !c.mcmc_sampling.empty() || c.max_gaussians ||
+         !c.density_policy.empty() || c.abs_gradient || c.total_steps ||
+         c.preset != "legacy"))
         throw std::invalid_argument("resume restores training plan");
     if (c.max_gaussians && *c.max_gaussians < 1)
         throw std::invalid_argument("invalid max_gaussians");
@@ -100,6 +108,7 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                              extent,
                              c.total_steps,
                              c.max_gaussians.value_or(0));
+    o.seed = static_cast<uint64_t>(c.seed);
     if (o.total_steps && c.steps > o.total_steps)
         throw std::invalid_argument("steps exceed training plan");
     if (!c.density_policy.empty())

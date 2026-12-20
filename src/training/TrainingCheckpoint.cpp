@@ -27,6 +27,7 @@ constexpr std::array<char, 8> kMagicV10{'Z', 'S', 'T', 'R', 'A', 'I', '1', '0'};
 constexpr std::array<char, 8> kMagicV11{'Z', 'S', 'T', 'R', 'A', 'I', '1', '1'};
 constexpr std::array<char, 8> kMagicV12{'Z', 'S', 'T', 'R', 'A', 'I', '1', '2'};
 constexpr std::array<char, 8> kMagicV13{'Z', 'S', 'T', 'R', 'A', 'I', '1', '3'};
+constexpr std::array<char, 8> kMagicV14{'Z', 'S', 'T', 'R', 'A', 'I', '1', '4'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -163,6 +164,12 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
+    if (!options_.benchmark_ids.empty()) {
+        write_value(stream, kMagicV14);
+        write_value(stream,
+                    static_cast<uint64_t>(options_.benchmark_ids.size()));
+        for (auto id : options_.benchmark_ids) write_value(stream, id);
+    }
     // V13 prefixes the unchanged V1–V12 payload with image-level state.
     bool extended = false;
     for (auto f : loss_fields) extended |= options_.*f.value != 0;
@@ -250,6 +257,19 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     TrainingOptions options;
     std::map<int64_t, Exposure> exposures;
     uint64_t updates = 0;
+    if (magic == kMagicV14) {
+        uint64_t count = 0;
+        read_value(stream, count);
+        ZT_CHECK(count >= 2 && count <= static_cast<uint64_t>(file_length) /
+                                            sizeof(int64_t),
+                 "invalid benchmark split");
+        for (uint64_t i = 0; i < count; ++i) {
+            int64_t id = 0;
+            read_value(stream, id);
+            options.benchmark_ids.push_back(id);
+        }
+        read_value(stream, magic);
+    }
     if (magic == kMagicV13) {
         for (auto f : loss_fields) read_value(stream, options.*f.value);
         uint64_t count = 0;

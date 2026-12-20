@@ -3,3 +3,5 @@
 /compile_commands.json
 /.cache/
 /.env.local
+
+__pycache__/
