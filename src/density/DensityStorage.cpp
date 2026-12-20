@@ -64,6 +64,13 @@ void Trainer::commit_rows(State& next,
     auto store =
         [&](zt::Tensor& full, zt::Tensor& value, int group, bool moment) {
             if (!full.defined()) return;
+            // A staged Adam result can itself back a detached trainer
+            // when there is no reserved tail or topology change.
+            if (replace && !plan && rows == reserved && group >= 0 &&
+                full.GetBlob() != value.GetBlob() && value.is_contiguous()) {
+                full = value;
+                return;
+            }
             if (replace) {
                 auto dims = full.sizes();
                 std::vector<int64_t> shape(dims.begin(), dims.end());
