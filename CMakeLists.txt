@@ -66,6 +66,7 @@ if(BUILD_CUDA_MODULE)
     endif()
     find_package(CUDAToolkit REQUIRED)
     target_sources(zsplat PRIVATE
+        src/training/PhotometricCUDA.cu
         src/raster/RasterCUDA.cu
         src/density/common/Map.cpp
         src/density/common/Statistics.cu
@@ -75,6 +76,9 @@ if(BUILD_CUDA_MODULE)
         src/density/igs/IgsCUDA.cu
         src/density/mcmc/McmcCUDA.cu
         src/density/mrnf/MrnfCUDA.cu)
+    # Preserve the tensor path's separate multiply/add rounding in SSIM.
+    set_source_files_properties(src/training/PhotometricCUDA.cu PROPERTIES
+        COMPILE_OPTIONS "$<$<CUDA_COMPILER_ID:NVIDIA>:--fmad=false>;$<$<CUDA_COMPILER_ID:Clang>:-ffp-contract=off>")
     target_link_libraries(zsplat PRIVATE CUDA::cudart)
 endif()
 
@@ -130,6 +134,7 @@ if(BUILD_TESTING)
     target_include_directories(zsplat_tests PRIVATE src tests)
     if(BUILD_CUDA_MODULE)
         target_sources(zsplat_tests PRIVATE
+            tests/training/test_photometric_cuda.cpp
             tests/density/test_legacy.cpp
             tests/density/test_mcmc.cpp
             tests/density/test_mrnf.cpp

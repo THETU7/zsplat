@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -12,7 +13,7 @@
 namespace zsplat {
 namespace {
 
-constexpr int64_t kRadius = 5;
+constexpr int64_t kRadius = detail::kBlurRadius;
 
 const std::array<float, 2 * kRadius + 1>& gaussian_window() {
     static const auto weights = [] {
@@ -70,6 +71,28 @@ zt::Tensor photometric_loss(const zt::Tensor& prediction,
     ZT_CHECK(dssim_weight >= 0.0F && dssim_weight <= 1.0F,
              "D-SSIM weight must be in [0,1]");
 
+#ifdef BUILD_CUDA_MODULE
+    if (prediction.device().is_cuda() && prediction.is_contiguous() &&
+        target.is_contiguous() &&
+        (dssim_weight > 0 || contrast_error != nullptr) &&
+        prediction.numel() <= std::numeric_limits<int>::max()) {
+        return detail::photometric_cuda(prediction,
+                                        target,
+                                        dssim_weight,
+                                        image_gradient,
+                                        contrast_error,
+                                        gaussian_window().data());
+    }
+#endif
+    return detail::photometric_tensor(
+        prediction, target, dssim_weight, image_gradient, contrast_error);
+}
+
+zt::Tensor detail::photometric_tensor(const zt::Tensor& prediction,
+                                      const zt::Tensor& target,
+                                      float dssim_weight,
+                                      zt::Tensor& image_gradient,
+                                      zt::Tensor* contrast_error) {
     const auto diff = prediction - target;
     const float inv_size = 1.0F / static_cast<float>(diff.numel());
     auto l1 = diff.abs().mean();
