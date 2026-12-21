@@ -17,6 +17,7 @@
 
 #include "CudaUtils.cuh"
 #include "RasterCUDA.h"
+#include "WarpGradients.cuh"
 
 #include <cub/device/device_select.cuh>
 #include <cuda/iterator>
@@ -982,17 +983,13 @@ __global__ void composite_backward(int width,
                     }
                 }
                 if constexpr (Reduce) {
-#pragma unroll
-                    for (int step = 16; step > 0; step >>= 1) {
-#pragma unroll
-                        for (int channel = 0; channel < 9; ++channel) {
-                            values[channel] += __shfl_down_sync(
-                                full_warp, values[channel], step);
-                        }
-                    }
-                    if (lane % 32 != 0) {
-                        continue;
-                    }
+                    accumulate_warp_gradients(
+                        lane % 32,
+                        values,
+                        grads.rgb + 3 * id,
+                        reinterpret_cast<float*>(grads.means2d) + 2 * id,
+                        reinterpret_cast<float*>(grads.conic_opacity) + 4 * id);
+                    continue;
                 }
                 atomicAdd(grads.rgb + 3 * id, values[0]);
                 atomicAdd(grads.rgb + 3 * id + 1, values[1]);

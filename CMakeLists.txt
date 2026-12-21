@@ -142,6 +142,7 @@ if(BUILD_TESTING)
             tests/density/test_mcmc.cpp
             tests/density/test_mrnf.cpp
             tests/density/test_vanilla.cpp
+            tests/raster/test_warp_gradients.cu
             tests/raster/test_raster.cpp)
     endif()
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
