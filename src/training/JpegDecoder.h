@@ -1,0 +1,219 @@
+#pragma once
+
+#include <nvjpeg.h>
+
+#include <array>
+#include <exception>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "ztensor/zt/cuda/Exception.h"
+#include "ztensor/zt/cuda/Stream.h"
+#include "ztensor/zt/TensorFactories.h"
+
+#include "JpegCache.h"
+#include "zsplat/PinholeCamera.h"
+
+namespace zsplat::detail {
+
+inline bool jpeg_prefetch_enabled(const char* value) {
+    if (value == nullptr || std::string_view(value) == "1") {
+        return true;
+    }
+    ZT_CHECK(std::string_view(value) == "0",
+             "invalid ZSPLAT_JPEG_PREFETCH: {}",
+             value);
+    return false;
+}
+
+inline void check_jpeg(nvjpegStatus_t status, const std::string& context) {
+    ZT_CHECK(status == NVJPEG_STATUS_SUCCESS,
+             "nvJPEG failed for {} (status {})",
+             context,
+             static_cast<int>(status));
+}
+
+class JpegDecoder {
+public:
+    JpegDecoder(JpegCache& cache, const zt::Device& device, bool prefetch)
+        : cache_(cache), device_(device) {
+        nvjpegHandle_t handle = nullptr;
+        check_jpeg(nvjpegCreateSimple(&handle), "decoder initialization");
+        handle_.reset(handle);
+        nvjpegJpegState_t state = nullptr;
+        check_jpeg(nvjpegJpegStateCreate(handle, &state), "decoder state");
+        state_.reset(state);
+        if (prefetch) {
+            try {
+                ZT_CUDA_CHECK(
+                    cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+                for (auto& slot : slots_) {
+                    ZT_CUDA_CHECK(cudaEventCreateWithFlags(
+                        &slot.free, cudaEventDisableTiming));
+                }
+            } catch (const std::exception& e) {
+                fallback(e.what());
+            }
+        }
+    }
+
+    ~JpegDecoder() { drain(); }
+
+    bool enabled() const { return stream_ != nullptr; }
+
+    // One outstanding decode. Hold the compressed payload until completion
+    // even when the LRU is disabled or the entry is too large to cache.
+    void prefetch(const std::string& path, const PinholeIntrinsics& d) {
+        ZT_CHECK(enabled() && !pending_, "invalid JPEG prefetch state");
+        try {
+            pending_ = cache_.load(path);
+            path_ = path;
+            auto& slot = slots_[index_];
+            prepare(path, pending_, d, slot.pixels, slot.free);
+            ZT_CUDA_CHECK(cudaStreamWaitEvent(stream_, slot.free, 0));
+            decode(path, pending_, slot.pixels, stream_);
+        } catch (const std::exception& e) {
+            // A speculative read must not fail the current training step.
+            // Retry synchronously only if the caller consumes this view.
+            fallback(e.what());
+        }
+    }
+
+    zt::Tensor load(const std::string& path, const PinholeIntrinsics& d) {
+        const cudaStream_t current = zt::cuda::GetStream();
+        if (pending_) {
+            auto& slot = slots_[index_];
+            ZT_CHECK(path == path_ && matches(slot.pixels, d),
+                     "unexpected prefetched JPEG for {}",
+                     path);
+            const auto status = cudaStreamSynchronize(stream_);
+            if (status == cudaSuccess) {
+                pending_.reset();
+                auto target = slot.pixels.to(zt::kFloat) / 255.F;
+                ZT_CUDA_CHECK(cudaEventRecord(slot.free, current));
+                index_ ^= 1U;
+                return target;
+            }
+            fallback(cudaGetErrorString(status));
+        }
+        const auto bytes = cache_.load(path);
+        zt::Tensor pixels;
+        prepare(path, bytes, d, pixels, nullptr);
+        decode(path, bytes, pixels, current);
+        const auto status = cudaStreamSynchronize(current);
+        ZT_CHECK(status == cudaSuccess,
+                 "could not decode {}: {}",
+                 path,
+                 cudaGetErrorString(status));
+        return pixels.to(zt::kFloat) / 255.F;
+    }
+
+private:
+    struct Slot {
+        zt::Tensor pixels;
+        cudaEvent_t free{};
+    };
+
+    void drain() noexcept {
+        if (stream_ != nullptr) {
+            cudaStreamSynchronize(stream_);
+            cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+        for (auto& slot : slots_) {
+            if (slot.free != nullptr) {
+                cudaEventSynchronize(slot.free);
+                cudaEventDestroy(slot.free);
+                slot.free = nullptr;
+            }
+            slot.pixels = {};
+        }
+        pending_.reset();
+    }
+
+    void fallback(const char* reason) {
+        ZT_LOG_WARNING("JPEG prefetch disabled, using synchronous decode: {}",
+                       reason);
+        drain();
+        // Clear a recoverable CUDA setup error before the next launch.
+        (void)cudaGetLastError();
+    }
+
+    static bool matches(const zt::Tensor& pixels, const PinholeIntrinsics& d) {
+        return pixels.defined() && pixels.size(1) == d.height &&
+               pixels.size(2) == d.width;
+    }
+
+    void prepare(const std::string& path,
+                 const JpegCache::Bytes& bytes,
+                 const PinholeIntrinsics& intrinsics,
+                 zt::Tensor& pixels,
+                 cudaEvent_t available) const {
+        int components = 0;
+        nvjpegChromaSubsampling_t subsampling{};
+        std::array<int, NVJPEG_MAX_COMPONENT> widths{};
+        std::array<int, NVJPEG_MAX_COMPONENT> heights{};
+        check_jpeg(nvjpegGetImageInfo(handle_.get(),
+                                      bytes->data(),
+                                      bytes->size(),
+                                      &components,
+                                      &subsampling,
+                                      widths.data(),
+                                      heights.data()),
+                   path);
+        const int64_t width = widths[0];
+        const int64_t height = heights[0];
+        ZT_CHECK(width == intrinsics.width && height == intrinsics.height,
+                 "JPEG dimensions do not match the camera for {}",
+                 path);
+
+        if (!matches(pixels, intrinsics)) {
+            pixels =
+                zt::empty({3, height, width},
+                          zt::TensorOptions().dtype(zt::kByte).device(device_));
+            // Storage may have been recycled on the training stream.
+            if (available != nullptr) {
+                ZT_CUDA_CHECK(
+                    cudaEventRecord(available, zt::cuda::GetStream()));
+            }
+        }
+    }
+
+    void decode(const std::string& path,
+                const JpegCache::Bytes& bytes,
+                zt::Tensor& pixels,
+                cudaStream_t stream) const {
+        const auto width = pixels.size(2);
+        const auto height = pixels.size(1);
+        nvjpegImage_t output{};
+        for (std::size_t channel = 0; channel < 3; ++channel) {
+            output.channel[channel] =
+                pixels.data_ptr<uint8_t>() +
+                (channel * static_cast<std::size_t>(height * width));
+            output.pitch[channel] = static_cast<std::size_t>(width);
+        }
+        check_jpeg(nvjpegDecode(handle_.get(),
+                                state_.get(),
+                                bytes->data(),
+                                bytes->size(),
+                                NVJPEG_OUTPUT_RGB,
+                                &output,
+                                stream),
+                   path);
+    }
+
+    JpegCache& cache_;
+    zt::Device device_;
+    cudaStream_t stream_{};
+    std::array<Slot, 2> slots_;
+    std::size_t index_ = 0;
+    JpegCache::Bytes pending_;
+    std::string path_;
+    std::unique_ptr<nvjpegHandle, decltype(&nvjpegDestroy)> handle_{
+        nullptr, nvjpegDestroy};
+    std::unique_ptr<nvjpegJpegState, decltype(&nvjpegJpegStateDestroy)> state_{
+        nullptr, nvjpegJpegStateDestroy};
+};
+
+}  // namespace zsplat::detail

@@ -125,8 +125,14 @@ GaussianCloud Trainer::active_cloud() const {
 }
 
 std::size_t Trainer::sample_view(std::size_t view_count) const {
+    return detail::sample_view(options_.seed, state_.iteration, view_count);
+}
+
+std::size_t detail::sample_view(uint64_t seed,
+                                uint64_t iteration,
+                                std::size_t view_count) {
     ZT_CHECK(view_count != 0, "training requires at least one view");
-    std::mt19937_64 random(options_.seed + state_.iteration);
+    std::mt19937_64 random(seed + iteration);
     return std::uniform_int_distribution<std::size_t>(0,
                                                       view_count - 1)(random);
 }

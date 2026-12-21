@@ -152,8 +152,9 @@ struct ColmapTrainingResult {
     double steps_per_second = 0;
 };
 
-// Runs on the caller's current CUDA stream. Calls finished before saving the
-// final files, so the preview can enqueue its last model using the same stream.
+// Training and hooks use the caller's current CUDA stream. JPEG prefetch
+// may decode one future target on a private stream. Calls finished before
+// saving the final files so the preview can enqueue its last model.
 ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
                                   const ColmapTrainingHooks& hooks,
                                   bool evaluate_holdout = false);

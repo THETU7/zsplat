@@ -1,0 +1,145 @@
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <vector>
+
+#include "training/JpegDecoder.h"
+
+#include <gtest/gtest.h>
+
+namespace {
+using zsplat::detail::JpegDecoder;
+
+TEST(JpegPrefetch, ValidatesOverride) {
+    using zsplat::detail::jpeg_prefetch_enabled;
+    EXPECT_TRUE(jpeg_prefetch_enabled(nullptr));
+    EXPECT_TRUE(jpeg_prefetch_enabled("1"));
+    EXPECT_FALSE(jpeg_prefetch_enabled("0"));
+    EXPECT_THROW(jpeg_prefetch_enabled(""), std::runtime_error);
+    EXPECT_THROW(jpeg_prefetch_enabled("2"), std::runtime_error);
+}
+
+class JpegPrefetchTest : public testing::Test {
+protected:
+    const zt::Device device{zt::kCUDA};
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("zsplat-prefetch-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    const zsplat::PinholeIntrinsics small{23, 17, 10, 10, 10, 10};
+    const zsplat::PinholeIntrinsics large{35, 26, 10, 10, 10, 10};
+
+    void SetUp() override {
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+    }
+    void TearDown() override { std::filesystem::remove_all(dir); }
+
+    // Generate odd-sized RGB fixtures without adding a JPEG library.
+    std::string image(const char* name,
+                      const zsplat::PinholeIntrinsics& d,
+                      int color) const {
+        using zsplat::detail::check_jpeg;
+        nvjpegHandle_t handle{};
+        check_jpeg(nvjpegCreateSimple(&handle), name);
+        std::unique_ptr<nvjpegHandle, decltype(&nvjpegDestroy)> owner(
+            handle, nvjpegDestroy);
+        const cudaStream_t stream = zt::cuda::GetStream();
+        nvjpegEncoderState_t state{};
+        check_jpeg(nvjpegEncoderStateCreate(handle, &state, stream), name);
+        std::unique_ptr<nvjpegEncoderState,
+                        decltype(&nvjpegEncoderStateDestroy)>
+            encoder(state, nvjpegEncoderStateDestroy);
+        nvjpegEncoderParams_t params{};
+        check_jpeg(nvjpegEncoderParamsCreate(handle, &params, stream), name);
+        std::unique_ptr<nvjpegEncoderParams,
+                        decltype(&nvjpegEncoderParamsDestroy)>
+            settings(params, nvjpegEncoderParamsDestroy);
+        check_jpeg(nvjpegEncoderParamsSetSamplingFactors(
+                       params, NVJPEG_CSS_444, stream),
+                   name);
+        auto pixels =
+            zt::full({3, d.height, d.width},
+                     color,
+                     zt::TensorOptions().dtype(zt::kByte).device(device));
+        nvjpegImage_t input{};
+        for (int c = 0; c < 3; ++c) {
+            input.channel[c] =
+                pixels.data_ptr<uint8_t>() + (c * d.width * d.height);
+            input.pitch[c] = static_cast<size_t>(d.width);
+        }
+        check_jpeg(nvjpegEncodeImage(handle,
+                                     state,
+                                     params,
+                                     &input,
+                                     NVJPEG_INPUT_RGB,
+                                     static_cast<int>(d.width),
+                                     static_cast<int>(d.height),
+                                     stream),
+                   name);
+        size_t n = 0;
+        check_jpeg(
+            nvjpegEncodeRetrieveBitstream(handle, state, nullptr, &n, stream),
+            name);
+        std::vector<unsigned char> bytes(n);
+        check_jpeg(nvjpegEncodeRetrieveBitstream(
+                       handle, state, bytes.data(), &n, stream),
+                   name);
+        ZT_CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto path = (dir / name).string();
+        std::ofstream(path, std::ios::binary)
+            .write(reinterpret_cast<const char*>(bytes.data()),
+                   static_cast<std::streamsize>(n));
+        return path;
+    }
+};
+
+TEST_F(JpegPrefetchTest, ReusesAndResizesSlotsOnCallerStream) {
+    auto a = image("a.jpg", small, 30);
+    auto b = image("b.jpg", small, 150);
+    auto c = image("c.jpg", large, 200);
+    zsplat::JpegCache cache(0);
+    JpegDecoder sync(cache, device, false);
+    ASSERT_FALSE(sync.enabled());
+    auto x = sync.load(a, small);
+    auto y = sync.load(b, small);
+    auto z = sync.load(c, large);
+    ZT_CUDA_CHECK(cudaStreamSynchronize(zt::cuda::GetStream()));
+    cudaStream_t stream{};
+    ZT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    {
+        zt::cuda::CUDAStreamGuard guard(stream);
+        JpegDecoder reader(cache, device, true);
+        std::vector<zt::Tensor> targets;
+        for (const auto& path : {a, b, b, a, c, c, a, b}) {
+            const auto& d = path == c ? large : small;
+            reader.prefetch(path, d);
+            EXPECT_TRUE(reader.enabled());
+            targets.push_back(reader.load(path, d));
+        }
+        EXPECT_EQ(zt::cuda::GetStream(), stream);
+        size_t i = 0;
+        for (const auto& expected : {x, y, y, x, z, z, x, y}) {
+            EXPECT_EQ((targets[i++] - expected).abs().max().item<float>(), 0.F);
+        }
+        reader.prefetch(c, large);  // Cancellation with outstanding work.
+    }
+    ZT_CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+TEST_F(JpegPrefetchTest, SpeculativeFailureRetriesOnlyAtConsumption) {
+    const auto path = image("a.jpg", small, 100);
+    zsplat::JpegCache cache(4096);
+    JpegDecoder reader(cache, device, true);
+    reader.prefetch(path, large);
+    EXPECT_FALSE(reader.enabled());
+    EXPECT_THROW(reader.load(path, large), std::runtime_error);
+    EXPECT_NO_THROW(reader.load(path, small));
+    JpegDecoder missing(cache, device, true);
+    const auto next = (dir / "missing.jpg").string();
+    missing.prefetch(next, small);
+    EXPECT_FALSE(missing.enabled());
+    image("missing.jpg", small, 120);
+    EXPECT_NO_THROW(missing.load(next, small));
+}
+}  // namespace

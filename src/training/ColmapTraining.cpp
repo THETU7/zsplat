@@ -1,101 +1,24 @@
 #include "ColmapTraining.h"
 
-#include <nvjpeg.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 
+#include "ztensor/zt/cuda/Guard.h"
 #include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
-#include "JpegCache.h"
+#include "JpegDecoder.h"
+#include "TrainingInternal.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Init.h"
 #include "zsplat/Ply.h"
 
 namespace zsplat {
 namespace {
-
-void check_jpeg(nvjpegStatus_t status, const std::string& context) {
-    ZT_CHECK(status == NVJPEG_STATUS_SUCCESS,
-             "nvJPEG failed for {} (status {})",
-             context,
-             static_cast<int>(status));
-}
-
-class JpegDecoder {
-public:
-    explicit JpegDecoder(JpegCache& cache) : cache_(cache) {
-        nvjpegHandle_t handle = nullptr;
-        check_jpeg(nvjpegCreateSimple(&handle), "decoder initialization");
-        handle_.reset(handle);
-        nvjpegJpegState_t state = nullptr;
-        check_jpeg(nvjpegJpegStateCreate(handle, &state), "decoder state");
-        state_.reset(state);
-    }
-
-    zt::Tensor load(const std::string& path,
-                    const PinholeIntrinsics& intrinsics,
-                    const zt::Device& device) const {
-        const auto bytes = cache_.load(path);
-
-        int components = 0;
-        nvjpegChromaSubsampling_t subsampling{};
-        std::array<int, NVJPEG_MAX_COMPONENT> widths{};
-        std::array<int, NVJPEG_MAX_COMPONENT> heights{};
-        check_jpeg(nvjpegGetImageInfo(handle_.get(),
-                                      bytes->data(),
-                                      bytes->size(),
-                                      &components,
-                                      &subsampling,
-                                      widths.data(),
-                                      heights.data()),
-                   path);
-        const int64_t width = widths[0];
-        const int64_t height = heights[0];
-        ZT_CHECK(width == intrinsics.width && height == intrinsics.height,
-                 "JPEG dimensions do not match the camera for {}",
-                 path);
-
-        auto pixels =
-            zt::empty({3, height, width},
-                      zt::TensorOptions().dtype(zt::kByte).device(device));
-        nvjpegImage_t output{};
-        for (std::size_t channel = 0; channel < 3; ++channel) {
-            output.channel[channel] =
-                pixels.data_ptr<uint8_t>() +
-                channel * static_cast<std::size_t>(height * width);
-            output.pitch[channel] = static_cast<std::size_t>(width);
-        }
-        const auto stream = zt::cuda::GetStream();
-        check_jpeg(nvjpegDecode(handle_.get(),
-                                state_.get(),
-                                bytes->data(),
-                                bytes->size(),
-                                NVJPEG_OUTPUT_RGB,
-                                &output,
-                                stream),
-                   path);
-        const auto status = cudaStreamSynchronize(stream);
-        ZT_CHECK(status == cudaSuccess,
-                 "could not decode {}: {}",
-                 path,
-                 cudaGetErrorString(status));
-        return pixels.to(zt::kFloat) / 255.0F;
-    }
-
-private:
-    JpegCache& cache_;
-    std::unique_ptr<nvjpegHandle, decltype(&nvjpegDestroy)> handle_{
-        nullptr, nvjpegDestroy};
-    std::unique_ptr<nvjpegJpegState, decltype(&nvjpegJpegStateDestroy)> state_{
-        nullptr, nvjpegJpegStateDestroy};
-};
 
 GaussianCloud upload(const GaussianCloud& cloud, const zt::Device& device) {
     return GaussianCloud(cloud.means().to(device),
@@ -148,6 +71,9 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
                                   bool evaluate_holdout) {
     ZT_CHECK(config.steps > 0, "steps must be a positive integer");
     ZT_CHECK(config.device.is_cuda(), "COLMAP training requires CUDA");
+    const zt::CUDAScopedDevice scoped(config.device);
+    const bool prefetch =
+        detail::jpeg_prefetch_enabled(std::getenv("ZSPLAT_JPEG_PREFETCH"));
     JpegCache cache(jpeg_cache_limit(std::getenv("ZSPLAT_JPEG_CACHE_MIB")));
     auto scene = load_colmap_sparse(
         {(config.scene / "sparse/0").string(), config.images.string()});
@@ -199,15 +125,23 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     if (hooks.ready) hooks.ready(views, scene.points.xyz, trainer);
 
     std::filesystem::create_directories(config.output);
-    JpegDecoder decoder(cache);
+    detail::JpegDecoder decoder(
+        cache, config.device, prefetch && config.steps > 1);
     const auto checkpoint = (config.output / "training.ckpt").string();
     const auto started = std::chrono::steady_clock::now();
     for (uint64_t i = 0; i < config.steps; ++i) {
         if (stopped()) return {};
         const auto& view = views[1 + trainer.sample_view(views.size() - 1)];
         const auto target = decoder.load((config.images / view.name).string(),
-                                         view.camera.intrinsics(),
-                                         config.device);
+                                         view.camera.intrinsics());
+        if (decoder.enabled() && i + 1 < config.steps) {
+            const auto next = detail::sample_view(trainer.options().seed,
+                                                  trainer.iteration() + 1,
+                                                  views.size() - 1);
+            const auto& upcoming = views[1 + next];
+            decoder.prefetch((config.images / upcoming.name).string(),
+                             upcoming.camera.intrinsics());
+        }
         const auto result = trainer.step(view.camera, target, view.id);
         if (hooks.step) hooks.step(result, view.id, trainer);
         if (i != config.steps - 1 && result.iteration % 1000 == 0)
@@ -235,8 +169,7 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     const auto image = render_view(
         trainer.active_cloud(), holdout.camera, trainer.options().render);
     const auto target = decoder.load((config.images / holdout.name).string(),
-                                     holdout.camera.intrinsics(),
-                                     config.device);
+                                     holdout.camera.intrinsics());
     const auto diff = image.clamp(zt::Scalar(0.0F), zt::Scalar(1.0F)) - target;
     const float psnr = -10.0F * std::log10((diff * diff).mean().item<float>());
     // Fixed target-only edge mask: RGB mean change > 0.1 on either axis.

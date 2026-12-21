@@ -72,6 +72,11 @@ COLMAP 训练按需在主机内存中缓存 JPEG 压缩数据，默认每个任�
 ZSPLAT_JPEG_CACHE_MIB=128 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/cache128 600
 ```
 
+COLMAP 训练默认使用[单张异步预取](docs/JPEG_PREFETCH.md)。独立 CUDA 流
+提前解码下一张 JPEG，两个 RGB 字节缓冲区交替使用。启动 CLI、Viewer 或 MCP
+服务前可设置 `ZSPLAT_JPEG_PREFETCH=0` 切回同步解码，设为 `1` 或不设置时启用。
+此开关独立于压缩缓存，不写入断点，续训可切换。预取不可用时记录警告并回退。
+
 [Mip-Splatting 抗混叠](docs/RASTER.md#mip-splatting-抗混叠) 的两项滤波默认都关闭。
 新训练可单独添加 `--mip-variance 0.1` 或 `--smooth-3d`，也可一起使用。
 续训由断点恢复。3D 平滑已写入 PLY，2D 方差需在渲染时指定相同的值。
