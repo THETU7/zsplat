@@ -66,6 +66,8 @@ if(BUILD_CUDA_MODULE)
     endif()
     find_package(CUDAToolkit REQUIRED)
     target_sources(zsplat PRIVATE
+        src/training/AdamCUDA.cu
+        src/training/PhotometricCUDA.cu
         src/raster/RasterCUDA.cu
         src/density/common/Map.cpp
         src/density/common/Statistics.cu
@@ -75,6 +77,10 @@ if(BUILD_CUDA_MODULE)
         src/density/igs/IgsCUDA.cu
         src/density/mcmc/McmcCUDA.cu
         src/density/mrnf/MrnfCUDA.cu)
+    # Preserve the tensor path's separate multiply/add rounding.
+    set_source_files_properties(src/training/AdamCUDA.cu
+                                src/training/PhotometricCUDA.cu PROPERTIES
+        COMPILE_OPTIONS "$<$<CUDA_COMPILER_ID:NVIDIA>:--fmad=false>;$<$<CUDA_COMPILER_ID:Clang>:-ffp-contract=off>")
     target_link_libraries(zsplat PRIVATE CUDA::cudart)
 endif()
 
@@ -125,15 +131,23 @@ if(BUILD_TESTING)
         tests/test_ply.cpp
         tests/density/test_density.cpp
         tests/density/test_igs.cpp
+        tests/training/test_jpeg_cache.cpp
         tests/training/test_training.cpp)
     target_include_directories(zsplat_tests PRIVATE src tests)
     if(BUILD_CUDA_MODULE)
         target_sources(zsplat_tests PRIVATE
+            tests/training/test_adam_cuda.cpp
+            tests/training/test_photometric_cuda.cpp
             tests/density/test_legacy.cpp
             tests/density/test_mcmc.cpp
             tests/density/test_mrnf.cpp
             tests/density/test_vanilla.cpp
+            tests/raster/test_warp_gradients.cu
             tests/raster/test_raster.cpp)
+    endif()
+    if(TARGET zsplat_colmap_training)
+        target_sources(zsplat_tests PRIVATE tests/training/test_jpeg_prefetch.cpp)
+        target_link_libraries(zsplat_tests PRIVATE zsplat_colmap_training CUDA::nvjpeg)
     endif()
     target_link_libraries(zsplat_tests PRIVATE zsplat::zsplat GTest::gtest_main)
     target_link_libraries(zsplat_tests PRIVATE zt::warnings)

@@ -12,6 +12,9 @@ constexpr std::size_t kShDc = 4;
 constexpr std::size_t kShRest = 5;
 
 namespace detail {
+std::size_t sample_view(uint64_t seed,
+                        uint64_t iteration,
+                        std::size_t view_count);
 void validate_options(const TrainingOptions&);
 }  // namespace detail
 }  // namespace zsplat

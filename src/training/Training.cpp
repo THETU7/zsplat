@@ -13,6 +13,7 @@
 #include "TrainingInternal.h"
 #include "TrainingLoss.h"
 #ifdef BUILD_CUDA_MODULE
+#include "AdamCUDA.h"
 #include "raster/RasterCUDA.h"
 #endif
 
@@ -124,8 +125,14 @@ GaussianCloud Trainer::active_cloud() const {
 }
 
 std::size_t Trainer::sample_view(std::size_t view_count) const {
+    return detail::sample_view(options_.seed, state_.iteration, view_count);
+}
+
+std::size_t detail::sample_view(uint64_t seed,
+                                uint64_t iteration,
+                                std::size_t view_count) {
     ZT_CHECK(view_count != 0, "training requires at least one view");
-    std::mt19937_64 random(options_.seed + state_.iteration);
+    std::mt19937_64 random(seed + iteration);
     return std::uniform_int_distribution<std::size_t>(0,
                                                       view_count - 1)(random);
 }
@@ -270,56 +277,6 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     result.loss = result.photometric;
     for (auto field : loss_fields) result.loss += result.losses.*field.value;
     ZT_CHECK(std::isfinite(result.loss), "training loss is not finite");
-    const Parameters gradients = {grads.means,
-                                  grads.log_scales,
-                                  grads.rotations,
-                                  grads.opacity_logits,
-                                  grads.sh_dc,
-                                  grads.sh_rest};
-    constexpr float beta1 = 0.9F;
-    constexpr float beta2 = 0.999F;
-    constexpr float epsilon = 1e-8F;
-    const auto adam_step = static_cast<double>(next.iteration);
-    const auto correction1 = static_cast<float>(1 - std::pow(beta1, adam_step));
-    const auto correction2 = static_cast<float>(1 - std::pow(beta2, adam_step));
-    const auto& rates = schedule.rates;
-    for (std::size_t i = 0; i < gradients.size(); ++i) {
-        const auto& grad = gradients[i];
-        if (grad.numel() == 0 || rates[i] == 0.0F) {
-            continue;
-        }
-        const bool partial =
-            i == kShRest && next.active_sh_degree < max_sh_degree_;
-        const int64_t active = sh_rest_count(next.active_sh_degree);
-        const int64_t total = sh_rest_count(max_sh_degree_);
-        const auto first =
-            partial ? next.first[i].slice(1, 0, active) : next.first[i];
-        const auto second =
-            partial ? next.second[i].slice(1, 0, active) : next.second[i];
-        const auto param = partial ? next.parameters[i].slice(1, 0, active)
-                                   : next.parameters[i];
-
-        auto m = beta1 * first + (1.0F - beta1) * grad;
-        auto v = beta2 * second + (1.0F - beta2) * (grad * grad);
-        auto updated = param - (rates[i] / correction1) * m /
-                                   ((v / correction2).sqrt() + epsilon);
-        if (partial) {
-            m = zt::cat({m, next.first[i].slice(1, active, total)}, 1);
-            v = zt::cat({v, next.second[i].slice(1, active, total)}, 1);
-            updated = zt::cat(
-                {updated, next.parameters[i].slice(1, active, total)}, 1);
-        }
-        next.first[i] = std::move(m);
-        next.second[i] = std::move(v);
-        next.parameters[i] = std::move(updated);
-    }
-
-#ifdef BUILD_CUDA_MODULE
-    const auto seed = options_.seed + next.iteration;
-    control.before_refine(
-        next.parameters, next.window, schedule.rates[kMeans], seed);
-#endif
-
     if (collecting) {
         const auto radius = context.radii.to(zt::kFloat);
         if (!uses_maps(options_.density_policy)) {
@@ -331,10 +288,33 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                          next.observations);
         }
         next.max_radius = next.max_radius.maximum(radius);
-        if (schedule.refine) {
-            update_density(next, result, schedule.grow, detach);
-        }
     }
+    const bool refined = collecting && schedule.refine;
+#ifdef BUILD_CUDA_MODULE
+    // A gather may read any old row more than once. Keep its updated
+    // source disjoint from the reserved output, even at full capacity.
+    const bool stage = detach || refined;
+    const Parameters gradients = {grads.means,
+                                  grads.log_scales,
+                                  grads.rotations,
+                                  grads.opacity_logits,
+                                  grads.sh_dc,
+                                  grads.sh_rest};
+    for (std::size_t i = 0; i < gradients.size(); ++i) {
+        detail::adam_cuda(next.parameters[i],
+                          next.first[i],
+                          next.second[i],
+                          gradients[i],
+                          schedule.rates[i],
+                          next.iteration,
+                          stage);
+    }
+    const auto seed = options_.seed + next.iteration;
+    control.before_refine(
+        next.parameters, next.window, schedule.rates[kMeans], seed);
+#endif
+
+    if (refined) update_density(next, result, schedule.grow, detach);
 #ifdef BUILD_CUDA_MODULE
     control.after_refine(next.parameters, schedule.rates[kMeans], seed);
 #endif
@@ -347,7 +327,6 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         next.second[kOpacity] = zt::zeros_like(next.second[kOpacity]);
     }
     // Noise and opacity resets can replace staged buffers after Refine.
-    const bool refined = collecting && schedule.refine;
     if (!refined || schedule.reset || control.noise_after)
         commit_rows(next, capacity(), detach && !refined, nullptr);
     result.gaussians = next.parameters[kMeans].size(0);

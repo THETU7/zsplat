@@ -2,6 +2,19 @@
 #include "zsplat/Training.h"
 
 namespace zsplat::detail {
+inline constexpr int kBlurRadius = 5;
+// Tensor reference for validated inputs and the CUDA parity tests.
+zt::Tensor photometric_tensor(
+    const zt::Tensor&, const zt::Tensor&, float, zt::Tensor&, zt::Tensor*);
+#ifdef BUILD_CUDA_MODULE
+zt::Tensor photometric_cuda(const zt::Tensor&,
+                            const zt::Tensor&,
+                            float,
+                            zt::Tensor&,
+                            zt::Tensor*,
+                            const float* weights);
+#endif
+
 // Add weighted derivatives to the existing image, filtered geometry or
 // raw parameter gradients. All tensors stay on the training device.
 float exposure_backward(const zt::Tensor& corrected,

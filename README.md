@@ -61,6 +61,22 @@ SCENE=/path/to/360_v2/bicycle
     build-cuda/bicycle/training.ckpt
 ```
 
+COLMAP 训练按需在主机内存中缓存 JPEG 压缩数据，默认每个任务最多 512 MiB。
+启动 CLI、Viewer 或 MCP 服务前可设置环境变量 `ZSPLAT_JPEG_CACHE_MIB`，值为非负
+整数，设为 `0` 关闭缓存。超出容量时先淘汰最久未使用的图像，单张超过上限则
+直接读取，保留已有缓存。上限只计缓存的 JPEG 字节，不包括索引、读取中的临时
+数据和解码张量。命中后仍需 nvJPEG 解码。训练期间请保持源文件不变，任务结束
+后释放缓存，断点续训时重新填充。
+
+```sh
+ZSPLAT_JPEG_CACHE_MIB=128 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/cache128 600
+```
+
+COLMAP 训练默认使用[单张异步预取](docs/JPEG_PREFETCH.md)。独立 CUDA 流
+提前解码下一张 JPEG，两个 RGB 字节缓冲区交替使用。启动 CLI、Viewer 或 MCP
+服务前可设置 `ZSPLAT_JPEG_PREFETCH=0` 切回同步解码，设为 `1` 或不设置时启用。
+此开关独立于压缩缓存，不写入断点，续训可切换。预取不可用时记录警告并回退。
+
 [Mip-Splatting 抗混叠](docs/RASTER.md#mip-splatting-抗混叠) 的两项滤波默认都关闭。
 新训练可单独添加 `--mip-variance 0.1` 或 `--smooth-3d`，也可一起使用。
 续训由断点恢复。3D 平滑已写入 PLY，2D 方差需在渲染时指定相同的值。
@@ -85,6 +101,13 @@ CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新
 两个较小的子高斯。裁剪移除低不透明度高斯，可选按屏幕半径裁剪。保留行沿用
 Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
 阶数、全部模型参数、Adam 动量和增密统计。
+
+连续 CUDA 图像默认使用[融合 D-SSIM 实现](docs/FUSED_DSSIM.md)。CPU 和非连续
+视图沿用张量实现。两条路径使用相同的窗口、边界和梯度定义，浮点归约顺序不同，
+标量损失可能有舍入差异。
+
+CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。普通迭代直接更新参数和动量，
+保留快照或执行致密化重排时分离输出。断点仍保存完整球谐及两组动量。
 
 ### 多视角评测
 

@@ -892,31 +892,50 @@ TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
         seed[i] = 0.01F * (static_cast<int>(i % 13) - 6);
     }
     const auto upstream = to_cuda(seed, {3, height, width});
-    zsplat::RenderGradients baseline;
-    context.options.warp_reduce_gradients = false;
-    context.options.split_backward_tiles = false;
-    zsplat::raster_backward(context, upstream, baseline);
-    for (int mode : {1, 2, 3}) {
-        SCOPED_TRACE(mode);
-        context.options.warp_reduce_gradients = (mode & 1) != 0;
-        context.options.split_backward_tiles = (mode & 2) != 0;
-        zsplat::RenderGradients result;
-        zsplat::raster_backward(context, upstream, result);
-        for (auto field : {&zsplat::RenderGradients::means,
-                           &zsplat::RenderGradients::means2D,
-                           &zsplat::RenderGradients::log_scales,
-                           &zsplat::RenderGradients::rotations,
-                           &zsplat::RenderGradients::opacity_logits,
-                           &zsplat::RenderGradients::sh_dc,
-                           &zsplat::RenderGradients::sh_rest}) {
-            const auto expected = (baseline.*field).cpu();
-            const auto actual = (result.*field).cpu();
-            for (int64_t i = 0; i < expected.numel(); ++i) {
-                const float value = expected.data_ptr<float>()[i];
-                ASSERT_NEAR(value,
-                            actual.data_ptr<float>()[i],
-                            1e-5F + 1e-4F * std::abs(value))
-                    << i;
+    for (const bool collect : {false, true}) {
+        SCOPED_TRACE(collect);
+        zt::Tensor maps;
+        if (collect) {
+            std::vector<float> weights(size_t{2} * height * width, 0.25F);
+            std::fill_n(weights.begin(), height * width, 0.5F);
+            maps = to_cuda(weights, {2, height, width});
+        }
+        zsplat::RenderGradients baseline;
+        context.options.warp_reduce_gradients = false;
+        context.options.split_backward_tiles = false;
+        zsplat::raster_backward(context, upstream, baseline, collect, maps);
+        for (unsigned mode : {1U, 2U, 3U}) {
+            SCOPED_TRACE(mode);
+            context.options.warp_reduce_gradients = (mode & 1U) != 0;
+            context.options.split_backward_tiles = (mode & 2U) != 0;
+            zsplat::RenderGradients result;
+            zsplat::raster_backward(context, upstream, result, collect, maps);
+            for (auto field : {
+                     &zsplat::RenderGradients::means,
+                     &zsplat::RenderGradients::means2D,
+                     &zsplat::RenderGradients::log_scales,
+                     &zsplat::RenderGradients::rotations,
+                     &zsplat::RenderGradients::opacity_logits,
+                     &zsplat::RenderGradients::sh_dc,
+                     &zsplat::RenderGradients::sh_rest,
+                     &zsplat::RenderGradients::density_scores,
+                     &zsplat::RenderGradients::density_stats,
+                 }) {
+                if (!collect &&
+                    (field == &zsplat::RenderGradients::density_scores ||
+                     field == &zsplat::RenderGradients::density_stats)) {
+                    EXPECT_FALSE((result.*field).defined());
+                    continue;
+                }
+                const auto expected = (baseline.*field).cpu();
+                const auto actual = (result.*field).cpu();
+                for (int64_t i = 0; i < expected.numel(); ++i) {
+                    const float value = expected.data_ptr<float>()[i];
+                    ASSERT_NEAR(value,
+                                actual.data_ptr<float>()[i],
+                                1e-5F + (1e-4F * std::abs(value)))
+                        << i;
+                }
             }
         }
     }
