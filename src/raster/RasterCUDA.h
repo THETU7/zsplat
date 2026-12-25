@@ -14,8 +14,8 @@ namespace raster_cuda {
 inline constexpr int kTileSize = 16;
 
 // Launches the preprocessing kernel, one thread per Gaussian. The input
-// tensors are contiguous float32 CUDA tensors; the context tensors are
-// already allocated on the same device.
+// tensors are contiguous float32 CUDA tensors except sh_rest, which may
+// have a larger row stride. The context is allocated on the same device.
 void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& log_scales,
                        const zt::Tensor& rotations,

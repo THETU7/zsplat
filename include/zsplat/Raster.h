@@ -113,18 +113,14 @@ struct RenderContext {
     zt::Tensor n_contrib;
 
 private:
-    // Device snapshots used for the parameter Jacobians. The caller may
-    // release or update the cloud after render returns.
+    // Public render always snapshots the parameter Jacobian inputs.
+    // Only the internal training pass may retain aliases through backward.
     zt::Tensor raw_means_;
     zt::Tensor raw_log_scales_;
     zt::Tensor raw_rotations_;
     zt::Tensor raw_sh_rest_;
 
-    friend void render(const GaussianCloud&,
-                       const PinholeCamera&,
-                       const RenderOptions&,
-                       RenderContext&,
-                       zt::Tensor&);
+    friend struct RasterForward;
     friend void raster_backward(const RenderContext&,
                                 const zt::Tensor&,
                                 RenderGradients&,
@@ -140,8 +136,9 @@ private:
 // optional tight tile culling, and the spherical-harmonics color for the
 // view direction (clamped at 0, with flags recorded for the backward).
 //
-// Inputs stay untouched; non-contiguous cloud tensors are copied contiguous
-// for the kernel. Context tensors are freshly allocated on the cloud's
+// Inputs stay untouched. SH rows may have gaps between packed coefficients
+// of successive Gaussians. Other non-contiguous inputs are packed for the
+// kernel. Context tensors are freshly allocated on the cloud's
 // device. Requires a CUDA device (the first backend); CPU tensors throw.
 // Launches on the caller's current zt CUDA stream.
 void raster_preprocess(const GaussianCloud& cloud,
@@ -151,6 +148,8 @@ void raster_preprocess(const GaussianCloud& cloud,
 
 // Renders a CUDA cloud to a fresh contiguous float32 RGB image [3, H, W]
 // on the cloud's device and replaces context with the forward intermediates.
+// The context retains independent snapshots for backward even if the caller
+// updates or releases the source cloud after render returns.
 // Equal depths preserve input order. Empty and fully culled clouds produce
 // the background image. Runs on the caller's current zt CUDA stream, with
 // one host synchronization to read the number of tile instances for binning.

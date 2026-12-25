@@ -6,6 +6,8 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "RasterInternal.h"
+
 #ifdef BUILD_CUDA_MODULE
 #include "ztensor/zt/cuda/Guard.h"
 
@@ -16,6 +18,15 @@ namespace zsplat {
 namespace {
 
 #ifdef BUILD_CUDA_MODULE
+// A partially active SH band is a prefix of each full parameter row.
+// CUDA reads the row stride explicitly but expects packed RGB coefficients.
+zt::Tensor sh_rows(const zt::Tensor& rest) {
+    if (rest.stride(2) == 1 && rest.stride(1) == 3) {
+        return rest;
+    }
+    return rest.contiguous();
+}
+
 RenderCamera make_render_camera(const PinholeCamera& camera) {
     const PinholeIntrinsics& intrinsics = camera.intrinsics();
     ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0,
@@ -105,7 +116,7 @@ void raster_preprocess(const GaussianCloud& cloud,
                                    cloud.rotations().contiguous(),
                                    cloud.opacity_logits().contiguous(),
                                    cloud.sh_dc().contiguous(),
-                                   cloud.sh_rest().contiguous(),
+                                   sh_rows(cloud.sh_rest()),
                                    next);
     context = std::move(next);
 #else
@@ -123,6 +134,20 @@ void render(const GaussianCloud& cloud,
             const RenderOptions& options,
             RenderContext& context,
             zt::Tensor& out_image) {
+    RasterForward::run(cloud,
+                       camera,
+                       options,
+                       context,
+                       out_image,
+                       RasterForward::Storage::Snapshot);
+}
+
+void RasterForward::run(const GaussianCloud& cloud,
+                        const PinholeCamera& camera,
+                        const RenderOptions& options,
+                        RenderContext& context,
+                        zt::Tensor& out_image,
+                        Storage storage) {
     RenderContext next;
     raster_preprocess(cloud, camera, options, next);
 #ifdef BUILD_CUDA_MODULE
@@ -136,16 +161,22 @@ void render(const GaussianCloud& cloud,
     next.final_T = zt::empty({height, width}, float_options);
     next.n_contrib = zt::empty({height, width}, device_options.dtype(zt::kInt));
     zt::Tensor image = zt::empty({3, height, width}, float_options);
-    next.raw_means_ = cloud.means().clone();
-    next.raw_log_scales_ = cloud.log_scales().clone();
-    next.raw_rotations_ = cloud.rotations().clone();
-    next.raw_sh_rest_ = cloud.sh_rest().clone();
+    const auto retain = [storage](const zt::Tensor& input) {
+        return storage == Storage::Snapshot ? input.clone()
+                                            : input.contiguous();
+    };
+    next.raw_means_ = retain(cloud.means());
+    next.raw_log_scales_ = retain(cloud.log_scales());
+    next.raw_rotations_ = retain(cloud.rotations());
+    next.raw_sh_rest_ = storage == Storage::Snapshot ? cloud.sh_rest().clone()
+                                                     : sh_rows(cloud.sh_rest());
     raster_cuda::launch_composite(next, image);
     context = std::move(next);
     out_image = std::move(image);
 #else
     (void)context;
     (void)out_image;
+    (void)storage;
 #endif
 }
 

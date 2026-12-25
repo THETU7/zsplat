@@ -10,6 +10,8 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "raster/RasterInternal.h"
+
 namespace zsplat {
 namespace {
 
@@ -259,7 +261,8 @@ void depth_loss(const GaussianCloud& cloud,
     options.background = {0, 0, 0};
     RenderContext pass;
     zt::Tensor image;
-    render(geometry, camera, options, pass, image);
+    RasterForward::run(
+        geometry, camera, options, pass, image, RasterForward::Storage::Borrow);
     auto a = image.slice(0, 0, 1), b = image.slice(0, 1, 2),
          c = image.slice(0, 2, 3);
     // AC-B² = sum_{i<j} w_i w_j (z_i-z_j)².

@@ -358,7 +358,7 @@ __device__ void sh_basis(
 template<bool Balanced>
 __global__ void preprocess_kernel(int num,
                                   int degree,
-                                  int rest_width,
+                                  int64_t rest_stride,
                                   float scale_modifier,
                                   bool tight_tile_culling,
                                   CameraArgs cam,
@@ -510,7 +510,7 @@ __global__ void preprocess_kernel(int num,
     for (int c = 0; c < 3; ++c) {
         float color = basis[0] * sh_dc[3 * idx + c];
         for (int k = 1; k < num_coeffs; ++k) {
-            color += basis[k] * sh_rest[(idx * rest_width + (k - 1)) * 3 + c];
+            color += basis[k] * sh_rest[idx * rest_stride + (k - 1) * 3 + c];
         }
         color += 0.5F;
         out_clamped[3 * idx + c] = color < 0.0F;
@@ -1177,6 +1177,7 @@ struct ParameterGradients {
 
 __global__ void preprocess_backward(int count,
                                     int rest_width,
+                                    int64_t rest_stride,
                                     float scale_modifier,
                                     CameraArgs cam,
                                     const float* means,
@@ -1224,16 +1225,17 @@ __global__ void preprocess_backward(int count,
     float3 direction;
     const float length =
         view_direction(cam, mean[0], mean[1], mean[2], direction);
-    const int64_t sh_offset = 3 * idx * rest_width;
+    // Input rows can include inactive coefficients. Gradients are compact.
+    const int64_t grad_offset = 3 * idx * rest_width;
     const float3 sh_mean_grad =
         sh_backward(rest_width,
                     direction,
                     length,
                     clamped + 3 * idx,
                     screen_grads.rgb + 3 * idx,
-                    rest_width == 0 ? nullptr : sh_rest + sh_offset,
+                    rest_width == 0 ? nullptr : sh_rest + idx * rest_stride,
                     grads.sh_dc + 3 * idx,
-                    rest_width == 0 ? nullptr : grads.sh_rest + sh_offset);
+                    rest_width == 0 ? nullptr : grads.sh_rest + grad_offset);
     grads.means[3 * idx] = cam.view[0] * dt.x + cam.view[3] * dt.y +
                            cam.view[6] * dt.z + sh_mean_grad.x;
     grads.means[3 * idx + 1] = cam.view[1] * dt.x + cam.view[4] * dt.y +
@@ -1337,7 +1339,7 @@ void launch_preprocess(const zt::Tensor& means,
     kernel<<<blocks_for(num), kBlockSize, 0, stream>>>(
         num,
         context.sh_degree,
-        static_cast<int>(sh_rest.size(1)),
+        sh_rest.stride(0),
         context.options.scale_modifier,
         context.options.tight_tile_culling,
         cam,
@@ -1633,6 +1635,7 @@ void launch_backward(const RenderContext& context,
     preprocess_backward<<<blocks_for(count), kBlockSize, 0, stream>>>(
         count,
         rest_width,
+        sh_rest.stride(0),
         context.options.scale_modifier,
         camera_args(context),
         means.data_ptr<float>(),

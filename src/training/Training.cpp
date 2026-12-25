@@ -10,6 +10,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "density/Density.h"
+#include "raster/RasterInternal.h"
 #include "TrainingInternal.h"
 #include "TrainingLoss.h"
 #ifdef BUILD_CUDA_MODULE
@@ -176,7 +177,12 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     RenderContext context;
     zt::Tensor image;
     const auto active = cloud_for(next, next.active_sh_degree);
-    render(active, camera, options_.render, context, image);
+    RasterForward::run(active,
+                       camera,
+                       options_.render,
+                       context,
+                       image,
+                       RasterForward::Storage::Borrow);
     TrainingStep result{next.iteration, 0, context.size, 0, 0, 0};
     Exposure exposure;
     if (options_.exposure) {

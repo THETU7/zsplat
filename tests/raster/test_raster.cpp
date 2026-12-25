@@ -7,6 +7,7 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "raster/RasterInternal.h"
 #include "zsplat/GaussianCloud.h"
 #include "zsplat/PinholeCamera.h"
 #include "zsplat/Raster.h"
@@ -1228,6 +1229,90 @@ TEST(RasterBackward, DifferentiatesDepthWithClampedEwaCoordinates) {
     zsplat::render(cloud, camera, {}, context, image);
     const float lower = elem_f(image, 0);
     EXPECT_NEAR(elem_f(grads.means, 2), (upper - lower) / (2 * epsilon), 1e-5);
+}
+
+TEST(RasterBackward, BorrowedRowsMatchPackedSnapshots) {
+    CloudSpec spec{};
+    append_splat(spec, {-0.08F, 0.05F, 2.F}, 0.24F, {0.4F, 0.6F, 0.7F});
+    append_splat(spec, {0.12F, -0.08F, 2.5F}, 0.32F, {0.7F, 0.3F, 0.5F});
+    spec.sh_degree = 3;
+    spec.sh_rest.resize(90);
+    for (int i = 0; i < 90; ++i) {
+        spec.sh_rest[static_cast<size_t>(i)] =
+            0.001F * static_cast<float>(i - 45);
+    }
+    // All pixels are in one warp, so no inter-warp atomic reordering.
+    const zsplat::PinholeCamera camera({4, 3, 9, 10, 2, 1.5F}, {});
+    zsplat::RenderOptions options;
+    options.mip_variance = 0.2F;
+    const auto upstream = to_cuda(std::vector<float>(36, 0.25F), {3, 3, 4});
+    const auto maps = to_cuda(std::vector<float>(24, 0.5F), {2, 3, 4});
+    for (int degree : {0, 1, 2, 3}) {
+        SCOPED_TRACE(degree);
+        const auto full = make_cloud(spec);
+        auto rest = full.sh_rest().slice(1, 0, zsplat::sh_rest_count(degree));
+        const auto cloud = [&](const zt::Tensor& coeffs) {
+            return zsplat::GaussianCloud(full.means(),
+                                         full.log_scales(),
+                                         full.rotations(),
+                                         full.opacity_logits(),
+                                         full.sh_dc(),
+                                         coeffs,
+                                         degree);
+        };
+        zsplat::RenderContext reference;
+        zsplat::RenderContext training;
+        zsplat::RenderContext snapshot;
+        zt::Tensor image;
+        zt::Tensor actual;
+        zt::Tensor saved;
+        zsplat::render(cloud(rest.clone()), camera, options, reference, image);
+        zsplat::render(cloud(rest), camera, options, snapshot, saved);
+        const auto owners = full.means().GetBlob().use_count();
+        zsplat::RasterForward::run(cloud(rest),
+                                   camera,
+                                   options,
+                                   training,
+                                   actual,
+                                   zsplat::RasterForward::Storage::Borrow);
+        EXPECT_EQ(full.means().GetBlob().use_count(), owners + 1);
+        EXPECT_EQ((image - actual).abs().max().item<float>(), 0.F);
+        EXPECT_EQ((image - saved).abs().max().item<float>(), 0.F);
+        zsplat::RenderGradients expected;
+        zsplat::RenderGradients borrowed;
+        zsplat::RenderGradients retained;
+        zsplat::raster_backward(reference, upstream, expected, true, maps);
+        zsplat::raster_backward(training, upstream, borrowed, true, maps);
+        training = {};
+        for (auto t : {
+                 full.means(),
+                 full.log_scales(),
+                 full.rotations(),
+                 full.sh_rest(),
+             }) {
+            t.fill_(0.F);
+        }
+        zsplat::raster_backward(snapshot, upstream, retained, true, maps);
+        for (auto field : {
+                 &zsplat::RenderGradients::means,
+                 &zsplat::RenderGradients::means2D,
+                 &zsplat::RenderGradients::log_scales,
+                 &zsplat::RenderGradients::rotations,
+                 &zsplat::RenderGradients::opacity_logits,
+                 &zsplat::RenderGradients::sh_dc,
+                 &zsplat::RenderGradients::sh_rest,
+                 &zsplat::RenderGradients::density_scores,
+                 &zsplat::RenderGradients::density_stats,
+             }) {
+            const auto& ref = expected.*field;
+            for (const auto& result : {borrowed.*field, retained.*field}) {
+                ASSERT_EQ(ref.sizes(), result.sizes());
+                if (ref.numel() > 0) {
+                    EXPECT_EQ((ref - result).abs().max().item<float>(), 0.F);
+                }
+            }
+        }
+    }
 }
 
 TEST(RasterBackward, HoldsForwardParametersAfterCloudIsUpdated) {
