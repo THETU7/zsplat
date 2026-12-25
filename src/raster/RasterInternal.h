@@ -17,4 +17,15 @@ struct RasterForward {
                     Storage storage);
 };
 
+struct RasterBackward {
+    // When requested, replace sh_rest with [N,6] factors for Adam.
+    // Each row holds dRGB followed by the view direction.
+    static void run(const RenderContext& context,
+                    const zt::Tensor& dL_dimage,
+                    RenderGradients& out_grads,
+                    bool collect_density,
+                    const zt::Tensor& maps,
+                    zt::Tensor* sh_factors);
+};
+
 }  // namespace zsplat

@@ -36,7 +36,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& rotations,
                      const zt::Tensor& sh_rest,
                      const zt::Tensor& maps,
-                     RenderGradients& grads);
+                     RenderGradients& grads,
+                     zt::Tensor* sh_factors);
 
 }  // namespace raster_cuda
 }  // namespace zsplat

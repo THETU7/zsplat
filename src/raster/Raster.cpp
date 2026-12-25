@@ -185,6 +185,16 @@ void raster_backward(const RenderContext& context,
                      RenderGradients& out_grads,
                      bool collect_density,
                      const zt::Tensor& maps) {
+    RasterBackward::run(
+        context, dL_dimage, out_grads, collect_density, maps, nullptr);
+}
+
+void RasterBackward::run(const RenderContext& context,
+                         const zt::Tensor& dL_dimage,
+                         RenderGradients& out_grads,
+                         bool collect_density,
+                         const zt::Tensor& maps,
+                         zt::Tensor* sh_factors) {
     if (maps.defined())
         ZT_CHECK(collect_density && maps.dim() == 3 && maps.size(0) == 2 &&
                      maps.size(1) == context.camera.height &&
@@ -221,7 +231,11 @@ void raster_backward(const RenderContext& context,
     next.rotations = zt::zeros(context.raw_rotations_.sizes(), options);
     next.opacity_logits = zt::zeros({n, 1}, options);
     next.sh_dc = zt::zeros({n, 3}, options);
-    next.sh_rest = zt::zeros(context.raw_sh_rest_.sizes(), options);
+    if (sh_factors != nullptr) {
+        *sh_factors = zt::zeros({n, 6}, options);
+    } else {
+        next.sh_rest = zt::zeros(context.raw_sh_rest_.sizes(), options);
+    }
     next.means2D = zt::zeros({n, 2}, options);
     if (context.point_list.numel() != 0) {
         raster_cuda::launch_backward(context,
@@ -231,10 +245,12 @@ void raster_backward(const RenderContext& context,
                                      context.raw_rotations_,
                                      context.raw_sh_rest_,
                                      maps,
-                                     next);
+                                     next,
+                                     sh_factors);
     }
     out_grads = std::move(next);
 #else
+    (void)sh_factors;
     (void)out_grads;
     (void)collect_density;
     ZT_CHECK(false,

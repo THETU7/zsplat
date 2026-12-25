@@ -17,6 +17,7 @@
 
 #include "CudaUtils.cuh"
 #include "RasterCUDA.h"
+#include "SHBasis.cuh"
 #include "WarpGradients.cuh"
 
 #include <cub/device/device_select.cuh>
@@ -26,13 +27,10 @@ namespace zsplat {
 namespace raster_cuda {
 using cuda_detail::normalize_quaternion;
 using cuda_detail::quaternion_matrix;
+using cuda_detail::sh_basis;
 using cuda_detail::stable_radix_sort;
 
 namespace {
-
-// Real spherical-harmonic normalization constants for degrees 0..3.
-constexpr float kShC0 = 0.28209479177387814F;
-constexpr float kShC1 = 0.4886025119029199F;
 
 // Numerical constants aligned with the reference implementation so that
 // behavior can be compared directly.
@@ -290,69 +288,6 @@ __device__ float view_direction(
                     ? make_float3(dx / length, dy / length, dz / length)
                     : make_float3(0.0F, 0.0F, 0.0F);
     return length;
-}
-
-// Real SH basis for a unit direction, one value per coefficient slot in the
-// PLY exchange order (degree-major, 16 slots for degree 3). The degree-2/3
-// constant arrays are function-local constexpr: nvcc cannot address
-// namespace-scope constexpr arrays from device code.
-__device__ void sh_basis(
-    float x, float y, float z, float* basis, float3* grad = nullptr) {
-    constexpr float c2[5] = {1.0925484305920792F,
-                             -1.0925484305920792F,
-                             0.31539156525252005F,
-                             -1.0925484305920792F,
-                             0.5462742152960396F};
-    constexpr float c3[7] = {-0.5900435899266435F,
-                             2.89061144264055F,
-                             -0.4570457994644658F,
-                             0.3731763325901154F,
-                             -0.4570457994644658F,
-                             1.445305721320277F,
-                             -0.5900435899266435F};
-    basis[0] = kShC0;
-    basis[1] = -kShC1 * y;
-    basis[2] = kShC1 * z;
-    basis[3] = -kShC1 * x;
-    const float xx = x * x;
-    const float yy = y * y;
-    const float zz = z * z;
-    const float xy = x * y;
-    const float yz = y * z;
-    const float xz = x * z;
-    basis[4] = c2[0] * xy;
-    basis[5] = c2[1] * yz;
-    basis[6] = c2[2] * (2.0F * zz - xx - yy);
-    basis[7] = c2[3] * xz;
-    basis[8] = c2[4] * (xx - yy);
-    basis[9] = c3[0] * y * (3.0F * xx - yy);
-    basis[10] = c3[1] * xy * z;
-    basis[11] = c3[2] * y * (4.0F * zz - xx - yy);
-    basis[12] = c3[3] * z * (2.0F * zz - 3.0F * xx - 3.0F * yy);
-    basis[13] = c3[4] * x * (4.0F * zz - xx - yy);
-    basis[14] = c3[5] * z * (xx - yy);
-    basis[15] = c3[6] * x * (xx - 3.0F * yy);
-    if (grad == nullptr) {
-        return;
-    }
-    grad[1] = make_float3(0, -kShC1, 0);
-    grad[2] = make_float3(0, 0, kShC1);
-    grad[3] = make_float3(-kShC1, 0, 0);
-    grad[4] = make_float3(c2[0] * y, c2[0] * x, 0);
-    grad[5] = make_float3(0, c2[1] * z, c2[1] * y);
-    grad[6] = make_float3(-2 * c2[2] * x, -2 * c2[2] * y, 4 * c2[2] * z);
-    grad[7] = make_float3(c2[3] * z, 0, c2[3] * x);
-    grad[8] = make_float3(2 * c2[4] * x, -2 * c2[4] * y, 0);
-    grad[9] = make_float3(6 * c3[0] * xy, 3 * c3[0] * (xx - yy), 0);
-    grad[10] = make_float3(c3[1] * yz, c3[1] * xz, c3[1] * xy);
-    grad[11] = make_float3(
-        -2 * c3[2] * xy, c3[2] * (4 * zz - xx - 3 * yy), 8 * c3[2] * yz);
-    grad[12] = make_float3(
-        -6 * c3[3] * xz, -6 * c3[3] * yz, 3 * c3[3] * (2 * zz - xx - yy));
-    grad[13] = make_float3(
-        c3[4] * (4 * zz - 3 * xx - yy), -2 * c3[4] * xy, 8 * c3[4] * xz);
-    grad[14] = make_float3(2 * c3[5] * xz, -2 * c3[5] * yz, c3[5] * (xx - yy));
-    grad[15] = make_float3(3 * c3[6] * (xx - yy), -6 * c3[6] * xy, 0);
 }
 
 template<bool Balanced>
@@ -1135,7 +1070,8 @@ __device__ float3 sh_backward(int rest_width,
                               const float* rgb_grad,
                               const float* sh_rest,
                               float* sh_dc_grad,
-                              float* sh_rest_grad) {
+                              float* sh_rest_grad,
+                              float* factors) {
     float basis[16];
     float3 basis_grad[16];
     sh_basis(direction.x, direction.y, direction.z, basis, basis_grad);
@@ -1146,12 +1082,23 @@ __device__ float3 sh_backward(int rest_width,
         sh_dc_grad[c] = basis[0] * dcolor[c];
     }
 
+    if (factors) {
+        for (int c = 0; c < 3; ++c) {
+            factors[c] = dcolor[c];
+        }
+        factors[3] = direction.x;
+        factors[4] = direction.y;
+        factors[5] = direction.z;
+    }
+
     float3 dir_grad = make_float3(0, 0, 0);
     for (int k = 0; k < rest_width; ++k) {
         float d_basis = 0.0F;
         for (int c = 0; c < 3; ++c) {
             d_basis += sh_rest[3 * k + c] * dcolor[c];
-            sh_rest_grad[3 * k + c] = basis[k + 1] * dcolor[c];
+            if (!factors) {
+                sh_rest_grad[3 * k + c] = basis[k + 1] * dcolor[c];
+            }
         }
         dir_grad.x += d_basis * basis_grad[k + 1].x;
         dir_grad.y += d_basis * basis_grad[k + 1].y;
@@ -1173,6 +1120,7 @@ struct ParameterGradients {
     float* opacity_logits;
     float* sh_dc;
     float* sh_rest;
+    float* factors;
 };
 
 __global__ void preprocess_backward(int count,
@@ -1235,7 +1183,8 @@ __global__ void preprocess_backward(int count,
                     screen_grads.rgb + 3 * idx,
                     rest_width == 0 ? nullptr : sh_rest + idx * rest_stride,
                     grads.sh_dc + 3 * idx,
-                    rest_width == 0 ? nullptr : grads.sh_rest + grad_offset);
+                    grads.sh_rest ? grads.sh_rest + grad_offset : nullptr,
+                    grads.factors ? grads.factors + 6 * idx : nullptr);
     grads.means[3 * idx] = cam.view[0] * dt.x + cam.view[3] * dt.y +
                            cam.view[6] * dt.z + sh_mean_grad.x;
     grads.means[3 * idx + 1] = cam.view[1] * dt.x + cam.view[4] * dt.y +
@@ -1576,7 +1525,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& rotations,
                      const zt::Tensor& sh_rest,
                      const zt::Tensor& maps,
-                     RenderGradients& grads) {
+                     RenderGradients& grads,
+                     zt::Tensor* sh_factors) {
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
     zt::Tensor conic_grad = zt::zeros({context.size, 4}, options);
@@ -1631,7 +1581,9 @@ void launch_backward(const RenderContext& context,
         grads.rotations.data_ptr<float>(),
         grads.opacity_logits.data_ptr<float>(),
         grads.sh_dc.data_ptr<float>(),
-        rest_width == 0 ? nullptr : grads.sh_rest.data_ptr<float>()};
+        rest_width == 0 || sh_factors ? nullptr
+                                      : grads.sh_rest.data_ptr<float>(),
+        sh_factors ? sh_factors->data_ptr<float>() : nullptr};
     preprocess_backward<<<blocks_for(count), kBlockSize, 0, stream>>>(
         count,
         rest_width,

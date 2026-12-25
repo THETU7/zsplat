@@ -1,7 +1,10 @@
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <fstream>
 #include <iterator>
 
+#include "raster/RasterInternal.h"
 #include "training/AdamCUDA.h"
 #include "TrainingTest.h"
 
@@ -73,6 +76,194 @@ TEST_F(TrainingTest, AdamMatchesTensorOperationsAndPreservesInactiveSH) {
             }
         }
     }
+}
+
+TEST_F(TrainingTest, FactoredSHAdamMatchesDenseWithOffsetViews) {
+    const zt::Device cuda(zt::kCUDA);
+    // Neither the row count nor the 45-float row width is warp aligned.
+    constexpr int rows = 259;
+    constexpr float rate = .000125F;
+    constexpr uint64_t step = 2001;
+    const auto sequence = [&cuda](int n) {
+        return zt::arange(n, zt::dtype(zt::kFloat)).to(cuda);
+    };
+    const auto values = sequence(rows * 45).view({rows, 15, 3}) * .0001F;
+    auto factors = sequence(rows * 6).view({rows, 6}) * .001F - .7F;
+    // At the north pole only the order-zero harmonics survive.
+    factors.slice(1, 3, 5).fill_(0.F);
+    factors.slice(1, 5, 6).fill_(1.F);
+    auto basis = zt::zeros({1, 15, 1}, zt::TensorOptions().device(cuda));
+    basis.slice(1, 1, 2).fill_(.4886025119029199F);
+    basis.slice(1, 5, 6).fill_(2.F * .31539156525252005F);
+    basis.slice(1, 11, 12).fill_(2.F * .3731763325901154F);
+    // Invisible rows must still decay both moments and update the parameter.
+    factors.slice(0, 64, 128).slice(1, 0, 3).fill_(0.F);
+    factors.slice(1, 1, 2).fill_(0.F);
+    const std::array<zt::Tensor, 4> inputs = {
+        values - .5F,
+        values * .07F + .01F,
+        values * .003F + .001F,
+        factors,
+    };
+    for (int active : {3, 8, 15}) {
+        const auto dense =
+            basis.slice(1, 0, active) * factors.slice(1, 0, 3).unsqueeze(1);
+        auto p = inputs[0].clone();
+        auto m = inputs[1].clone();
+        auto v = inputs[2].clone();
+        zsplat::detail::adam_cuda(p, m, v, dense, rate, step, false);
+        const std::array<zt::Tensor, 4> expected = {p, m, v, factors};
+        for (bool stage : {false, true}) {
+            // Offset one buffer at a time to exercise independent alignments.
+            for (std::size_t shifted = 0; shifted <= inputs.size(); ++shifted) {
+                SCOPED_TRACE(::testing::Message()
+                             << active << " " << stage << " " << shifted);
+                std::array<zt::Tensor, 4> storage;
+                std::array<zt::Tensor, 4> views;
+                std::array<zt::Tensor, 4> saved;
+                for (std::size_t i = 0; i < inputs.size(); ++i) {
+                    const auto n = inputs[i].numel();
+                    const int offset = shifted == i ? 5 : 4;
+                    storage[i] = zt::full(
+                        {n + 9}, -17.F, zt::TensorOptions().device(cuda));
+                    auto view = storage[i].slice(0, offset, offset + n);
+                    views[i] = view.view(inputs[i].sizes());
+                    views[i].copy_(inputs[i]);
+                    saved[i] = storage[i].clone();
+                    if (!stage) {
+                        saved[i]
+                            .slice(0, offset, offset + n)
+                            .view(inputs[i].sizes())
+                            .copy_(expected[i]);
+                    }
+                }
+                zsplat::detail::adam_sh_cuda(views[0],
+                                             views[1],
+                                             views[2],
+                                             views[3],
+                                             active,
+                                             rate,
+                                             step,
+                                             stage);
+                for (std::size_t i = 0; i < inputs.size(); ++i) {
+                    SCOPED_TRACE(i);
+                    EXPECT_EQ(views[i].GetBlob() == storage[i].GetBlob(),
+                              !stage || i == 3);
+                    expect_same(views[i], expected[i]);
+                    // Also check the original snapshots and both guard bands.
+                    expect_same(storage[i], saved[i]);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(TrainingTest, FactoredSHAdamMatchesPublicRasterBackward) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto options = zt::TensorOptions().device(cuda);
+    const auto full = test_cloud(cuda, 3);
+    full.sh_dc().slice(1, 0, 1).fill_(-4.F);
+    full.sh_rest().slice(1, 0, 15).fill_(.01F);
+    // A single warp keeps atomics deterministic across both backward passes.
+    const auto upstream = zt::full({3, 3, 4}, .25F, options);
+    for (bool hidden : {false, true}) {
+        zsplat::CameraPose pose;
+        pose.translation = {.07F, .12F, hidden ? -4.F : 0.F};
+        const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, pose);
+        for (int degree : {1, 2, 3}) {
+            SCOPED_TRACE(::testing::Message() << hidden << " " << degree);
+            const auto active = static_cast<int>(zsplat::sh_rest_count(degree));
+            const zsplat::GaussianCloud cloud(
+                full.means(),
+                full.log_scales(),
+                full.rotations(),
+                full.opacity_logits(),
+                full.sh_dc(),
+                full.sh_rest().slice(1, 0, active),
+                degree);
+            zsplat::RenderContext context;
+            zt::Tensor image;
+            zsplat::render(cloud, camera, {}, context, image);
+            ASSERT_EQ(context.point_list.numel() == 0, hidden);
+            zsplat::RenderGradients dense;
+            zsplat::RenderGradients compact;
+            zt::Tensor factors;
+            zsplat::raster_backward(context, upstream, dense, true);
+            zsplat::RasterBackward::run(
+                context, upstream, compact, true, {}, &factors);
+            ASSERT_FALSE(compact.sh_rest.defined());
+            ASSERT_EQ(factors.size(0), full.size());
+            ASSERT_EQ(factors.size(1), 6);
+            {
+                SCOPED_TRACE("compact.sh_dc");
+                expect_same(compact.sh_dc, dense.sh_dc);
+            }
+            {
+                SCOPED_TRACE("compact.means");
+                expect_same(compact.means, dense.means);
+            }
+            {
+                SCOPED_TRACE("compact.density_stats");
+                expect_same(compact.density_stats, dense.density_stats);
+            }
+            EXPECT_EQ(dense.sh_rest.slice(2, 0, 1).abs().max().item<float>(),
+                      0.F);
+            EXPECT_EQ(dense.sh_rest.abs().max().item<float>() == 0.F, hidden);
+
+            auto p = full.sh_rest().clone();
+            auto m = zt::full(p.sizes(), hidden ? .07F : 0.F, options);
+            auto v = zt::full(p.sizes(), hidden ? .003F : 0.F, options);
+            auto ref_p = p.clone();
+            auto ref_m = m.clone();
+            auto ref_v = v.clone();
+            constexpr float rate = .000125F;
+            constexpr uint64_t step = 15401;
+            zsplat::detail::adam_cuda(
+                ref_p, ref_m, ref_v, dense.sh_rest, rate, step, false);
+            zsplat::detail::adam_sh_cuda(
+                p, m, v, factors, active, rate, step, false);
+            {
+                SCOPED_TRACE("p");
+                expect_same(p, ref_p);
+            }
+            {
+                SCOPED_TRACE("m");
+                expect_same(m, ref_m);
+            }
+            {
+                SCOPED_TRACE("v");
+                expect_same(v, ref_v);
+            }
+        }
+    }
+}
+
+TEST_F(TrainingTest, SHRegularizationUsesDenseGradientOnHiddenRows) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto initial = test_cloud(cuda, 3);
+    initial.sh_rest().slice(1, 0, 15).fill_(.125F);
+    zsplat::TrainingOptions options;
+    options.sh_interval = 0;
+    options.sh = .25F;
+    options.densify_interval = 0;
+    options.dssim_weight = 0.F;
+    zsplat::Trainer trainer(initial, options);
+    zsplat::CameraPose pose;
+    pose.translation[2] = -4.F;
+    const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, pose);
+    const auto target = zt::zeros({3, 3, 4}, zt::TensorOptions().device(cuda));
+    const auto held = trainer.cloud();
+    const auto step = trainer.step(camera, target);
+    EXPECT_EQ(step.losses.sh, .25F * .125F * .125F);
+
+    auto p = initial.sh_rest().clone();
+    auto m = zt::zeros_like(p);
+    auto v = zt::zeros_like(p);
+    const auto gradient =
+        p * (2.F * options.sh / static_cast<float>(p.numel()));
+    zsplat::detail::adam_cuda(p, m, v, gradient, options.sh_rest_lr, 1, false);
+    expect_same(trainer.cloud().sh_rest(), p);
+    expect_same(held.sh_rest(), initial.sh_rest());
 }
 
 TEST_F(TrainingTest, AdamReusesStorageUntilSnapshotOrTrainerCopy) {

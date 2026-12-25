@@ -14,4 +14,15 @@ void adam_cuda(zt::Tensor& parameter,
                uint64_t iteration,
                bool stage);
 
+// Degree-three storage, with active coefficients in {3, 8, 15}.
+// Each [N, 6] row holds the RGB derivative and view direction.
+void adam_sh_cuda(zt::Tensor& parameter,
+                  zt::Tensor& first,
+                  zt::Tensor& second,
+                  const zt::Tensor& factors,
+                  int active,
+                  float rate,
+                  uint64_t iteration,
+                  bool stage);
+
 }  // namespace zsplat::detail

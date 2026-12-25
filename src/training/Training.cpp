@@ -229,13 +229,18 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         maps = density_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
-    raster_backward(
+    // L2 regularization consumes and modifies the full gradient.
+    zt::Tensor sh_factors;
+    const bool factor_sh =
+        max_sh_degree_ == 3 && next.active_sh_degree > 0 && options_.sh == 0.F;
+    RasterBackward::run(
         context,
         image_gradient,
         grads,
         options_.entropy > 0 ||
             (collecting && (options_.abs_gradient || maps.defined())),
-        maps);
+        maps,
+        factor_sh ? &sh_factors : nullptr);
 #ifdef BUILD_CUDA_MODULE
     if (maps.defined())
         next.window = density_cuda::accumulate(
@@ -307,6 +312,17 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                   grads.sh_dc,
                                   grads.sh_rest};
     for (std::size_t i = 0; i < gradients.size(); ++i) {
+        if (i == kShRest && factor_sh) {
+            detail::adam_sh_cuda(next.parameters[i],
+                                 next.first[i],
+                                 next.second[i],
+                                 sh_factors,
+                                 static_cast<int>(active.sh_rest().size(1)),
+                                 schedule.rates[i],
+                                 next.iteration,
+                                 stage);
+            continue;
+        }
         detail::adam_cuda(next.parameters[i],
                           next.first[i],
                           next.second[i],

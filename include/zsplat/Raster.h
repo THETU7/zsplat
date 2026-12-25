@@ -121,11 +121,7 @@ private:
     zt::Tensor raw_sh_rest_;
 
     friend struct RasterForward;
-    friend void raster_backward(const RenderContext&,
-                                const zt::Tensor&,
-                                RenderGradients&,
-                                bool,
-                                const zt::Tensor&);
+    friend struct RasterBackward;
 };
 
 // Runs the per-Gaussian preprocessing stage of the rasterizer on the cloud's
