@@ -87,6 +87,29 @@ __device__ int rect_area(TileRect bounds) {
     return (bounds.x_end - bounds.x_begin) * (bounds.y_end - bounds.y_begin);
 }
 
+// Return false when the ellipse cannot be safely bounded in pixel space.
+// Callers must keep the full reference region in that case.
+__device__ bool support_extent(float2 center, float4 conic, float2& extent) {
+    const float product = conic.x * conic.z;
+    const float det = product - conic.y * conic.y;
+    if (!(det > 0.001F * product) || !isfinite(product)) {
+        return false;
+    }
+    // alpha >= 1/255 implies delta^T conic delta <= 2 log(opacity / min).
+    // Pad the ellipse for rounding, and fall back to the original rectangle
+    // when the conic is ill-conditioned or pixel-coordinate ULPs are large.
+    const float limit = 2.0F * logf(conic.w / kMinAlpha) + 0.02F;
+    const float ex = sqrtf(limit * (conic.z / det));
+    const float ey = sqrtf(limit * (conic.x / det));
+    constexpr float coordinate_limit = 0x1p19F;
+    if (!(ex > 0.0F && ey > 0.0F && fabsf(center.x) + ex < coordinate_limit &&
+          fabsf(center.y) + ey < coordinate_limit)) {
+        return false;
+    }
+    extent = make_float2(ex, ey);
+    return true;
+}
+
 // Use the same footprint and span in preprocessing and instance emission.
 template<bool PixelCenters>
 __device__ TileFootprint tile_footprint(TileRect reference,
@@ -100,22 +123,13 @@ __device__ TileFootprint tile_footprint(TileRect reference,
     if (!PixelCenters && rect_area(reference) == 1) {
         return footprint;
     }
+    float2 extent;
+    if (!support_extent(center, conic, extent)) {
+        return footprint;
+    }
+    const float ex = extent.x;
+    const float ey = extent.y;
     const float product = conic.x * conic.z;
-    const float det = product - conic.y * conic.y;
-    if (!(det > 0.001F * product) || !isfinite(product)) {
-        return footprint;
-    }
-    // alpha >= 1/255 implies delta^T conic delta <= 2 log(opacity / min).
-    // Pad the ellipse for rounding, and fall back to the original rectangle
-    // when the conic is ill-conditioned or pixel-coordinate ULPs are large.
-    const float limit = 2.0F * logf(conic.w / kMinAlpha) + 0.02F;
-    const float ex = sqrtf(limit * (conic.z / det));
-    const float ey = sqrtf(limit * (conic.x / det));
-    constexpr float coordinate_limit = 0x1p19F;
-    if (!(ex > 0.0F && ey > 0.0F && fabsf(center.x) + ex < coordinate_limit &&
-          fabsf(center.y) + ey < coordinate_limit)) {
-        return footprint;
-    }
     TileRect bounds{
         clamp_tile(
             floorf((center.x - ex - kSupportPadding<PixelCenters>) / kTileSize),
@@ -602,8 +616,10 @@ __global__ void emit_instances(int count,
             const int idx = depth_order == nullptr ? work : depth_order[work];
             const float2 center = centers[idx];
             const TileRect rect = tile_rect(center, radii[idx], grid_x, grid_y);
+            // A nonempty entry confined to one reference tile has exactly
+            // one destination. Counting already tested the ellipse.
             const TileFootprint footprint =
-                tight_tile_culling
+                tight_tile_culling && rect_area(rect) > 1
                     ? tile_footprint<Balanced>(rect, center, conic_opacity[idx])
                     : TileFootprint{rect, center, {}, 0.F, false, false};
             uint32_t depth_bits = 0;
@@ -728,6 +744,36 @@ __device__ unsigned warp_union(unsigned bits) {
 #endif
 }
 
+// One bit per 8x4 warp, ordered as four pairs of neighboring columns.
+// Compare against the outermost pixel centers plus a quarter pixel of
+// slack, as in tight tile binning. This filter never decides acceptance.
+__device__ unsigned candidate_regions(const Splat& splat,
+                                      int tile_x,
+                                      int tile_y) {
+    const auto conic = splat.conic_opacity;
+    if (!(conic.w >= kMinAlpha)) {
+        return 0;
+    }
+    float2 extent;
+    if (!support_extent(splat.center, conic, extent)) {
+        return 0xffu;
+    }
+    const float x = splat.center.x - tile_x * kTileSize;
+    const float y = splat.center.y - tile_y * kTileSize;
+    const float ex = extent.x + 4.F + kSupportPadding<true>;
+    const float ey = extent.y + 2.F + kSupportPadding<true>;
+    const unsigned columns =
+        (fabsf(x - 4.F) <= ex ? 1u : 0u) | (fabsf(x - 12.F) <= ex ? 2u : 0u);
+    unsigned rows = 0;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (fabsf(y - (4 * r + 2)) <= ey) {
+            rows |= 1u << (2 * r);
+        }
+    }
+    return rows * columns;
+}
+
 template<bool Record>
 __global__ void composite(int width,
                           int height,
@@ -743,6 +789,7 @@ __global__ void composite(int width,
                           int* n_contrib,
                           unsigned* coverage) {
     __shared__ Splat batch[kBlockSize];
+    __shared__ unsigned regions[kBlockSize];
     const int tile_x = blockIdx.x % grid_x;
     const int tile_y = blockIdx.x / grid_x;
     const int lane = threadIdx.y * kTileSize + threadIdx.x;
@@ -768,13 +815,35 @@ __global__ void composite(int width,
         if (lane < length) {
             batch[lane] =
                 load_splat(points[start + lane], centers, conic_opacity, rgb);
+            if constexpr (Record) {
+                regions[lane] = candidate_regions(batch[lane], tile_x, tile_y);
+            }
         }
         __syncthreads();
 
         constexpr int chunk = Record ? 32 : kBlockSize;
         for (int base = 0; base < length; base += chunk) {
             unsigned bits = 0;
-            for (int i = base; !done && i < min(base + chunk, length); ++i) {
+            // All lanes participate, even if their own pixel is done.
+            // Keep original indices for n_contrib and the backward mask.
+            unsigned candidates = 0;
+            if constexpr (Record) {
+                const int index = base + lane % 32;
+                candidates = __ballot_sync(
+                    kWarpMask,
+                    index < length && (regions[index] & (1u << warp)));
+            }
+            int next = base;
+            while (!done) {
+                int i;
+                if constexpr (Record) {
+                    if (candidates == 0) break;
+                    i = base + __ffs(candidates) - 1;
+                    candidates &= candidates - 1;
+                } else {
+                    if (next == length) break;
+                    i = next++;
+                }
                 const Splat splat = batch[i];
                 const float2 delta =
                     make_float2(static_cast<float>(x) + 0.5F - splat.center.x,

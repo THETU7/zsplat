@@ -937,7 +937,51 @@ void check_training_replay(const zsplat::GaussianCloud& cloud,
               0.F);
     EXPECT_EQ(
         (reference.n_contrib - training.n_contrib).abs().max().item<int>(), 0);
+    for (auto field : {
+             &zsplat::RenderContext::point_list,
+             &zsplat::RenderContext::tile_ranges,
+         }) {
+        const auto expected = (reference.*field).cpu();
+        const auto actual = (training.*field).cpu();
+        ASSERT_EQ(expected.sizes(), actual.sizes());
+        EXPECT_TRUE(std::equal(expected.data_ptr<int>(),
+                               expected.data_ptr<int>() + expected.numel(),
+                               actual.data_ptr<int>()));
+    }
     check_backward_replay(training);
+}
+
+TEST(RasterRender, TrainingMatchesPackedOrderAcrossSubtileEdges) {
+    // The center lies at the first pixel of a tile and an 8x4 replay group.
+    // The last tile column is empty and the last row is only five pixels high.
+    constexpr int width = 35;
+    const zsplat::PinholeCamera camera({width, 21, 16, 16, 16.5F, 8.5F}, {});
+    CloudSpec spec{};
+    append_splat(spec, {0, 0, 4}, .25F, {1, 0, 1});
+    append_splat(spec, {0, 0, 2}, .25F, {0, 0, 1});
+    append_splat(spec, {0, 0, 2}, .25F, {1, 0, 0});
+    append_splat(spec, {0, 0, -1}, .25F, {1, 1, 1});
+    append_splat(spec, {0, 0, 2}, .25F, {0, 1, 0});
+    append_splat(spec, {0, 0, 2}, .25F, {0, 0, 1});
+    append_splat(spec, {1, 1, 2}, .125F, {1, 1, 0});
+    const auto cloud = make_cloud(spec, {1, -10, 10, 1, std::log(49.F), 10, 0});
+    zsplat::RenderOptions options;
+    options.background = {.25F, .5F, .75F};
+    options.tight_tile_culling = false;
+    options.two_stage_tile_sort = false;
+    zsplat::RenderContext reference;
+    zt::Tensor image;
+    zsplat::render(cloud, camera, options, reference, image);
+    // The first equal-depth splat is below threshold. Red and green blend
+    // in input order before blue would drop transmittance below the cutoff.
+    constexpr int center = (8 * width) + 16;
+    ASSERT_EQ(elem_i(reference.n_contrib, center), 3);
+    EXPECT_NEAR(elem_f(image, center), .99F + (.0002F * .25F), 1e-6F);
+    ASSERT_GT(elem_i(reference.n_contrib, (16 * width) + 24), 0);
+    ASSERT_EQ(elem_i(reference.n_contrib, (20 * width) + 34), 0);
+    EXPECT_EQ(elem_f(image, (20 * width) + 34), options.background[0]);
+    options.two_stage_tile_sort = true;
+    check_training_replay(cloud, camera, options, reference, image);
 }
 
 TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
