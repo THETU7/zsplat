@@ -860,34 +860,9 @@ TEST(RasterRender, StopThePopSharesLargeAndThinFootprintsAcrossPartialWarps) {
     }
 }
 
-TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
-    // Partial tiles, early termination in the center and more than one
-    // shared-memory batch in the surrounding pixels.
-    constexpr int width = 23;
-    constexpr int height = 19;
-    constexpr int count = 271;
-    const zsplat::PinholeCamera camera({width, height, 30, 27, 11.5F, 9.5F},
-                                       {});
-    CloudSpec spec{};
-    spec.sh_degree = 1;
-    spec.sh_rest.resize(count * 9, 0.02F);
-    std::vector<float> logits(count, -3.0F);
-    for (int i = 0; i < count; ++i) {
-        append_splat(spec,
-                     {0.03F * (i % 7), 0.01F * (i % 5), 2.0F},
-                     0.26F,
-                     {0.1F, 0.6F, 0.8F});
-        spec.log_scales[3 * i] -= 0.3F;
-        spec.rotations[4 * i + 3] = 0.2F;
-    }
-    logits[0] = 9;
-    zsplat::RenderContext context;
-    zt::Tensor image;
-    zsplat::RenderOptions options;
-    options.background = {0.1F, 0.2F, 0.3F};
-    zsplat::render(make_cloud(spec, logits), camera, options, context, image);
-    ASSERT_GT(context.n_contrib.max().item<int>(), 256);
-    ASSERT_LT(elem_i(context.n_contrib, 9 * width + 11), 256);
+void check_backward_replay(zsplat::RenderContext& context) {
+    const auto width = context.camera.width;
+    const auto height = context.camera.height;
     std::vector<float> seed(3 * width * height);
     for (size_t i = 0; i < seed.size(); ++i) {
         seed[i] = 0.01F * (static_cast<int>(i % 13) - 6);
@@ -897,8 +872,10 @@ TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
         SCOPED_TRACE(collect);
         zt::Tensor maps;
         if (collect) {
-            std::vector<float> weights(size_t{2} * height * width, 0.25F);
-            std::fill_n(weights.begin(), height * width, 0.5F);
+            std::vector<float> weights(size_t{2} * height * width);
+            for (size_t i = 0; i < weights.size(); ++i) {
+                weights[i] = static_cast<float>(i % 17) / 16.F;
+            }
             maps = to_cuda(weights, {2, height, width});
         }
         zsplat::RenderGradients baseline;
@@ -940,6 +917,94 @@ TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
             }
         }
     }
+}
+
+void check_training_replay(const zsplat::GaussianCloud& cloud,
+                           const zsplat::PinholeCamera& camera,
+                           const zsplat::RenderOptions& options,
+                           const zsplat::RenderContext& reference,
+                           const zt::Tensor& image) {
+    zsplat::RenderContext training;
+    zt::Tensor result;
+    zsplat::RasterForward::run(cloud,
+                               camera,
+                               options,
+                               training,
+                               result,
+                               zsplat::RasterForward::Storage::Borrow);
+    EXPECT_EQ((image - result).abs().max().item<float>(), 0.F);
+    EXPECT_EQ((reference.final_T - training.final_T).abs().max().item<float>(),
+              0.F);
+    EXPECT_EQ(
+        (reference.n_contrib - training.n_contrib).abs().max().item<int>(), 0);
+    check_backward_replay(training);
+}
+
+TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
+    // Partial tiles, early termination in the center and more than one
+    // shared-memory batch in the surrounding pixels.
+    constexpr int width = 23;
+    constexpr int height = 19;
+    constexpr int count = 271;
+    const zsplat::PinholeCamera camera({width, height, 30, 27, 11.5F, 9.5F},
+                                       {});
+    CloudSpec spec{};
+    spec.sh_degree = 1;
+    spec.sh_rest.resize(count * 9, 0.02F);
+    std::vector<float> logits(count, -3.0F);
+    for (int i = 0; i < count; ++i) {
+        append_splat(spec,
+                     {0.03F * (i % 7), 0.01F * (i % 5), 2.0F},
+                     0.26F,
+                     {0.1F, 0.6F, 0.8F});
+        spec.log_scales[3 * i] -= 0.3F;
+        spec.rotations[4 * i + 3] = 0.2F;
+    }
+    logits[0] = 9;
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::RenderOptions options;
+    options.background = {0.1F, 0.2F, 0.3F};
+    const auto cloud = make_cloud(spec, logits);
+    zsplat::render(cloud, camera, options, context, image);
+    check_training_replay(cloud, camera, options, context, image);
+    ASSERT_GT(context.n_contrib.max().item<int>(), 256);
+    ASSERT_LT(elem_i(context.n_contrib, 9 * width + 11), 256);
+    check_backward_replay(context);
+}
+
+TEST(RasterBackward, SkipsWholeBatchesAfterRecordedCutoff) {
+    // The final 8x8 subtile contains only one pixel. Even the longest
+    // replay leaves two complete 16x16 batches of the depth list unused.
+    constexpr int count = 777;
+    constexpr int cutoff = 258;
+    const zsplat::PinholeCamera camera({9, 9, 16, 16, 4.5F, 4.5F}, {});
+    CloudSpec spec{};
+    std::vector<float> logits(count, 10.F);
+    std::fill_n(logits.begin(), cutoff - 1, -4.4F);
+    // An empty chunk between hits, still present in the tile list.
+    std::fill_n(logits.begin() + 128, 32, -10.F);
+    for (int i = 0; i < count; ++i) {
+        append_splat(spec, {0, 0, 2}, 8.F, {0.8F, 0.2F, 0.6F});
+    }
+    zsplat::RenderOptions options;
+    options.tight_tile_culling = false;
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    const auto cloud = make_cloud(spec, logits);
+    zsplat::render(cloud, camera, options, context, image);
+    check_training_replay(cloud, camera, options, context, image);
+    ASSERT_EQ(context.point_list.numel(), count);
+    ASSERT_EQ(context.n_contrib.min().item<int>(), cutoff);
+    ASSERT_EQ(context.n_contrib.max().item<int>(), cutoff);
+    check_backward_replay(context);
+    // Independently verify the skipped entry, last blend and first occluded
+    // row in case both replay modes make the same indexing mistake.
+    zsplat::RenderGradients result;
+    zsplat::raster_backward(context, image, result, true);
+    EXPECT_EQ(elem_f(result.density_stats, (5 * 128) + 2), 0.F);
+    EXPECT_EQ(elem_f(result.density_stats, (5 * (cutoff - 1)) + 2), 81.F);
+    EXPECT_EQ(elem_f(result.density_stats, (5 * cutoff) + 2), 0.F);
 }
 
 TEST(RasterBackward, ReplaysOcclusionAndBackgroundAcrossSkippedInstances) {

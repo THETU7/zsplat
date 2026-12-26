@@ -120,6 +120,9 @@ private:
     zt::Tensor raw_rotations_;
     zt::Tensor raw_sh_rest_;
 
+    // Training only. A bit marks an instance blended by an 8x4 pixel warp.
+    zt::Tensor warp_coverage_;
+
     friend struct RasterForward;
     friend struct RasterBackward;
 };

@@ -6,6 +6,9 @@
 的分工思路，按 zsplat 现有九个分量和求和顺序独立实现。
 沿用 `warp_reduce_gradients`，不改变公开接口、断点格式或默认配置。
 
+下文记录首次引入分摊式归约时的实验。后续[混合反向优化](BLEND_REPLAY.md)
+将透明度写回移到 lane 1，并在训练前向记录覆盖掩码。
+
 ## 实现与边界
 
 [WarpGradients.cuh](../src/raster/WarpGradients.cuh) 的输入为一个完整 warp

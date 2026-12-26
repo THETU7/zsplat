@@ -2,16 +2,34 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdint>
+
 namespace zsplat::raster_cuda {
+
+// Choose the output channel once per warp lane, outside the splat loop.
+// Lane 1 is free after the RGB reduction and writes opacity.
+struct WarpOutput {
+    float* base;
+    int stride;
+
+    __device__ WarpOutput(int lane,
+                          float* rgb,
+                          float* center,
+                          float* conic_opacity) {
+        const int channel = lane == 1 ? 8 : lane / 4;
+        base = channel < 3   ? rgb + channel
+               : channel < 5 ? center + (channel - 3)
+                             : conic_opacity + (channel - 5);
+        stride = channel < 3 ? 3 : channel < 5 ? 2 : 4;
+    }
+};
 
 // All 32 lanes must participate, with zeros for inactive pixels. Channels
 // 0..7 are RGB, projected center and conic. Channel 8 is opacity.
-__device__ __forceinline__ void accumulate_warp_gradients(
-    int lane,
-    float (&values)[9],
-    float* rgb,
-    float* center,
-    float* conic_opacity) {
+__device__ __forceinline__ void accumulate_warp_gradients(int lane,
+                                                          float (&values)[9],
+                                                          WarpOutput output,
+                                                          int64_t id) {
     constexpr unsigned mask = 0xffffffffu;
     // Split channels between partner lanes while folding pixels. At each
     // stage the high lane keeps the upper half of the remaining channels.
@@ -35,17 +53,16 @@ __device__ __forceinline__ void accumulate_warp_gradients(
         values[0] += __shfl_down_sync(mask, values[0], step, 4);
     }
 #pragma unroll
-    for (int step = 16; step > 0; step >>= 1) {
+    for (int step = 16; step > 1; step >>= 1) {
         values[8] += __shfl_down_sync(mask, values[8], step);
     }
-    if (lane % 4 == 0) {
-        const int channel = lane / 4;
-        float* dst = channel < 3   ? rgb + channel
-                     : channel < 5 ? center + (channel - 3)
-                                   : conic_opacity + (channel - 5);
-        atomicAdd(dst, values[0]);
+    // Lane 1 has the odd half. Add the even half first to preserve
+    // the original lane-0 sum and issue one warp-wide atomic instruction.
+    const float even = __shfl_xor_sync(mask, values[8], 1);
+    if (lane % 4 == 0 || lane == 1) {
+        atomicAdd(output.base + id * output.stride,
+                  lane == 1 ? even + values[8] : values[0]);
     }
-    if (lane == 0) atomicAdd(conic_opacity + 3, values[8]);
 }
 
 }  // namespace zsplat::raster_cuda

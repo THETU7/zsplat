@@ -37,7 +37,7 @@ __global__ void compare_reductions(float* expected, float* actual) {
     }
     auto* row = actual + 9 * warp;
     zsplat::raster_cuda::accumulate_warp_gradients(
-        lane, values, row, row + 3, row + 5);
+        lane, values, {lane, row, row + 3, row + 5}, 0);
 }
 
 TEST(RasterBackward, DistributedWarpSumsMatchOriginalTreeBitwise) {

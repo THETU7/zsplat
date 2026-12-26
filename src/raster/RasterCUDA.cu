@@ -709,6 +709,26 @@ __device__ float dot(float3 a, float3 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+// Eight warp masks per 32 entries. Adding the tile index reserves one
+// extra chunk per tile for unaligned range beginnings, without a scan.
+__device__ int64_t coverage_index(int begin, int offset, int warp) {
+    return (static_cast<int64_t>(blockIdx.x) + begin / 32 + offset / 32) * 8 +
+           warp;
+}
+
+__device__ unsigned warp_union(unsigned bits) {
+#if __CUDA_ARCH__ >= 800
+    return __reduce_or_sync(0xffffffffu, bits);
+#else
+#pragma unroll
+    for (int step = 16; step > 0; step >>= 1) {
+        bits |= __shfl_xor_sync(0xffffffffu, bits, step);
+    }
+    return bits;
+#endif
+}
+
+template<bool Record>
 __global__ void composite(int width,
                           int height,
                           int grid_x,
@@ -720,13 +740,18 @@ __global__ void composite(int width,
                           const float* rgb,
                           float* image,
                           float* final_T,
-                          int* n_contrib) {
+                          int* n_contrib,
+                          unsigned* coverage) {
     __shared__ Splat batch[kBlockSize];
     const int tile_x = blockIdx.x % grid_x;
     const int tile_y = blockIdx.x / grid_x;
-    const int x = tile_x * kTileSize + threadIdx.x;
-    const int y = tile_y * kTileSize + threadIdx.y;
     const int lane = threadIdx.y * kTileSize + threadIdx.x;
+    // In recording mode use the same 8x4 pixel groups as split backward.
+    const int warp = lane / 32;
+    const int x =
+        tile_x * kTileSize + (Record ? (warp % 2) * 8 + lane % 8 : threadIdx.x);
+    const int y = tile_y * kTileSize +
+                  (Record ? (warp / 2) * 4 + (lane % 32) / 8 : threadIdx.y);
     const bool inside = x < width && y < height;
     bool done = !inside;
     const int2 range = ranges[blockIdx.x];
@@ -746,28 +771,44 @@ __global__ void composite(int width,
         }
         __syncthreads();
 
-        for (int i = 0; !done && i < length; ++i) {
-            const Splat splat = batch[i];
-            const float2 delta =
-                make_float2(static_cast<float>(x) + 0.5F - splat.center.x,
-                            static_cast<float>(y) + 0.5F - splat.center.y);
-            const float opacity = splat.conic_opacity.w *
-                                  gaussian_weight(delta, splat.conic_opacity);
-            if (!(opacity >= kMinAlpha)) {
-                continue;
+        constexpr int chunk = Record ? 32 : kBlockSize;
+        for (int base = 0; base < length; base += chunk) {
+            unsigned bits = 0;
+            for (int i = base; !done && i < min(base + chunk, length); ++i) {
+                const Splat splat = batch[i];
+                const float2 delta =
+                    make_float2(static_cast<float>(x) + 0.5F - splat.center.x,
+                                static_cast<float>(y) + 0.5F - splat.center.y);
+                const float opacity =
+                    splat.conic_opacity.w *
+                    gaussian_weight(delta, splat.conic_opacity);
+                if (!(opacity >= kMinAlpha)) {
+                    continue;
+                }
+                const float alpha = fminf(kMaxAlpha, opacity);
+                const float remaining = transmittance * (1.0F - alpha);
+                if (remaining < kMinTransmittance) {
+                    done = true;
+                    break;
+                }
+                const float weight = alpha * transmittance;
+                color.x += splat.color.x * weight;
+                color.y += splat.color.y * weight;
+                color.z += splat.color.z * weight;
+                transmittance = remaining;
+                last = start - range.x + i + 1;
+                if constexpr (Record) {
+                    bits |= 1u << (i - base);
+                }
             }
-            const float alpha = fminf(kMaxAlpha, opacity);
-            const float remaining = transmittance * (1.0F - alpha);
-            if (remaining < kMinTransmittance) {
-                done = true;
-                break;
+            if constexpr (Record) {
+                // A terminated pixel still participates in this warp reduction.
+                bits = warp_union(bits);
+                if (lane % 32 == 0) {
+                    coverage[coverage_index(
+                        range.x, start - range.x + base, warp)] = bits;
+                }
             }
-            const float weight = alpha * transmittance;
-            color.x += splat.color.x * weight;
-            color.y += splat.color.y * weight;
-            color.z += splat.color.z * weight;
-            transmittance = remaining;
-            last = start - range.x + i + 1;
         }
         start += length;
     }
@@ -792,7 +833,7 @@ struct CompositeGradients {
     float* rgb;
 };
 
-template<bool Reduce, int Side>
+template<bool Reduce, int Side, bool Covered = false, bool Collect = true>
 __global__ void composite_backward(int width,
                                    int height,
                                    int grid_x,
@@ -805,7 +846,8 @@ __global__ void composite_backward(int width,
                                    const float* final_T,
                                    const int* n_contrib,
                                    const float* image_grad,
-                                   CompositeGradients grads) {
+                                   CompositeGradients grads,
+                                   const unsigned* coverage) {
     constexpr int batch_size = Side * Side;
     constexpr int divisions = kTileSize / Side;
     constexpr unsigned full_warp = 0xffffffffu;
@@ -830,114 +872,129 @@ __global__ void composite_backward(int width,
                                  image_grad[pixel + 2 * plane]);
     }
 
-    // All lanes in a reducing warp must visit the same Gaussian together.
-    // Lanes outside the image or past their cutoff contribute zeros.
+    // Replay in independent warp batches. No lane may exit early, even
+    // outside the image, because the shared loads and reductions need it.
+    static_assert(!Covered || (Side == 8 && Reduce));
+    constexpr int warp_size = 32;
+    const int slot = lane % warp_size;
+    const int warp_base = lane - slot;
     int replay_end = last;
-    if constexpr (Reduce) {
+#if __CUDA_ARCH__ >= 800
+    replay_end = __reduce_max_sync(full_warp, last);
+#else
 #pragma unroll
-        for (int step = 16; step > 0; step >>= 1) {
-            replay_end =
-                max(replay_end, __shfl_xor_sync(full_warp, replay_end, step));
-        }
+    for (int step = 16; step > 0; step >>= 1) {
+        replay_end =
+            max(replay_end, __shfl_xor_sync(full_warp, replay_end, step));
     }
-
+#endif
+    const WarpOutput output(slot,
+                            grads.rgb,
+                            reinterpret_cast<float*>(grads.means2d),
+                            reinterpret_cast<float*>(grads.conic_opacity));
     // Suffix color contracted with the pixel gradient. Starting it at the
     // background accounts for the dependence of final_T on each alpha.
     float suffix = dot(background, pixel_grad);
-    for (int end = range.y - range.x; end > 0;) {
-        const int length = min(batch_size, end);
-        const int start = end - length;
-        // Synchronize before replacing the previous batch. Pixels beyond
-        // the image and positions beyond the last blend still help load.
-        if (__syncthreads_or(last > start)) {
-            if (lane < length) {
-                const int id = points[range.x + start + lane];
-                ids[lane] = id;
-                batch[lane] = load_splat(id, centers, conic_opacity, rgb);
-            }
-            __syncthreads();
-
-            for (int position = min(replay_end, end) - 1; position >= start;
-                 --position) {
-                const int lane_index = position - start;
-                const int64_t id = ids[lane_index];
-                const Splat splat = batch[lane_index];
-                const float4 conic = splat.conic_opacity;
-                const float2 delta =
-                    make_float2(static_cast<float>(x) + 0.5F - splat.center.x,
-                                static_cast<float>(y) + 0.5F - splat.center.y);
-                const float g = gaussian_weight(delta, conic);
-                const float opacity = conic.w * g;
-                const bool active = position < last && opacity >= kMinAlpha;
-                if constexpr (Reduce) {
-                    if (!__any_sync(full_warp, active)) {
-                        continue;
-                    }
-                } else if (!active) {
-                    continue;
-                }
-
-                float values[9] = {};
-                if (active) {
-                    const float alpha = fminf(kMaxAlpha, opacity);
-                    transmittance /= 1.0F - alpha;
-                    const float weight = transmittance * alpha;
-                    const float color = dot(splat.color, pixel_grad);
-                    const float d_alpha = transmittance * (color - suffix);
-                    suffix = alpha * color + (1.0F - alpha) * suffix;
-                    // Straight-through gradient at the alpha cap.
-                    const float d_power = opacity * d_alpha;
-                    const float dx = delta.x;
-                    const float dy = delta.y;
-                    values[0] = weight * pixel_grad.x;
-                    values[1] = weight * pixel_grad.y;
-                    values[2] = weight * pixel_grad.z;
-                    values[3] = d_power * (conic.x * dx + conic.y * dy);
-                    values[4] = d_power * (conic.y * dx + conic.z * dy);
-                    values[5] = -0.5F * dx * dx * d_power;
-                    values[6] = -dx * dy * d_power;
-                    values[7] = -0.5F * dy * dy * d_power;
-                    values[8] = g * d_alpha;
-                    if (grads.maps) {
-                        int64_t p = int64_t(y) * width + x;
-                        atomicAdd(grads.scores + 2 * id,
-                                  weight * grads.maps[p]);
-                        atomicAdd(
-                            grads.scores + 2 * id + 1,
-                            weight * grads.maps[p + int64_t(width) * height]);
-                    }
-                    if (grads.stats) {
-                        auto* row = grads.stats + 5 * id;
-                        atomicAdd(row, fabsf(values[3]));
-                        atomicAdd(row + 1, fabsf(values[4]));
-                        atomicAdd(row + 2, 1.F);
-                        atomicAdd(row + 3, weight);
-                        // All blend weights are positive IEEE floats.
-                        atomicMax(reinterpret_cast<unsigned*>(row + 4),
-                                  __float_as_uint(weight));
-                    }
-                }
-                if constexpr (Reduce) {
-                    accumulate_warp_gradients(
-                        lane % 32,
-                        values,
-                        grads.rgb + 3 * id,
-                        reinterpret_cast<float*>(grads.means2d) + 2 * id,
-                        reinterpret_cast<float*>(grads.conic_opacity) + 4 * id);
-                    continue;
-                }
-                atomicAdd(grads.rgb + 3 * id, values[0]);
-                atomicAdd(grads.rgb + 3 * id + 1, values[1]);
-                atomicAdd(grads.rgb + 3 * id + 2, values[2]);
-                atomicAdd(&grads.means2d[id].x, values[3]);
-                atomicAdd(&grads.means2d[id].y, values[4]);
-                atomicAdd(&grads.conic_opacity[id].x, values[5]);
-                atomicAdd(&grads.conic_opacity[id].y, values[6]);
-                atomicAdd(&grads.conic_opacity[id].z, values[7]);
-                atomicAdd(&grads.conic_opacity[id].w, values[8]);
-            }
+    for (int end = replay_end; end > 0;) {
+        const int start = (end - 1) & ~(warp_size - 1);
+        unsigned bits;
+        if constexpr (Covered) {
+            // Each 8x8 subtile has two warps. Convert its quadrant and
+            // local warp number to the forward tile's row-major 8x4 index.
+            const int warp =
+                (blockIdx.y / 2) * 4 + (lane / 32) * 2 + blockIdx.y % 2;
+            bits = coverage[coverage_index(range.x, start, warp)];
+        } else {
+            bits = full_warp >> (warp_size - (end - start));
         }
         end = start;
+        if (!bits) {
+            continue;
+        }
+        __syncwarp();
+        if (bits & (1u << slot)) {
+            const int id = points[range.x + start + slot];
+            ids[lane] = id;
+            batch[lane] = load_splat(id, centers, conic_opacity, rgb);
+        }
+        __syncwarp();
+        while (bits) {
+            // Most significant set bit first preserves back-to-front order.
+            const int offset = 31 - __clz(bits);
+            bits ^= 1u << offset;
+            const int position = start + offset;
+            const int lane_index = warp_base + offset;
+            const int64_t id = ids[lane_index];
+            const Splat splat = batch[lane_index];
+            const float4 conic = splat.conic_opacity;
+            const float2 delta =
+                make_float2(static_cast<float>(x) + 0.5F - splat.center.x,
+                            static_cast<float>(y) + 0.5F - splat.center.y);
+            const float g = gaussian_weight(delta, conic);
+            const float opacity = conic.w * g;
+            const bool active = position < last && opacity >= kMinAlpha;
+            if constexpr (Reduce && !Covered) {
+                if (!__any_sync(full_warp, active)) {
+                    continue;
+                }
+            } else if constexpr (!Reduce) {
+                if (!active) {
+                    continue;
+                }
+            }
+
+            float values[9] = {};
+            if (active) {
+                const float alpha = fminf(kMaxAlpha, opacity);
+                transmittance /= 1.0F - alpha;
+                const float weight = transmittance * alpha;
+                const float color = dot(splat.color, pixel_grad);
+                const float d_alpha = transmittance * (color - suffix);
+                suffix = alpha * color + (1.0F - alpha) * suffix;
+                // Straight-through gradient at the alpha cap.
+                const float d_power = opacity * d_alpha;
+                const float dx = delta.x;
+                const float dy = delta.y;
+                values[0] = weight * pixel_grad.x;
+                values[1] = weight * pixel_grad.y;
+                values[2] = weight * pixel_grad.z;
+                values[3] = d_power * (conic.x * dx + conic.y * dy);
+                values[4] = d_power * (conic.y * dx + conic.z * dy);
+                values[5] = -0.5F * dx * dx * d_power;
+                values[6] = -dx * dy * d_power;
+                values[7] = -0.5F * dy * dy * d_power;
+                values[8] = g * d_alpha;
+                if (Collect && grads.maps) {
+                    int64_t p = int64_t(y) * width + x;
+                    atomicAdd(grads.scores + 2 * id, weight * grads.maps[p]);
+                    atomicAdd(grads.scores + 2 * id + 1,
+                              weight * grads.maps[p + int64_t(width) * height]);
+                }
+                if (Collect && grads.stats) {
+                    auto* row = grads.stats + 5 * id;
+                    atomicAdd(row, fabsf(values[3]));
+                    atomicAdd(row + 1, fabsf(values[4]));
+                    atomicAdd(row + 2, 1.F);
+                    atomicAdd(row + 3, weight);
+                    // All blend weights are positive IEEE floats.
+                    atomicMax(reinterpret_cast<unsigned*>(row + 4),
+                              __float_as_uint(weight));
+                }
+            }
+            if constexpr (Reduce) {
+                accumulate_warp_gradients(slot, values, output, id);
+                continue;
+            }
+            atomicAdd(grads.rgb + 3 * id, values[0]);
+            atomicAdd(grads.rgb + 3 * id + 1, values[1]);
+            atomicAdd(grads.rgb + 3 * id + 2, values[2]);
+            atomicAdd(&grads.means2d[id].x, values[3]);
+            atomicAdd(&grads.means2d[id].y, values[4]);
+            atomicAdd(&grads.conic_opacity[id].x, values[5]);
+            atomicAdd(&grads.conic_opacity[id].y, values[6]);
+            atomicAdd(&grads.conic_opacity[id].z, values[7]);
+            atomicAdd(&grads.conic_opacity[id].w, values[8]);
+        }
     }
 }
 
@@ -1496,12 +1553,15 @@ void bin_and_sort(RenderContext& context) {
     }
 }
 
-void launch_composite(RenderContext& context, zt::Tensor& image) {
+void launch_composite(RenderContext& context,
+                      zt::Tensor& image,
+                      zt::Tensor& coverage) {
     const auto& background = context.options.background;
     const dim3 block(kTileSize, kTileSize);
     const auto tiles =
         static_cast<unsigned>(context.tile_grid_x * context.tile_grid_y);
-    composite<<<tiles, block, 0, zt::cuda::GetStream()>>>(
+    auto kernel = coverage.defined() ? composite<true> : composite<false>;
+    kernel<<<tiles, block, 0, zt::cuda::GetStream()>>>(
         static_cast<int>(context.camera.width),
         static_cast<int>(context.camera.height),
         static_cast<int>(context.tile_grid_x),
@@ -1514,7 +1574,9 @@ void launch_composite(RenderContext& context, zt::Tensor& image) {
         static_cast<const float*>(context.rgb.data_ptr()),
         image.data_ptr<float>(),
         context.final_T.data_ptr<float>(),
-        context.n_contrib.data_ptr<int>());
+        context.n_contrib.data_ptr<int>(),
+        coverage.defined() ? static_cast<unsigned*>(coverage.data_ptr())
+                           : nullptr);
     ZT_CUDA_GET_LAST_ERROR("zsplat composite kernel launch");
 }
 
@@ -1526,7 +1588,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& sh_rest,
                      const zt::Tensor& maps,
                      RenderGradients& grads,
-                     zt::Tensor* sh_factors) {
+                     zt::Tensor* sh_factors,
+                     const zt::Tensor& coverage) {
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
     zt::Tensor conic_grad = zt::zeros({context.size, 4}, options);
@@ -1551,6 +1614,13 @@ void launch_backward(const RenderContext& context,
         auto kernel = context.options.warp_reduce_gradients
                           ? composite_backward<true, side>
                           : composite_backward<false, side>;
+        if constexpr (side == 8) {
+            if (context.options.warp_reduce_gradients && coverage.defined()) {
+                kernel = screen_grads.stats
+                             ? composite_backward<true, side, true>
+                             : composite_backward<true, side, true, false>;
+            }
+        }
         kernel<<<grid, block, 0, stream>>>(
             static_cast<int>(context.camera.width),
             static_cast<int>(context.camera.height),
@@ -1564,7 +1634,10 @@ void launch_backward(const RenderContext& context,
             context.final_T.data_ptr<float>(),
             context.n_contrib.data_ptr<int>(),
             image_grad.data_ptr<float>(),
-            screen_grads);
+            screen_grads,
+            coverage.defined()
+                ? static_cast<const unsigned*>(coverage.data_ptr())
+                : nullptr);
     };
     if (context.options.split_backward_tiles) {
         launch(std::integral_constant<int, kTileSize / 2>{});

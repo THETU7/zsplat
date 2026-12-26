@@ -28,7 +28,9 @@ zt::Tensor smoothing_variance(const zt::Tensor& means,
                               const std::vector<PinholeCamera>& views);
 
 void bin_and_sort(RenderContext& context);
-void launch_composite(RenderContext& context, zt::Tensor& image);
+void launch_composite(RenderContext& context,
+                      zt::Tensor& image,
+                      zt::Tensor& coverage);
 void launch_backward(const RenderContext& context,
                      const zt::Tensor& image_grad,
                      const zt::Tensor& means,
@@ -37,7 +39,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& sh_rest,
                      const zt::Tensor& maps,
                      RenderGradients& grads,
-                     zt::Tensor* sh_factors);
+                     zt::Tensor* sh_factors,
+                     const zt::Tensor& coverage);
 
 }  // namespace raster_cuda
 }  // namespace zsplat

@@ -170,7 +170,16 @@ void RasterForward::run(const GaussianCloud& cloud,
     next.raw_rotations_ = retain(cloud.rotations());
     next.raw_sh_rest_ = storage == Storage::Snapshot ? cloud.sh_rest().clone()
                                                      : sh_rows(cloud.sh_rest());
-    raster_cuda::launch_composite(next, image);
+    // Public renders need no replay cache. Only the matching split warp
+    // layout can consume these masks.
+    if (storage == Storage::Borrow && options.split_backward_tiles &&
+        options.warp_reduce_gradients && next.point_list.numel() != 0) {
+        const int64_t tiles = next.tile_grid_x * next.tile_grid_y;
+        next.warp_coverage_ =
+            zt::empty({(next.point_list.numel() / 32) + tiles, 8},
+                      next.n_contrib.options());
+    }
+    raster_cuda::launch_composite(next, image, next.warp_coverage_);
     context = std::move(next);
     out_image = std::move(image);
 #else
@@ -246,7 +255,8 @@ void RasterBackward::run(const RenderContext& context,
                                      context.raw_sh_rest_,
                                      maps,
                                      next,
-                                     sh_factors);
+                                     sh_factors,
+                                     context.warp_coverage_);
     }
     out_grads = std::move(next);
 #else
