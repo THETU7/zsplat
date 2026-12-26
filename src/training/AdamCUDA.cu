@@ -50,7 +50,8 @@ __global__ void update(Buffers src,
                        int width,
                        int active,
                        float step_size,
-                       float correction2) {
+                       float correction2,
+                       const int* radii) {
     const int64_t i =
         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -65,7 +66,9 @@ __global__ void update(Buffers src,
         g = row * active + col;
     }
 
-    apply(src, dst, i, gradient[g], step_size, correction2);
+    const auto row = width == 3 ? i / 3 : width == 4 ? i / 4 : i;
+    const float grad = radii && radii[row] == 0 ? 0.F : gradient[g];
+    apply(src, dst, i, grad, step_size, correction2);
 }
 
 // One warp reconstructs the basis for a tile of rows. The entire block
@@ -77,12 +80,19 @@ __global__ void update_sh(Buffers src,
                           int64_t rows,
                           int active,
                           float step_size,
-                          float correction2) {
+                          float correction2,
+                          const int* radii) {
     __shared__ float tile[kRows][18];
     const int thread = static_cast<int>(threadIdx.x);
     const int64_t start = static_cast<int64_t>(blockIdx.x) * kRows;
     if (thread < kRows && start + thread < rows) {
-        const float* f = factors + (start + thread) * 6;
+        // Reconstruct from the same positive zero factors as the dense
+        // path, including the signs of zero-valued SH products.
+        float f[6]{};
+        if (!radii || radii[start + thread] != 0) {
+            for (int j = 0; j < 6; ++j)
+                f[j] = factors[(start + thread) * 6 + j];
+        }
         float basis[16];
         cuda_detail::sh_basis(f[3], f[4], f[5], basis);
         for (int c = 0; c < 3; ++c) {
@@ -119,7 +129,8 @@ void adam_impl(zt::Tensor& parameter,
                int coefficients,
                float rate,
                uint64_t iteration,
-               bool stage) {
+               bool stage,
+               const zt::Tensor* radii) {
     if (rate == 0.F || !gradient.numel()) return;
     const zt::CUDAScopedDevice guard(parameter.device());
     const auto rows = parameter.size(0);
@@ -132,6 +143,16 @@ void adam_impl(zt::Tensor& parameter,
     const auto active = coefficients
                             ? 3 * coefficients
                             : static_cast<int>(gradient.numel() / rows);
+    if (radii) {
+        ZT_CHECK(
+            radii->dim() == 1 && radii->numel() == rows &&
+                radii->is_contiguous() &&
+                radii->device() == parameter.device() &&
+                radii->scalar_type() == zt::kInt &&
+                (coefficients ||
+                 (active == width && (width == 1 || width == 3 || width == 4))),
+            "invalid masked Adam layout");
+    }
     const auto step = static_cast<double>(iteration);
     const auto correction1 = static_cast<float>(1 - std::pow(kBeta1, step));
     const auto correction2 = static_cast<float>(1 - std::pow(kBeta2, step));
@@ -154,7 +175,8 @@ void adam_impl(zt::Tensor& parameter,
             rows,
             active,
             rate / correction1,
-            correction2);
+            correction2,
+            radii ? radii->data_ptr<int>() : nullptr);
     } else {
         const auto blocks =
             static_cast<unsigned>((parameter.numel() + threads - 1) / threads);
@@ -166,7 +188,8 @@ void adam_impl(zt::Tensor& parameter,
             width,
             active,
             rate / correction1,
-            correction2);
+            correction2,
+            radii ? radii->data_ptr<int>() : nullptr);
     }
     ZT_CUDA_GET_LAST_ERROR("training Adam");
     if (stage) {
@@ -183,8 +206,10 @@ void adam_cuda(zt::Tensor& parameter,
                const zt::Tensor& gradient,
                float rate,
                uint64_t iteration,
-               bool stage) {
-    adam_impl(parameter, first, second, gradient, 0, rate, iteration, stage);
+               bool stage,
+               const zt::Tensor* radii) {
+    adam_impl(
+        parameter, first, second, gradient, 0, rate, iteration, stage, radii);
 }
 
 void adam_sh_cuda(zt::Tensor& parameter,
@@ -194,7 +219,8 @@ void adam_sh_cuda(zt::Tensor& parameter,
                   int active,
                   float rate,
                   uint64_t iteration,
-                  bool stage) {
+                  bool stage,
+                  const zt::Tensor* radii) {
     ZT_CHECK((active == 3 || active == 8 || active == 15) &&
                  parameter.dim() == 3 && parameter.size(1) == 15 &&
                  parameter.size(2) == 3 && parameter.sizes() == first.sizes() &&
@@ -202,7 +228,14 @@ void adam_sh_cuda(zt::Tensor& parameter,
                  factors.device() == parameter.device() &&
                  factors.size(0) == parameter.size(0) && factors.size(1) == 6,
              "invalid factored SH layout");
-    adam_impl(
-        parameter, first, second, factors, active, rate, iteration, stage);
+    adam_impl(parameter,
+              first,
+              second,
+              factors,
+              active,
+              rate,
+              iteration,
+              stage,
+              radii);
 }
 }  // namespace zsplat::detail

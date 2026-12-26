@@ -78,6 +78,95 @@ TEST_F(TrainingTest, AdamMatchesTensorOperationsAndPreservesInactiveSH) {
     }
 }
 
+template<typename Update>
+void check_adam_views(const std::array<zt::Tensor, 4>& inputs,
+                      const std::array<zt::Tensor, 4>& expected,
+                      Update update) {
+    for (bool stage : {false, true}) {
+        // Align all buffers, offset each independently, then mix offsets.
+        for (std::size_t shifted = 0; shifted <= inputs.size() + 1; ++shifted) {
+            SCOPED_TRACE(::testing::Message() << stage << " " << shifted);
+            std::array<zt::Tensor, 4> storage;
+            std::array<zt::Tensor, 4> views;
+            std::array<zt::Tensor, 4> saved;
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                const auto n = inputs[i].numel();
+                int offset = shifted == i + 1 ? 5 : 4;
+                if (shifted > inputs.size()) {
+                    offset += static_cast<int>(i);
+                }
+                storage[i] = zt::full({n + 9}, -17.F, inputs[i].options());
+                auto view = storage[i].slice(0, offset, offset + n);
+                views[i] = view.view(inputs[i].sizes());
+                views[i].copy_(inputs[i]);
+                saved[i] = storage[i].clone();
+                if (!stage) {
+                    saved[i]
+                        .slice(0, offset, offset + n)
+                        .view(inputs[i].sizes())
+                        .copy_(expected[i]);
+                }
+            }
+            update(views, stage);
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                SCOPED_TRACE(i);
+                EXPECT_EQ(views[i].GetBlob() == storage[i].GetBlob(),
+                          !stage || i == 3);
+                expect_same(views[i], expected[i]);
+                // Also check the original snapshots and both guard bands.
+                expect_same(storage[i], saved[i]);
+            }
+        }
+    }
+}
+
+TEST_F(TrainingTest, MaskedAdamMatchesZeroFilledDenseRows) {
+    const zt::Device cuda(zt::kCUDA);
+    constexpr uint64_t step = 15401;
+    constexpr float rate = .000125F;
+    constexpr float b1 = .9F;
+    constexpr float b2 = .999F;
+    const auto c1 =
+        static_cast<float>(1 - std::pow(b1, static_cast<double>(step)));
+    const auto c2 =
+        static_cast<float>(1 - std::pow(b2, static_cast<double>(step)));
+    // Check all dense group widths with nonzero history and masked rows
+    // spanning adjacent blocks. The unread gradient has a finite sentinel.
+    for (int width : {1, 3, 4}) {
+        for (int rows : {1025, 1026}) {
+            SCOPED_TRACE(::testing::Message() << rows << "x" << width);
+            const auto values = zt::arange(rows * width, zt::dtype(zt::kFloat))
+                                    .to(cuda)
+                                    .view({rows, width}) *
+                                .0001F;
+            const auto p = values - .25F;
+            const auto m = values * .07F + .01F;
+            const auto v = values * .003F + .001F;
+            auto gradient = values * -.43F;
+            gradient.slice(0, 256, 512).fill_(0.F);
+            const auto a = b1 * m + (1.F - b1) * gradient;
+            const auto b = b2 * v + (1.F - b2) * (gradient * gradient);
+            const auto next = p - (rate / c1) * a / ((b / c2).sqrt() + 1e-8F);
+            auto radii = zt::ones(
+                {rows}, zt::TensorOptions().device(cuda).dtype(zt::kInt));
+            radii.slice(0, 256, 512).fill_(0);
+            gradient.slice(0, 256, 512).fill_(42.F);
+            const auto update = [&radii](auto& views, bool stage) {
+                zsplat::detail::adam_cuda(views[0],
+                                          views[1],
+                                          views[2],
+                                          views[3],
+                                          rate,
+                                          step,
+                                          stage,
+                                          &radii);
+            };
+            check_adam_views(
+                {p, m, v, gradient}, {next, a, b, gradient}, update);
+        }
+    }
+}
+
 TEST_F(TrainingTest, FactoredSHAdamMatchesDenseWithOffsetViews) {
     const zt::Device cuda(zt::kCUDA);
     // Neither the row count nor the 45-float row width is warp aligned.
@@ -113,48 +202,36 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesDenseWithOffsetViews) {
         auto v = inputs[2].clone();
         zsplat::detail::adam_cuda(p, m, v, dense, rate, step, false);
         const std::array<zt::Tensor, 4> expected = {p, m, v, factors};
-        for (bool stage : {false, true}) {
-            // Offset one buffer at a time to exercise independent alignments.
-            for (std::size_t shifted = 0; shifted <= inputs.size(); ++shifted) {
-                SCOPED_TRACE(::testing::Message()
-                             << active << " " << stage << " " << shifted);
-                std::array<zt::Tensor, 4> storage;
-                std::array<zt::Tensor, 4> views;
-                std::array<zt::Tensor, 4> saved;
-                for (std::size_t i = 0; i < inputs.size(); ++i) {
-                    const auto n = inputs[i].numel();
-                    const int offset = shifted == i ? 5 : 4;
-                    storage[i] = zt::full(
-                        {n + 9}, -17.F, zt::TensorOptions().device(cuda));
-                    auto view = storage[i].slice(0, offset, offset + n);
-                    views[i] = view.view(inputs[i].sizes());
-                    views[i].copy_(inputs[i]);
-                    saved[i] = storage[i].clone();
-                    if (!stage) {
-                        saved[i]
-                            .slice(0, offset, offset + n)
-                            .view(inputs[i].sizes())
-                            .copy_(expected[i]);
-                    }
-                }
-                zsplat::detail::adam_sh_cuda(views[0],
-                                             views[1],
-                                             views[2],
-                                             views[3],
-                                             active,
-                                             rate,
-                                             step,
-                                             stage);
-                for (std::size_t i = 0; i < inputs.size(); ++i) {
-                    SCOPED_TRACE(i);
-                    EXPECT_EQ(views[i].GetBlob() == storage[i].GetBlob(),
-                              !stage || i == 3);
-                    expect_same(views[i], expected[i]);
-                    // Also check the original snapshots and both guard bands.
-                    expect_same(storage[i], saved[i]);
-                }
-            }
-        }
+        SCOPED_TRACE(active);
+        auto radii =
+            zt::ones({rows}, zt::TensorOptions().device(cuda).dtype(zt::kInt));
+        radii.slice(0, 64, 128).fill_(0);
+        auto masked = inputs;
+        masked[3] = factors.clone();
+        masked[3].slice(0, 64, 128).fill_(42.F);
+        check_adam_views(masked,
+                         {p, m, v, masked[3]},
+                         [active, &radii](auto& views, bool stage) {
+                             zsplat::detail::adam_sh_cuda(views[0],
+                                                          views[1],
+                                                          views[2],
+                                                          views[3],
+                                                          active,
+                                                          rate,
+                                                          step,
+                                                          stage,
+                                                          &radii);
+                         });
+        check_adam_views(inputs, expected, [active](auto& views, bool stage) {
+            zsplat::detail::adam_sh_cuda(views[0],
+                                         views[1],
+                                         views[2],
+                                         views[3],
+                                         active,
+                                         rate,
+                                         step,
+                                         stage);
+        });
     }
 }
 
@@ -235,6 +312,40 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesPublicRasterBackward) {
                 expect_same(v, ref_v);
             }
         }
+    }
+}
+
+TEST_F(TrainingTest, MaskedAdamPreservesHiddenRowsAndRespectsDCLoss) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, {});
+    const auto target = zt::zeros({3, 3, 4}, zt::TensorOptions().device(cuda));
+    for (float weight : {0.F, .25F}) {
+        SCOPED_TRACE(weight);
+        const auto initial = test_cloud(cuda, 3);
+        initial.means()[1].slice(0, 2, 3).fill_(-3.F);
+        zsplat::TrainingOptions options;
+        options.sh_interval = 0;
+        options.dc = weight;
+        options.densify_interval = 0;
+        options.dssim_weight = 0.F;
+        zsplat::Trainer trainer(initial, options);
+        const auto held = trainer.cloud();
+        trainer.step(camera, target);
+        const auto updated = trainer.cloud();
+        // The visible row ensures the backward kernel runs. The culled
+        // row receives only the optional DC regularizer.
+        ASSERT_GT(
+            (updated.sh_dc()[0] - held.sh_dc()[0]).abs().max().item<float>(),
+            0.F);
+        auto p = held.sh_dc()[1].clone().view({1, 3});
+        auto m = zt::zeros_like(p);
+        auto v = zt::zeros_like(p);
+        const auto gradient = p * ((2.F * weight) / 9.F);
+        zsplat::detail::adam_cuda(
+            p, m, v, gradient, options.sh_dc_lr, 1, false);
+        expect_same(updated.sh_dc()[1], p[0]);
+        expect_same(updated.means()[1], held.means()[1]);
+        expect_same(updated.sh_rest()[1], held.sh_rest()[1]);
     }
 }
 

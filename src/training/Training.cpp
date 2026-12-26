@@ -233,6 +233,14 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     zt::Tensor sh_factors;
     const bool factor_sh =
         max_sh_degree_ == 3 && next.active_sh_degree > 0 && options_.sh == 0.F;
+    // Screen-space statistics stay dense. Parameter losses and filtering
+    // need complete gradients before Adam, including culled rows.
+    const bool masked_adam =
+        factor_sh && context.point_list.numel() != 0 && options_.depth == 0.F &&
+        options_.smoothing_views.empty() &&
+        options_.scale_regularization == 0.F && options_.rank == 0.F &&
+        options_.entropy == 0.F && options_.opacity_regularization == 0.F &&
+        options_.dc == 0.F;
     RasterBackward::run(
         context,
         image_gradient,
@@ -240,7 +248,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         options_.entropy > 0 ||
             (collecting && (options_.abs_gradient || maps.defined())),
         maps,
-        factor_sh ? &sh_factors : nullptr);
+        factor_sh ? &sh_factors : nullptr,
+        masked_adam);
 #ifdef BUILD_CUDA_MODULE
     if (maps.defined())
         next.window = density_cuda::accumulate(
@@ -311,6 +320,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                   grads.opacity_logits,
                                   grads.sh_dc,
                                   grads.sh_rest};
+    const auto* radii = masked_adam ? &context.radii : nullptr;
     for (std::size_t i = 0; i < gradients.size(); ++i) {
         if (i == kShRest && factor_sh) {
             detail::adam_sh_cuda(next.parameters[i],
@@ -320,7 +330,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                  static_cast<int>(active.sh_rest().size(1)),
                                  schedule.rates[i],
                                  next.iteration,
-                                 stage);
+                                 stage,
+                                 radii);
             continue;
         }
         detail::adam_cuda(next.parameters[i],
@@ -329,7 +340,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                           gradients[i],
                           schedule.rates[i],
                           next.iteration,
-                          stage);
+                          stage,
+                          radii);
     }
     const auto seed = options_.seed + next.iteration;
     control.before_refine(
