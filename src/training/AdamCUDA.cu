@@ -7,13 +7,11 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "AdamCUDA.h"
+#include "AdamStep.cuh"
 #include "raster/SHBasis.cuh"
 
 namespace zsplat::detail {
 namespace {
-constexpr float kBeta1 = 0.9F;
-constexpr float kBeta2 = 0.999F;
-
 struct Buffers {
     float* parameter;
     float* first;
@@ -34,11 +32,9 @@ __device__ void apply(Buffers src,
                       float grad,
                       float step_size,
                       float correction2) {
-    // Preserve the operation order of the unfused float32 tensor expressions.
-    const float m = kBeta1 * src.first[i] + (1.F - kBeta1) * grad;
-    const float v = kBeta2 * src.second[i] + (1.F - kBeta2) * (grad * grad);
-    dst.parameter[i] =
-        src.parameter[i] - step_size * m / (sqrtf(v / correction2) + 1e-8F);
+    float m = src.first[i], v = src.second[i];
+    dst.parameter[i] = cuda_detail::adam_update(
+        src.parameter[i], m, v, grad, {step_size, correction2});
     dst.first[i] = m;
     dst.second[i] = v;
 }
@@ -153,10 +149,7 @@ void adam_impl(zt::Tensor& parameter,
                  (active == width && (width == 1 || width == 3 || width == 4))),
             "invalid masked Adam layout");
     }
-    const auto step = static_cast<double>(iteration);
-    const auto correction1 = static_cast<float>(1 - std::pow(kBeta1, step));
-    const auto correction2 = static_cast<float>(1 - std::pow(kBeta2, step));
-
+    const auto step = cuda_detail::adam_step(rate, iteration);
     const Buffers src{parameter.data_ptr<float>(),
                       first.data_ptr<float>(),
                       second.data_ptr<float>()};
@@ -174,8 +167,8 @@ void adam_impl(zt::Tensor& parameter,
             gradient.data_ptr<float>(),
             rows,
             active,
-            rate / correction1,
-            correction2,
+            step.step_size,
+            step.correction2,
             radii ? radii->data_ptr<int>() : nullptr);
     } else {
         const auto blocks =
@@ -187,8 +180,8 @@ void adam_impl(zt::Tensor& parameter,
             parameter.numel(),
             width,
             active,
-            rate / correction1,
-            correction2,
+            step.step_size,
+            step.correction2,
             radii ? radii->data_ptr<int>() : nullptr);
     }
     ZT_CUDA_GET_LAST_ERROR("training Adam");

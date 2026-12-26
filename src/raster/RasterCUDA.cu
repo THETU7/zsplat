@@ -18,6 +18,7 @@
 #include "CudaUtils.cuh"
 #include "RasterCUDA.h"
 #include "SHBasis.cuh"
+#include "training/AdamStep.cuh"
 #include "WarpGradients.cuh"
 
 #include <cub/device/device_select.cuh>
@@ -1197,7 +1198,8 @@ __device__ float3 sh_backward(int rest_width,
                               const float* sh_rest,
                               float* sh_dc_grad,
                               float* sh_rest_grad,
-                              float* factors) {
+                              float* factors,
+                              float* tile = nullptr) {
     float basis[16];
     float3 basis_grad[16];
     sh_basis(direction.x, direction.y, direction.z, basis, basis_grad);
@@ -1208,6 +1210,10 @@ __device__ float3 sh_backward(int rest_width,
         sh_dc_grad[c] = basis[0] * dcolor[c];
     }
 
+    if (tile) {
+        for (int c = 0; c < 3; ++c) tile[c] = dcolor[c];
+        for (int k = 0; k < 15; ++k) tile[k + 3] = basis[k + 1];
+    }
     if (factors) {
         for (int c = 0; c < 3; ++c) {
             factors[c] = dcolor[c];
@@ -1222,7 +1228,7 @@ __device__ float3 sh_backward(int rest_width,
         float d_basis = 0.0F;
         for (int c = 0; c < 3; ++c) {
             d_basis += sh_rest[3 * k + c] * dcolor[c];
-            if (!factors) {
+            if (sh_rest_grad) {
                 sh_rest_grad[3 * k + c] = basis[k + 1] * dcolor[c];
             }
         }
@@ -1249,6 +1255,7 @@ struct ParameterGradients {
     float* factors;
 };
 
+template<bool Deferred>
 __global__ void preprocess_backward(int count,
                                     int rest_width,
                                     int64_t rest_stride,
@@ -1296,27 +1303,101 @@ __global__ void preprocess_backward(int count,
     dt.y += dy;
     dt.z -= (dx * t.x + dy * t.y) / t.z;
 
-    float3 direction;
-    const float length =
-        view_direction(cam, mean[0], mean[1], mean[2], direction);
-    // Input rows can include inactive coefficients. Gradients are compact.
-    const int64_t grad_offset = 3 * idx * rest_width;
-    const float3 sh_mean_grad =
-        sh_backward(rest_width,
-                    direction,
-                    length,
-                    clamped + 3 * idx,
-                    screen_grads.rgb + 3 * idx,
-                    rest_width == 0 ? nullptr : sh_rest + idx * rest_stride,
-                    grads.sh_dc + 3 * idx,
-                    grads.sh_rest ? grads.sh_rest + grad_offset : nullptr,
-                    grads.factors ? grads.factors + 6 * idx : nullptr);
-    grads.means[3 * idx] = cam.view[0] * dt.x + cam.view[3] * dt.y +
-                           cam.view[6] * dt.z + sh_mean_grad.x;
-    grads.means[3 * idx + 1] = cam.view[1] * dt.x + cam.view[4] * dt.y +
-                               cam.view[7] * dt.z + sh_mean_grad.y;
-    grads.means[3 * idx + 2] = cam.view[2] * dt.x + cam.view[5] * dt.y +
-                               cam.view[8] * dt.z + sh_mean_grad.z;
+    // Keep the full derivative in registers on the ordinary path.
+    // Deferred SH adds its derivative to this rounded geometry later.
+    float3 sh_mean_grad{};
+    if constexpr (!Deferred) {
+        float3 direction;
+        const float length =
+            view_direction(cam, mean[0], mean[1], mean[2], direction);
+        // Input rows can include inactive coefficients. Gradients are compact.
+        const int64_t grad_offset = 3 * idx * rest_width;
+        sh_mean_grad =
+            sh_backward(rest_width,
+                        direction,
+                        length,
+                        clamped + 3 * idx,
+                        screen_grads.rgb + 3 * idx,
+                        rest_width == 0 ? nullptr : sh_rest + idx * rest_stride,
+                        grads.sh_dc + 3 * idx,
+                        grads.sh_rest ? grads.sh_rest + grad_offset : nullptr,
+                        grads.factors ? grads.factors + 6 * idx : nullptr);
+    }
+    const auto geometric = [&](int c) {
+        return cam.view[c] * dt.x + cam.view[3 + c] * dt.y +
+               cam.view[6 + c] * dt.z;
+    };
+    grads.means[3 * idx] =
+        Deferred ? geometric(0) : geometric(0) + sh_mean_grad.x;
+    grads.means[3 * idx + 1] =
+        Deferred ? geometric(1) : geometric(1) + sh_mean_grad.y;
+    grads.means[3 * idx + 2] =
+        Deferred ? geometric(2) : geometric(2) + sh_mean_grad.z;
+}
+
+// Each block owns 64 complete degree-three rows. Two warps compute
+// direction derivatives in coefficient order. The full block streams
+// parameters and moments in storage order, including invisible rows.
+constexpr int kRows = 64;
+__global__ void fused_sh(int count,
+                         CameraArgs cam,
+                         const float* means,
+                         const int* radii,
+                         const bool* clamped,
+                         float* dc,
+                         float* means_grad,
+                         float* sh,
+                         float* first,
+                         float* second,
+                         cuda_detail::AdamStep step) {
+    // Preserve the old coefficients for both the dot products and Adam.
+    __shared__ float old[kRows * 45];
+    __shared__ float tile[kRows][18];
+    const int lane = threadIdx.x;
+    const int64_t start = blockIdx.x * kRows;
+    const int rows = min(kRows, count - int(start));
+    for (int j = lane; j < rows * 45; j += blockDim.x)
+        old[j] = sh[start * 45 + j];
+    __syncthreads();
+    if (lane < rows) {
+        const int64_t idx = start + lane;
+        if (radii[idx]) {
+            const float* mean = means + 3 * idx;
+            float3 direction;
+            float length =
+                view_direction(cam, mean[0], mean[1], mean[2], direction);
+            const auto grad = sh_backward(15,
+                                          direction,
+                                          length,
+                                          clamped + idx * 3,
+                                          dc + idx * 3,
+                                          old + lane * 45,
+                                          dc + idx * 3,
+                                          nullptr,
+                                          nullptr,
+                                          tile[lane]);
+            means_grad[3 * idx] += grad.x;
+            means_grad[3 * idx + 1] += grad.y;
+            means_grad[3 * idx + 2] += grad.z;
+        } else {
+            // Match the factored Adam path, including signed zero products.
+            float basis[16];
+            sh_basis(0.F, 0.F, 0.F, basis);
+            for (int c = 0; c < 3; ++c) tile[lane][c] = 0.F;
+            for (int k = 0; k < 15; ++k) tile[lane][k + 3] = basis[k + 1];
+        }
+    }
+    // Consumers may belong to a different warp than the row owner.
+    __syncthreads();
+    for (int j = lane; j < rows * 45; j += blockDim.x) {
+        const auto i = start * 45 + j;
+        const auto* row = tile[j / 45];
+        float grad = __fmul_rn(row[3 + (j % 45) / 3], row[j % 3]);
+        float m = first[i], v = second[i];
+        sh[i] = cuda_detail::adam_update(old[j], m, v, grad, step);
+        first[i] = m;
+        second[i] = v;
+    }
 }
 
 struct SamplingView {
@@ -1658,11 +1739,13 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& maps,
                      RenderGradients& grads,
                      zt::Tensor* sh_factors,
-                     const zt::Tensor& coverage) {
+                     const zt::Tensor& coverage,
+                     bool deferred) {
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
     zt::Tensor conic_grad = zt::zeros({context.size, 4}, options);
-    zt::Tensor rgb_grad = zt::zeros({context.size, 3}, options);
+    zt::Tensor rgb_grad =
+        deferred ? grads.sh_dc : zt::zeros({context.size, 3}, options);
     const CompositeGradients screen_grads{
         maps.defined() ? maps.data_ptr<float>() : nullptr,
         maps.defined() ? grads.density_scores.data_ptr<float>() : nullptr,
@@ -1722,11 +1805,14 @@ void launch_backward(const RenderContext& context,
         grads.log_scales.data_ptr<float>(),
         grads.rotations.data_ptr<float>(),
         grads.opacity_logits.data_ptr<float>(),
-        grads.sh_dc.data_ptr<float>(),
-        rest_width == 0 || sh_factors ? nullptr
-                                      : grads.sh_rest.data_ptr<float>(),
+        deferred ? nullptr : grads.sh_dc.data_ptr<float>(),
+        rest_width == 0 || sh_factors || deferred
+            ? nullptr
+            : grads.sh_rest.data_ptr<float>(),
         sh_factors ? sh_factors->data_ptr<float>() : nullptr};
-    preprocess_backward<<<blocks_for(count), kBlockSize, 0, stream>>>(
+    auto preprocess =
+        deferred ? preprocess_backward<true> : preprocess_backward<false>;
+    preprocess<<<blocks_for(count), kBlockSize, 0, stream>>>(
         count,
         rest_width,
         sh_rest.stride(0),
@@ -1746,6 +1832,36 @@ void launch_backward(const RenderContext& context,
         screen_grads,
         param_grads);
     ZT_CUDA_GET_LAST_ERROR("zsplat preprocess_backward kernel launch");
+}
+
+void backward_sh_adam(const RenderContext& context,
+                      const zt::Tensor& means,
+                      RenderGradients& grads,
+                      zt::Tensor& sh,
+                      zt::Tensor& first,
+                      zt::Tensor& second,
+                      float rate,
+                      uint64_t iteration) {
+    const zt::CUDAScopedDevice guard(means.device());
+    ZT_CHECK(context.sh_degree == 3 && context.size > 0 && sh.is_contiguous() &&
+                 first.is_contiguous() && second.is_contiguous() &&
+                 means.is_contiguous() && sh.numel() == 45 * context.size &&
+                 first.sizes() == sh.sizes() && second.sizes() == sh.sizes(),
+             "invalid full SH Adam layout");
+    const int count = static_cast<int>(context.size);
+    fused_sh<<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+        count,
+        camera_args(context),
+        means.data_ptr<float>(),
+        context.radii.data_ptr<int>(),
+        context.clamped.data_ptr<bool>(),
+        grads.sh_dc.data_ptr<float>(),
+        grads.means.data_ptr<float>(),
+        sh.data_ptr<float>(),
+        first.data_ptr<float>(),
+        second.data_ptr<float>(),
+        cuda_detail::adam_step(rate, iteration));
+    ZT_CUDA_GET_LAST_ERROR("fused SH backward Adam");
 }
 
 }  // namespace raster_cuda

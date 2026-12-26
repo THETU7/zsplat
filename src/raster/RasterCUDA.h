@@ -40,7 +40,18 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& maps,
                      RenderGradients& grads,
                      zt::Tensor* sh_factors,
-                     const zt::Tensor& coverage);
+                     const zt::Tensor& coverage,
+                     bool deferred);
+// Finish DeferredSH before any other parameter changes. This consumes
+// the RGB scratch in grads.sh_dc and updates packed SH and moments in place.
+void backward_sh_adam(const RenderContext& context,
+                      const zt::Tensor& means,
+                      RenderGradients& grads,
+                      zt::Tensor& sh,
+                      zt::Tensor& first,
+                      zt::Tensor& second,
+                      float rate,
+                      uint64_t iteration);
 
 }  // namespace raster_cuda
 }  // namespace zsplat

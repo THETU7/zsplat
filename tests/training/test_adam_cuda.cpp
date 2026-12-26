@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <stdexcept>
 
 #include "raster/RasterInternal.h"
 #include "training/AdamCUDA.h"
@@ -315,6 +317,95 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesPublicRasterBackward) {
     }
 }
 
+TEST_F(TrainingTest, SHUpdatesMatchDenseBackwardThroughVisibilityChanges) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto initial = test_cloud(cuda, 3);
+    initial.means()[1].slice(0, 2, 3).fill_(2.F);
+    initial.sh_rest().slice(1, 0, 15).fill_(.01F);
+    zsplat::TrainingOptions options;
+    options.sh_interval = 1;
+    options.densify_interval = 0;
+    options.dssim_weight = 0.F;
+    zsplat::Trainer inplace(initial, options);
+    zsplat::Trainer staged(initial, options);
+
+    // Both trainers own copies. Update the reference independently with
+    // the public rasterizer and materialized gradients on a single warp.
+    using Groups = std::array<zt::Tensor, 6>;
+    auto parameters = [](const zsplat::GaussianCloud& cloud) {
+        return Groups{
+            cloud.means(),
+            cloud.log_scales(),
+            cloud.rotations(),
+            cloud.opacity_logits(),
+            cloud.sh_dc(),
+            cloud.sh_rest(),
+        };
+    };
+    auto p = parameters(initial);
+    Groups m;
+    Groups v;
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        m[i] = zt::zeros_like(p[i]);
+        v[i] = zt::zeros_like(p[i]);
+    }
+    const auto target = zt::zeros({3, 3, 4}, initial.means().options());
+    for (uint64_t step = 1; step <= 5; ++step) {
+        SCOPED_TRACE(step);
+        const auto schedule = zsplat::training_schedule(options, step, 3);
+        const int degree = schedule.sh_degree;
+        const zsplat::GaussianCloud active(
+            p[0],
+            p[1],
+            p[2],
+            p[3],
+            p[4],
+            p[5].slice(1, 0, zsplat::sh_rest_count(degree)),
+            degree);
+        zsplat::CameraPose pose;
+        if (step == 4) {
+            pose.translation = {.5F, 0.F, -2.25F};
+        }
+        const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, pose);
+        zsplat::RenderContext context;
+        zt::Tensor prediction;
+        zt::Tensor image_gradient;
+        zsplat::render(active, camera, options.render, context, prediction);
+        zsplat::photometric_loss(prediction, target, 0.F, image_gradient);
+        zsplat::RenderGradients g;
+        zsplat::raster_backward(context, image_gradient, g);
+        if (step == 4) {
+            ASSERT_GT(context.radii[0].item<int>(), 0);
+            ASSERT_EQ(context.radii[1].item<int>(), 0);
+            ASSERT_GT(m[5][1].abs().max().item<float>(), 0.F);
+        }
+        const Groups gradients{
+            g.means,
+            g.log_scales,
+            g.rotations,
+            g.opacity_logits,
+            g.sh_dc,
+            g.sh_rest,
+        };
+        const auto snapshot = staged.cloud();
+        const auto saved = snapshot.sh_rest().clone();
+        const auto* address = inplace.cloud().sh_rest().data_ptr<float>();
+        inplace.step(camera, target);
+        staged.step(camera, target);
+        EXPECT_EQ(address, inplace.cloud().sh_rest().data_ptr<float>());
+        expect_same(snapshot.sh_rest(), saved);
+        const auto a = parameters(inplace.cloud());
+        const auto b = parameters(staged.cloud());
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            SCOPED_TRACE(i);
+            zsplat::detail::adam_cuda(
+                p[i], m[i], v[i], gradients[i], schedule.rates[i], step, false);
+            expect_same(a[i], p[i]);
+            expect_same(b[i], p[i]);
+        }
+    }
+}
+
 TEST_F(TrainingTest, MaskedAdamPreservesHiddenRowsAndRespectsDCLoss) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, {});
@@ -450,6 +541,13 @@ TEST_F(TrainingTest, AdamSnapshotsAndResumedStateAgreeThroughRefine) {
         auto expected = checkpoint(trainer);
         EXPECT_TRUE(checkpoint(resumed) == expected) << i;
     }
+
+    // No snapshot is held. Reject a nonfinite loss before the in-place
+    // SH update can change any coefficient or moment.
+    const auto before = checkpoint(trainer);
+    target.fill_(std::numeric_limits<float>::quiet_NaN());
+    EXPECT_THROW(trainer.step(camera, target), std::runtime_error);
+    EXPECT_EQ(checkpoint(trainer), before);
 }
 }  // namespace
 }  // namespace zsplat_test

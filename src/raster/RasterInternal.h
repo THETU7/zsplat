@@ -20,7 +20,10 @@ struct RasterForward {
 struct RasterBackward {
     // When requested, replace sh_rest with [N,6] factors for Adam.
     // Each row holds dRGB followed by the view direction.
-    // With masked_adam, parameter gradients and factors are undefined
+    // DeferredSH stores dRGB in sh_dc and only geometry in means.
+    // Finish both with backward_sh_adam before updating any other group.
+    enum class Mode { Dense, Masked, DeferredSH };
+    // For both Adam modes, parameter gradients and factors are undefined
     // for radii == 0. Only a radius-aware Adam consumer may read them.
     static void run(const RenderContext& context,
                     const zt::Tensor& dL_dimage,
@@ -28,7 +31,7 @@ struct RasterBackward {
                     bool collect_density,
                     const zt::Tensor& maps,
                     zt::Tensor* sh_factors,
-                    bool masked_adam = false);
+                    Mode mode = Mode::Dense);
 };
 
 }  // namespace zsplat

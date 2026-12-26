@@ -241,6 +241,15 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         options_.scale_regularization == 0.F && options_.rank == 0.F &&
         options_.entropy == 0.F && options_.opacity_regularization == 0.F &&
         options_.dc == 0.F;
+    const bool refined = collecting && schedule.refine;
+    // A gather may read any old row more than once. Keep its updated
+    // source disjoint from the reserved output, even at full capacity.
+    const bool stage = detach || refined;
+    // Only full, in-place rows have the packed layout of the fused kernel.
+    const bool fused_sh = masked_adam && !stage && next.active_sh_degree == 3 &&
+                          schedule.rates[kShRest] != 0.F;
+    using Mode = RasterBackward::Mode;
+    const auto fallback = masked_adam ? Mode::Masked : Mode::Dense;
     RasterBackward::run(
         context,
         image_gradient,
@@ -248,8 +257,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         options_.entropy > 0 ||
             (collecting && (options_.abs_gradient || maps.defined())),
         maps,
-        factor_sh ? &sh_factors : nullptr,
-        masked_adam);
+        factor_sh && !fused_sh ? &sh_factors : nullptr,
+        fused_sh ? Mode::DeferredSH : fallback);
 #ifdef BUILD_CUDA_MODULE
     if (maps.defined())
         next.window = density_cuda::accumulate(
@@ -309,11 +318,19 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         }
         next.max_radius = next.max_radius.maximum(radius);
     }
-    const bool refined = collecting && schedule.refine;
 #ifdef BUILD_CUDA_MODULE
-    // A gather may read any old row more than once. Keep its updated
-    // source disjoint from the reserved output, even at full capacity.
-    const bool stage = detach || refined;
+    // The direction derivative needs both the old means and old SH.
+    // Finish it after validating the loss, before any dense update.
+    if (fused_sh) {
+        raster_cuda::backward_sh_adam(context,
+                                      active.means(),
+                                      grads,
+                                      next.parameters[kShRest],
+                                      next.first[kShRest],
+                                      next.second[kShRest],
+                                      schedule.rates[kShRest],
+                                      next.iteration);
+    }
     const Parameters gradients = {grads.means,
                                   grads.log_scales,
                                   grads.rotations,
@@ -321,7 +338,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                   grads.sh_dc,
                                   grads.sh_rest};
     const auto* radii = masked_adam ? &context.radii : nullptr;
-    for (std::size_t i = 0; i < gradients.size(); ++i) {
+    const auto groups = fused_sh ? kShRest : gradients.size();
+    for (std::size_t i = 0; i < groups; ++i) {
         if (i == kShRest && factor_sh) {
             detail::adam_sh_cuda(next.parameters[i],
                                  next.first[i],

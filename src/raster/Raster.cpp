@@ -204,7 +204,7 @@ void RasterBackward::run(const RenderContext& context,
                          bool collect_density,
                          const zt::Tensor& maps,
                          zt::Tensor* sh_factors,
-                         bool masked_adam) {
+                         Mode mode) {
     if (maps.defined())
         ZT_CHECK(collect_density && maps.dim() == 3 && maps.size(0) == 2 &&
                      maps.size(1) == context.camera.height &&
@@ -239,7 +239,13 @@ void RasterBackward::run(const RenderContext& context,
     // Masked Adam synthesizes zero gradients for culled rows.
     // Empty bins bypass the kernel and still require zero gradients.
     const bool overwrite =
-        masked_adam && sh_factors != nullptr && context.point_list.numel() != 0;
+        mode != Mode::Dense && context.point_list.numel() != 0;
+    const bool deferred = mode == Mode::DeferredSH;
+    if (deferred) {
+        ZT_CHECK(
+            context.sh_degree == 3 && sh_factors == nullptr && overwrite,
+            "deferred SH requires nonempty degree-three bins without factors");
+    }
     const auto output = [&](zt::IntArrayRef shape) {
         return overwrite ? zt::empty(shape, options)
                          : zt::zeros(shape, options);
@@ -248,10 +254,10 @@ void RasterBackward::run(const RenderContext& context,
     next.log_scales = output(context.raw_log_scales_.sizes());
     next.rotations = output(context.raw_rotations_.sizes());
     next.opacity_logits = output({n, 1});
-    next.sh_dc = output({n, 3});
+    next.sh_dc = deferred ? zt::zeros({n, 3}, options) : output({n, 3});
     if (sh_factors != nullptr) {
         *sh_factors = output({n, 6});
-    } else {
+    } else if (!deferred) {
         next.sh_rest = zt::zeros(context.raw_sh_rest_.sizes(), options);
     }
     next.means2D = zt::zeros({n, 2}, options);
@@ -265,11 +271,12 @@ void RasterBackward::run(const RenderContext& context,
                                      maps,
                                      next,
                                      sh_factors,
-                                     context.warp_coverage_);
+                                     context.warp_coverage_,
+                                     deferred);
     }
     out_grads = std::move(next);
 #else
-    (void)masked_adam;
+    (void)mode;
     (void)sh_factors;
     (void)out_grads;
     (void)collect_density;
