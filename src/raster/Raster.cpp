@@ -194,17 +194,25 @@ void raster_backward(const RenderContext& context,
                      RenderGradients& out_grads,
                      bool collect_density,
                      const zt::Tensor& maps) {
-    RasterBackward::run(
-        context, dL_dimage, out_grads, collect_density, maps, nullptr);
+    using Density = RasterBackward::Density;
+    RasterBackward::run(context,
+                        dL_dimage,
+                        out_grads,
+                        collect_density ? Density::Full : Density::None,
+                        maps,
+                        nullptr);
 }
 
 void RasterBackward::run(const RenderContext& context,
                          const zt::Tensor& dL_dimage,
                          RenderGradients& out_grads,
-                         bool collect_density,
+                         Density density,
                          const zt::Tensor& maps,
                          zt::Tensor* sh_factors,
                          Mode mode) {
+    const bool collect_density = density != Density::None;
+    ZT_CHECK(density != Density::Mrnf || maps.defined(),
+             "MRNF statistics require density maps");
     if (maps.defined())
         ZT_CHECK(collect_density && maps.dim() == 3 && maps.size(0) == 2 &&
                      maps.size(1) == context.camera.height &&
@@ -272,6 +280,7 @@ void RasterBackward::run(const RenderContext& context,
                                      next,
                                      sh_factors,
                                      context.warp_coverage_,
+                                     density,
                                      deferred);
     }
     out_grads = std::move(next);

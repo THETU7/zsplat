@@ -111,6 +111,10 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。普通迭代直接更新参
 
 ### 多视角评测
 
+自适应 MRNF 训练默认使用 [warp 归约](docs/mrnf-warp/README.md)合并反向合成的密度统计写入。该报告包含 garden 和 room 各 30000 步的优化前后对照。
+
+[训练性能基线](docs/lf-baseline/README.md)记录了 zsplat 和 LichtFeld Studio 在相同数据上运行 MRNF 前 3000 步的吞吐率、显存和复测命令。
+
 新建有调度的训练可加 `--seed 0 --benchmark`。例如以下命令在同一条 30000 步轨迹上采集 7000 和 30000 步结果。
 
 ```bash

@@ -903,7 +903,12 @@ struct CompositeGradients {
     float* rgb;
 };
 
-template<bool Reduce, int Side, bool Covered = false, bool Collect = true>
+using Density = RasterBackward::Density;
+
+template<bool Reduce,
+         int Side,
+         bool Covered = false,
+         Density Stats = Density::Full>
 __global__ void composite_backward(int width,
                                    int height,
                                    int grid_x,
@@ -945,6 +950,7 @@ __global__ void composite_backward(int width,
     // Replay in independent warp batches. No lane may exit early, even
     // outside the image, because the shared loads and reductions need it.
     static_assert(!Covered || (Side == 8 && Reduce));
+    static_assert(Stats != Density::Mrnf || Covered);
     constexpr int warp_size = 32;
     const int slot = lane % warp_size;
     const int warp_base = lane - slot;
@@ -1014,6 +1020,7 @@ __global__ void composite_backward(int width,
             }
 
             float values[9] = {};
+            float mass = 0.F, error = 0.F, edge = 0.F;
             if (active) {
                 const float alpha = fminf(kMaxAlpha, opacity);
                 transmittance /= 1.0F - alpha;
@@ -1034,13 +1041,17 @@ __global__ void composite_backward(int width,
                 values[6] = -dx * dy * d_power;
                 values[7] = -0.5F * dy * dy * d_power;
                 values[8] = g * d_alpha;
-                if (Collect && grads.maps) {
-                    int64_t p = int64_t(y) * width + x;
-                    atomicAdd(grads.scores + 2 * id, weight * grads.maps[p]);
-                    atomicAdd(grads.scores + 2 * id + 1,
-                              weight * grads.maps[p + int64_t(width) * height]);
+                if (Stats != Density::None && grads.maps) {
+                    const int64_t p = int64_t(y) * width + x;
+                    mass = weight;
+                    error = weight * grads.maps[p];
+                    edge = weight * grads.maps[p + int64_t(width) * height];
+                    if constexpr (Stats == Density::Full) {
+                        atomicAdd(grads.scores + 2 * id, error);
+                        atomicAdd(grads.scores + 2 * id + 1, edge);
+                    }
                 }
-                if (Collect && grads.stats) {
+                if (Stats == Density::Full && grads.stats) {
                     auto* row = grads.stats + 5 * id;
                     atomicAdd(row, fabsf(values[3]));
                     atomicAdd(row + 1, fabsf(values[4]));
@@ -1050,6 +1061,14 @@ __global__ void composite_backward(int width,
                     atomicMax(reinterpret_cast<unsigned*>(row + 4),
                               __float_as_uint(weight));
                 }
+            }
+            if constexpr (Stats == Density::Mrnf) {
+                accumulate_mrnf(slot,
+                                mass,
+                                error,
+                                edge,
+                                grads.scores + 2 * id,
+                                grads.stats + 5 * id);
             }
             if constexpr (Reduce) {
                 accumulate_warp_gradients(slot, values, output, id);
@@ -1740,6 +1759,7 @@ void launch_backward(const RenderContext& context,
                      RenderGradients& grads,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
+                     Density density,
                      bool deferred) {
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
@@ -1768,9 +1788,14 @@ void launch_backward(const RenderContext& context,
                           : composite_backward<false, side>;
         if constexpr (side == 8) {
             if (context.options.warp_reduce_gradients && coverage.defined()) {
-                kernel = screen_grads.stats
-                             ? composite_backward<true, side, true>
-                             : composite_backward<true, side, true, false>;
+                if (density == Density::Mrnf)
+                    kernel =
+                        composite_backward<true, side, true, Density::Mrnf>;
+                else if (density == Density::None)
+                    kernel =
+                        composite_backward<true, side, true, Density::None>;
+                else
+                    kernel = composite_backward<true, side, true>;
             }
         }
         kernel<<<grid, block, 0, stream>>>(

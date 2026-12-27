@@ -268,8 +268,12 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesPublicRasterBackward) {
             zsplat::RenderGradients compact;
             zt::Tensor factors;
             zsplat::raster_backward(context, upstream, dense, true);
-            zsplat::RasterBackward::run(
-                context, upstream, compact, true, {}, &factors);
+            zsplat::RasterBackward::run(context,
+                                        upstream,
+                                        compact,
+                                        zsplat::RasterBackward::Density::Full,
+                                        {},
+                                        &factors);
             ASSERT_FALSE(compact.sh_rest.defined());
             ASSERT_EQ(factors.size(0), full.size());
             ASSERT_EQ(factors.size(1), 6);

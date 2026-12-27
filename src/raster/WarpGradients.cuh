@@ -65,4 +65,30 @@ __device__ __forceinline__ void accumulate_warp_gradients(int lane,
     }
 }
 
+// All lanes replay the same splat. Inactive pixels (including the edge
+// of a partial tile) contribute zero to all three sums and the peak.
+__device__ __forceinline__ void accumulate_mrnf(int lane,
+                                                float weight,
+                                                float error,
+                                                float edge,
+                                                float* scores,
+                                                float* stats) {
+    constexpr unsigned mask = 0xffffffffu;
+    float peak = weight;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        weight += __shfl_down_sync(mask, weight, offset);
+        error += __shfl_down_sync(mask, error, offset);
+        edge += __shfl_down_sync(mask, edge, offset);
+        peak = fmaxf(peak, __shfl_down_sync(mask, peak, offset));
+    }
+    if (lane == 0) {
+        atomicAdd(scores, error);
+        atomicAdd(scores + 1, edge);
+        atomicAdd(stats + 3, weight);
+        atomicMax(reinterpret_cast<unsigned*>(stats + 4),
+                  __float_as_uint(peak));
+    }
+}
+
 }  // namespace zsplat::raster_cuda

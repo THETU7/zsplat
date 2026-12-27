@@ -984,6 +984,94 @@ TEST(RasterRender, TrainingMatchesPackedOrderAcrossSubtileEdges) {
     check_training_replay(cloud, camera, options, reference, image);
 }
 
+TEST(RasterBackward, MrnfWarpStatisticsMatchFullReplay) {
+    // Partial tiles, multiple coverage words, early termination, one
+    // below-threshold row and one culled row.
+    constexpr int width = 19, height = 13, count = 70;
+    const zsplat::PinholeCamera camera({width, height, 18, 18, 9.5F, 6.5F}, {});
+    CloudSpec spec{};
+    std::vector<float> logits(count, -1.F);
+    logits[3] = -14.F;
+    for (int i = 0; i < count; ++i)
+        append_splat(
+            spec, {0, 0, i == count - 1 ? -2.F : 2.F}, .4F, {.8F, .3F, .1F});
+    const auto cloud = make_cloud(spec, logits);
+    std::vector<float> weights(2 * width * height);
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = static_cast<float>(i % 23) / 23.F;
+    const auto maps = to_cuda(weights, {2, height, width});
+    using Backward = zsplat::RasterBackward;
+    using Storage = zsplat::RasterForward::Storage;
+    for (auto storage : {Storage::Borrow, Storage::Snapshot}) {
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        zsplat::RasterForward::run(cloud, camera, {}, context, image, storage);
+        ASSERT_GT(context.n_contrib.max().item<int>(), 32);
+        const auto upstream = zt::ones_like(image);
+        zsplat::RenderGradients full, actual;
+        zsplat::raster_backward(context, upstream, full, true, maps);
+        ASSERT_GT(elem_f(full.density_stats, 2), 0.F);
+        EXPECT_ANY_THROW(Backward::run(
+            context, upstream, actual, Backward::Density::Mrnf, {}, nullptr));
+        Backward::run(
+            context, upstream, actual, Backward::Density::Mrnf, maps, nullptr);
+        // Borrowed coverage selects the reduced path. Snapshots fall back
+        // to full statistics, including the contribution count.
+        EXPECT_EQ(
+            elem_f(actual.density_stats, 2),
+            storage == Storage::Borrow ? 0.F : elem_f(full.density_stats, 2));
+        const auto stats = actual.density_stats.cpu();
+        const auto ref = full.density_stats.cpu();
+        for (int i = 0; i < count; ++i) {
+            expect_near(stats.data_ptr<float>()[5 * i + 3],
+                        ref.data_ptr<float>()[5 * i + 3]);
+            EXPECT_FLOAT_EQ(stats.data_ptr<float>()[5 * i + 4],
+                            ref.data_ptr<float>()[5 * i + 4]);
+        }
+        for (int i : {3, count - 1}) {
+            EXPECT_EQ(elem_f(stats, 5 * i + 3), 0.F);
+            EXPECT_EQ(elem_f(stats, 5 * i + 4), 0.F);
+        }
+        for (auto field : {&zsplat::RenderGradients::density_scores,
+                           &zsplat::RenderGradients::means2D,
+                           &zsplat::RenderGradients::means,
+                           &zsplat::RenderGradients::log_scales,
+                           &zsplat::RenderGradients::rotations,
+                           &zsplat::RenderGradients::opacity_logits,
+                           &zsplat::RenderGradients::sh_dc}) {
+            const auto a = (actual.*field).cpu();
+            const auto b = (full.*field).cpu();
+            ASSERT_EQ(a.sizes(), b.sizes());
+            for (int64_t i = 0; i < a.numel(); ++i)
+                expect_near(a.data_ptr<float>()[i], b.data_ptr<float>()[i]);
+        }
+    }
+}
+
+TEST(RasterBackward, MrnfEmptyBinsHaveZeroStatistics) {
+    const zsplat::PinholeCamera camera({1, 1, 1, 1, .5F, .5F}, {});
+    const auto cloud =
+        make_cloud(single_gaussian({0, 0, -2}, {-2, -2, -2}, {1, 0, 0, 0}, 0));
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    zsplat::RasterForward::run(cloud,
+                               camera,
+                               {},
+                               context,
+                               image,
+                               zsplat::RasterForward::Storage::Borrow);
+    ASSERT_EQ(context.point_list.numel(), 0);
+    zsplat::RenderGradients grads;
+    zsplat::RasterBackward::run(context,
+                                image,
+                                grads,
+                                zsplat::RasterBackward::Density::Mrnf,
+                                zt::ones({2, 1, 1}, image.options()),
+                                nullptr);
+    EXPECT_EQ(grads.density_stats.abs().sum().item<float>(), 0.F);
+    EXPECT_EQ(grads.density_scores.abs().sum().item<float>(), 0.F);
+}
+
 TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
     // Partial tiles, early termination in the center and more than one
     // shared-memory batch in the surrounding pixels.

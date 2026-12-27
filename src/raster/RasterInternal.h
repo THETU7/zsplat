@@ -23,12 +23,15 @@ struct RasterBackward {
     // DeferredSH stores dRGB in sh_dc and only geometry in means.
     // Finish both with backward_sh_adam before updating any other group.
     enum class Mode { Dense, Masked, DeferredSH };
+    // Mrnf requires maps. Only density_scores and density_stats columns
+    // 3 (sum of weights) and 4 (peak weight) are valid for this caller.
+    enum class Density { None, Full, Mrnf };
     // For both Adam modes, parameter gradients and factors are undefined
     // for radii == 0. Only a radius-aware Adam consumer may read them.
     static void run(const RenderContext& context,
                     const zt::Tensor& dL_dimage,
                     RenderGradients& out_grads,
-                    bool collect_density,
+                    Density density,
                     const zt::Tensor& maps,
                     zt::Tensor* sh_factors,
                     Mode mode = Mode::Dense);

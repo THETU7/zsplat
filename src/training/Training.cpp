@@ -250,15 +250,19 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                           schedule.rates[kShRest] != 0.F;
     using Mode = RasterBackward::Mode;
     const auto fallback = masked_adam ? Mode::Masked : Mode::Dense;
-    RasterBackward::run(
-        context,
-        image_gradient,
-        grads,
-        options_.entropy > 0 ||
-            (collecting && (options_.abs_gradient || maps.defined())),
-        maps,
-        factor_sh && !fused_sh ? &sh_factors : nullptr,
-        fused_sh ? Mode::DeferredSH : fallback);
+    using Density = RasterBackward::Density;
+    auto density = Density::None;
+    if (options_.entropy > 0 || (collecting && options_.abs_gradient))
+        density = Density::Full;
+    else if (maps.defined())
+        density = options_.adaptive_mrnf() ? Density::Mrnf : Density::Full;
+    RasterBackward::run(context,
+                        image_gradient,
+                        grads,
+                        density,
+                        maps,
+                        factor_sh && !fused_sh ? &sh_factors : nullptr,
+                        fused_sh ? Mode::DeferredSH : fallback);
 #ifdef BUILD_CUDA_MODULE
     if (maps.defined())
         next.window = density_cuda::accumulate(

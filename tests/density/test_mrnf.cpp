@@ -7,6 +7,21 @@
 
 namespace zsplat_test {
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, MrnfEntropyUsesFullVisibilityCounts) {
+    const zt::Device device(zt::kCUDA);
+    const auto cloud = test_cloud(device, 0);
+    auto options = training_preset(Preset::Mrnf);
+    options.entropy = .5F;
+    zsplat::Trainer trainer(cloud, options);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const auto target = zt::full({3, 16, 20}, .4F, cloud.means().options());
+    const auto result = trainer.step(camera, target);
+    // Both contributing logits are 1. The third is below the alpha cutoff.
+    const double expected =
+        std::log1p(std::exp(-1.)) + 1. / (1. + std::exp(1.));
+    EXPECT_NEAR(result.losses.entropy, options.entropy * expected, 1e-6);
+}
+
 TEST_F(TrainingTest, MrnfViewScoresAndNoise) {
     const auto device = zt::Device(zt::kCUDA);
     auto opt = test_cloud(device, 0).means().options();

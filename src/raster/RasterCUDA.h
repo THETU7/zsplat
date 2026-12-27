@@ -6,7 +6,7 @@
 
 #include <vector>
 
-#include "zsplat/Raster.h"
+#include "RasterInternal.h"
 
 namespace zsplat {
 namespace raster_cuda {
@@ -41,6 +41,7 @@ void launch_backward(const RenderContext& context,
                      RenderGradients& grads,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
+                     RasterBackward::Density density,
                      bool deferred);
 // Finish DeferredSH before any other parameter changes. This consumes
 // the RGB scratch in grads.sh_dc and updates packed SH and moments in place.
