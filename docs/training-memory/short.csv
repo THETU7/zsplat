@@ -1,0 +1,17 @@
+scene,variant,steps_s_2100_2800,median_mib,peak_mib,samples,process_peak_mib,initial_1000_median_mib
+garden,P4,188.88,814.0,942,324,942,522.0
+garden,trim,188.74,718,782,323,846,490
+garden,reserve5,178.71,718.0,782,342,814,714
+garden,reserve5-lean,183.1,750,750,333,750,714
+garden,reserve5-lean-trim,193.53,686,718,315,718,650
+garden,reserve2-lean-trim,198.53,718.0,750,308,778,473.0
+garden,P5,198.91,718.0,750,308,750,458
+garden,LF,132.26,504,512,459,1256,
+room,P4,388.4,696,856,157,856,440.0
+room,trim,387.21,568.0,696,156,760,344.0
+room,reserve5,390.66,664,664,157,728,600.0
+room,reserve5-lean,388.53,696.0,696,158,728,568
+room,reserve5-lean-trim,381.64,568.0,600,160,600,536
+room,reserve2-lean-trim,368.87,600,728,165,728,344.0
+room,P5,376.61,600.0,728,162,728,344.0
+room,LF,411.22,320,366,149,498,

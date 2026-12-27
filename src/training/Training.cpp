@@ -11,6 +11,7 @@
 
 #include "density/Density.h"
 #include "raster/RasterInternal.h"
+#include "TrainingEvaluation.h"
 #include "TrainingInternal.h"
 #include "TrainingLoss.h"
 #ifdef BUILD_CUDA_MODULE
@@ -151,6 +152,48 @@ GaussianCloud Trainer::active_cloud() const {
     return cloud_for(state_, state_.active_sh_degree);
 }
 
+TrainingEvaluation TrainingEvaluation::prepare(const Trainer& t) {
+    const auto& state = t.state_;
+    const bool direct = t.options_.compact_sh && t.active_sh_degree() == 3 &&
+                        t.options_.smoothing_views.empty();
+    t.flush_sh();
+    CompactSH compact{};
+    if (direct) {
+        compact.parameter = state.parameters[kShRest];
+        compact.first = state.first[kShRest];
+        compact.second = state.second[kShRest];
+    }
+    return {t.cloud_for(state, direct ? 0 : t.active_sh_degree()),
+            t.options_.render,
+            std::move(compact)};
+}
+
+zt::Tensor TrainingEvaluation::render(const PinholeCamera& camera) {
+    RenderContext context;
+    zt::Tensor image;
+    RasterForward::run(cloud,
+                       camera,
+                       options,
+                       context,
+                       image,
+                       RasterForward::Storage::ImageOnly,
+                       compact.parameter.defined() ? &compact : nullptr);
+    return image;
+}
+
+GaussianCloud TrainingEvaluation::host_cloud(const Trainer& t) {
+    t.flush_sh();
+    const auto geometry = t.cloud_for(t.state_, 0);
+    const auto rest = t.state_.parameters[kShRest].cpu();
+    return GaussianCloud(geometry.means().cpu(),
+                         geometry.log_scales().cpu(),
+                         geometry.rotations().cpu(),
+                         geometry.opacity_logits().cpu(),
+                         geometry.sh_dc().cpu(),
+                         rest.to(zt::kFloat),
+                         t.max_sh_degree_);
+}
+
 std::size_t Trainer::sample_view(std::size_t view_count) const {
     return detail::sample_view(options_.seed, state_.iteration, view_count);
 }
@@ -287,6 +330,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         maps = density_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
+    // The maps are independent outputs. Reuse the image buffers for gradients.
+    image = {};
+    contrast = {};
     // L2 regularization consumes and modifies the full gradient.
     zt::Tensor sh_factors;
     const bool masked_adam = maskable && context.point_list.numel() != 0;
@@ -457,9 +503,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     if (refined) {
         context = {};
         grads = {};
-        image = {};
         image_gradient = {};
-        contrast = {};
         maps = {};
         sh_factors = {};
     }

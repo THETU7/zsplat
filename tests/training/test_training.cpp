@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "training/ColmapTraining.h"
+#include "training/TrainingEvaluation.h"
 #include "training/TrainingLoss.h"
 #include "TrainingTest.h"
 #include "zsplat/Ply.h"
@@ -36,7 +37,8 @@ TEST_F(TrainingTest, CompactSHCheckpointAndPlyKeepFloatPublicContract) {
     std::filesystem::resize_file(path_, std::filesystem::file_size(path_) - 1);
     EXPECT_THROW(zsplat::Trainer::load_checkpoint(path_.string(), cpu),
                  std::runtime_error);
-    zsplat::save_gaussian_ply(path_.string(), cloud);
+    zsplat::save_gaussian_ply(path_.string(),
+                              zsplat::TrainingEvaluation::host_cloud(restored));
     auto ply = zsplat::load_gaussian_ply(path_.string());
     EXPECT_EQ((cloud.sh_rest() - ply.sh_rest()).abs().max().item<float>(), 0);
 }
@@ -538,6 +540,24 @@ TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
             sparse.save_checkpoint(path_.string());
             sparse = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
             EXPECT_GT((sparse.cloud().sh_rest()[0] - before)
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      0);
+        }
+        if (i == 11) {
+            auto view = zsplat::TrainingEvaluation::prepare(sparse);
+            EXPECT_EQ(view.cloud.sh_degree(), 0);
+            EXPECT_EQ(view.compact.parameter.scalar_type(), zt::kHalf);
+            EXPECT_FALSE(view.compact.pending.defined());
+            for (const auto& pose : {partial, visible, hidden}) {
+                render(dense.active_cloud(), pose, o.render, context, image);
+                EXPECT_EQ((view.render(pose) - image).abs().max().item<float>(),
+                          0);
+            }
+            auto host = zsplat::TrainingEvaluation::host_cloud(sparse);
+            EXPECT_TRUE(host.means().device().is_cpu());
+            EXPECT_EQ((dense.cloud().sh_rest().cpu() - host.sh_rest())
                           .abs()
                           .max()
                           .item<float>(),

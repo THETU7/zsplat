@@ -14,7 +14,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "JpegDecoder.h"
-#include "raster/RasterInternal.h"
+#include "TrainingEvaluation.h"
 #include "TrainingInternal.h"
 #include "TrainingLoss.h"
 #include "zsplat/Colmap.h"
@@ -32,20 +32,6 @@ GaussianCloud upload(const GaussianCloud& cloud, const zt::Device& device) {
                          cloud.sh_dc().to(device),
                          cloud.sh_rest().to(device),
                          cloud.sh_degree());
-}
-
-zt::Tensor render_view(const GaussianCloud& cloud,
-                       const PinholeCamera& camera,
-                       const RenderOptions& options = {}) {
-    RenderContext context;
-    zt::Tensor image;
-    RasterForward::run(cloud,
-                       camera,
-                       options,
-                       context,
-                       image,
-                       RasterForward::Storage::ImageOnly);
-    return image;
 }
 
 HoldoutResult score(const zt::Tensor& image,
@@ -136,10 +122,10 @@ struct Benchmark {
                   size_t held,
                   detail::JpegDecoder& decoder,
                   double elapsed) {
-        auto cloud = t.active_cloud();
+        auto evaluation = TrainingEvaluation::prepare(t);
         auto step = t.iteration();
         auto render_at = [&](size_t i) {
-            return render_view(cloud, views[i].camera, t.options().render);
+            return evaluation.render(views[i].camera);
         };
         render_at(0);
         synchronize();
@@ -174,7 +160,7 @@ struct Benchmark {
             }
         }
         metrics.flush();
-        curve << step << ',' << elapsed << ',' << cloud.size() << ','
+        curve << step << ',' << elapsed << ',' << evaluation.cloud.size() << ','
               << t.capacity() << ',' << fps << std::endl;
         ZT_CHECK(curve && metrics, "cannot write benchmark metrics");
     }
@@ -299,7 +285,8 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     Benchmark bench;
     if (config.benchmark) {
         trainer.trace_refine(true);
-        bench.start(config.output, views, held, trainer.active_cloud().size());
+        bench.start(
+            config.output, views, held, TrainingEvaluation::size(trainer));
         synchronize();
     }
     auto started = Clock::now();
@@ -359,12 +346,13 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     if (hooks.finished) hooks.finished(trainer);
     if (stopped()) return {};
     trainer.save_checkpoint(checkpoint);
-    save_gaussian_ply((config.output / "model.ply").string(), trainer.cloud());
+    save_gaussian_ply((config.output / "model.ply").string(),
+                      TrainingEvaluation::host_cloud(trainer));
     if (!evaluate_holdout) return {true, {}, rate};
 
     const auto& holdout = views.front();
-    const auto image = render_view(
-        trainer.active_cloud(), holdout.camera, trainer.options().render);
+    const auto image =
+        TrainingEvaluation::prepare(trainer).render(holdout.camera);
     const auto target = decoder.load((config.images / holdout.name).string(),
                                      holdout.camera.intrinsics());
     auto result = score(image, target, holdout.id);

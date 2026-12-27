@@ -74,11 +74,13 @@ void Trainer::update_density(State& next,
                                           grow,
                                           limits.append);
 
-    reserved = limits.capacity(detach ? n : reserved,
-                               n,
-                               memory,
-                               result.appended,
-                               options_.max_gaussians);
+    reserved = limits.capacity(
+        detach ? n : reserved,
+        n,
+        memory,
+        result.appended,
+        options_.max_gaussians,
+        !detach && options_.compact_sh && options_.adaptive_mrnf());
 #endif
     commit_rows(next, reserved, detach, &plan);
 #ifdef BUILD_CUDA_MODULE

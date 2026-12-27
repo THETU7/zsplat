@@ -157,9 +157,17 @@ void RasterForward::run(const GaussianCloud& cloud,
     // Binning needs geometry only. Queue compact color after the counts
     // readback so the CPU can submit the remaining work sooner.
     raster_cuda::bin_and_sort(next);
+    if (storage != Storage::Snapshot) {
+        // Binning is the last consumer. Backward uses conic_opacity.
+        next.conic = {};
+        next.tiles_touched = {};
+        next.point_offsets = {};
+    }
     if (compact) {
-        ZT_CHECK(storage == Storage::Borrow && cloud.sh_degree() == 0,
-                 "invalid compact SH input");
+        ZT_CHECK(
+            storage != Storage::Snapshot && cloud.sh_degree() == 0 &&
+                (storage != Storage::ImageOnly || !compact->pending.defined()),
+            "invalid compact SH input");
         raster_cuda::compact_color(*compact, cloud, next);
     }
     const auto device_options = zt::TensorOptions().device(device);

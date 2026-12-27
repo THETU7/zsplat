@@ -1483,6 +1483,12 @@ TEST(RasterBackward, BorrowedRowsMatchPackedSnapshots) {
                                    training,
                                    actual,
                                    zsplat::RasterForward::Storage::Borrow);
+        EXPECT_FALSE(training.conic.defined());
+        EXPECT_FALSE(training.tiles_touched.defined());
+        EXPECT_FALSE(training.point_offsets.defined());
+        EXPECT_TRUE(snapshot.conic.defined());
+        EXPECT_TRUE(snapshot.tiles_touched.defined());
+        EXPECT_TRUE(snapshot.point_offsets.defined());
         EXPECT_EQ(full.means().GetBlob().use_count(), owners + 1);
         EXPECT_EQ((image - actual).abs().max().item<float>(), 0.F);
         EXPECT_EQ((image - saved).abs().max().item<float>(), 0.F);

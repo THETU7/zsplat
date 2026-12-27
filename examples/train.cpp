@@ -72,9 +72,16 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
     const auto& output_dir = config.output;
     const auto steps = config.steps;
     zsplat::ColmapTrainingHooks hooks;
-    hooks.step = [steps, i = uint64_t{0}](const zsplat::TrainingStep& result,
-                                          int64_t image,
-                                          const zsplat::Trainer&) mutable {
+    hooks.step = [steps, i = uint64_t{0}](
+                     const zsplat::TrainingStep& result,
+                     int64_t image,
+                     const zsplat::Trainer& trainer) mutable {
+        // Refine has already synchronized the trainer stream and retired
+        // its gather buffers. Only the standalone process owns the whole
+        // device pool. Never trigger this global trim from Trainer::step.
+        if (result.memory.row_bytes && trainer.options().compact_sh &&
+            trainer.options().adaptive_mrnf())
+            zt::Tensor::TrimMemoryPool();
         if (i == 0 || i == steps - 1 || result.iteration % 100 == 0 ||
             result.retired || result.exchanged || result.relocated ||
             result.memory.row_bytes || result.igs_target) {

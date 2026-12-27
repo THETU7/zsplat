@@ -46,9 +46,16 @@ int64_t RefineBudget::capacity(int64_t current,
                                int64_t rows,
                                RefineMemory& memory,
                                int64_t added,
-                               int64_t cap) const {
+                               int64_t cap,
+                               bool reserve_near_cap) const {
     memory.temporary_bytes += added * output_bytes;
     if (rows + added <= current) return current;
+    // Avoid interleaving another generation of persistent Adam storage
+    // with raster scratch. Limit speculative growth to one doubling and
+    // a 256 MiB generation, always within the existing refinement budget.
+    if (reserve_near_cap && cap <= 2 * rows && cap - rows <= expansion &&
+        cap <= (256LL << 20) / memory.row_bytes)
+        return cap;
     const auto chunk = std::max<int64_t>(256, current / 4);
     return std::min(
         {cap, rows + expansion, std::max(rows + added, current + chunk)});

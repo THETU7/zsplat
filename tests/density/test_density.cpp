@@ -6,6 +6,20 @@
 #include "zsplat/Ply.h"
 
 namespace zsplat_test {
+TEST(RefineBudgetTest, BoundedReserveRespectsExpansionAndReuse) {
+    zsplat::RefineMemory memory;
+    memory.row_bytes = 494;
+    zsplat::RefineBudget limits{{}, 500000};
+    EXPECT_EQ(limits.capacity(250000, 250000, memory, 1, 500000, true), 500000);
+    EXPECT_EQ(limits.capacity(250000, 250000, memory, 1, 500000, false),
+              312500);
+    EXPECT_EQ(limits.capacity(200000, 200000, memory, 1, 500000, true), 250000);
+    EXPECT_EQ(limits.capacity(300000, 300000, memory, 1, 600000, true), 375000);
+    EXPECT_EQ(limits.capacity(300000, 250000, memory, 1, 500000, true), 300000);
+    limits.expansion = 2000;
+    EXPECT_EQ(limits.capacity(250000, 250000, memory, 1, 500000, true), 252000);
+}
+
 TEST_F(TrainingTest, TopologyReordersMomentsAndAppendsIndependentSeeds) {
     for (int degree : {0, 1}) {
         auto cloud = test_cloud(zt::Device(zt::kCPU), degree);

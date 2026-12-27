@@ -27,9 +27,12 @@ def prediction(run, backend, step, index, row, size):
         png = Path(row["name"]).with_suffix(".png")
         image = Image.open(run / f"eval_step_{step}" / png).convert("RGB")
         w, h = size
-        if image.size != (2 * w + 4, h + 20):
+        # LichtFeld caption_band_height scales with tile height. Older
+        # comparisons used a fixed 20-pixel band.
+        band = image.height - h
+        if image.width != 2 * w + 4 or band not in (20, min(128, max(20, h // 20))):
             raise ValueError("unexpected LichtFeld comparison layout")
-        return image.crop((w + 4, 20, image.width, image.height))
+        return image.crop((w + 4, band, image.width, image.height))
     if backend == "graph":
         path = run / "test" / f"ours_{step}" / "renders"
         return Image.open(path / f"{index:05d}.png").convert("RGB")

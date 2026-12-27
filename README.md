@@ -118,6 +118,10 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 
 自适应 MRNF 训练默认使用 [warp 归约](docs/mrnf-warp/README.md)合并反向合成的密度统计写入。在 Adam 更新后，[融合内核](docs/mrnf-noise/README.md)原地更新统计窗口和最大半径，并按原随机序列扰动位置。[后续优化](docs/training-hotspots/README.md)进一步合并反向统计归约、延迟 SH 更新和 JPEG 归一化，减少评测临时显存。各报告均包含 garden 和 room 各 30000 步的优化前后对照。
 
+[训练显存对照](docs/training-memory/README.md)包含与 LichtFeld Studio 的 30000 步实测。
+紧凑 SH 的自适应 MRNF 在预算允许时提前预留接近上限的容量。
+独立 COLMAP 训练程序还会在增密调整后清理进程显存池，查看器及嵌入式 Trainer 不触发全局清理。
+
 [训练性能基线](docs/lf-baseline/README.md)记录了 zsplat 和 LichtFeld Studio 在相同数据上运行 MRNF 前 3000 步的吞吐率、显存和复测命令。
 
 新建有调度的训练可加 `--seed 0 --benchmark`。例如以下命令在同一条 30000 步轨迹上采集 7000 和 30000 步结果。

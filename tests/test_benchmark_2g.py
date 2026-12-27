@@ -4,10 +4,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from benchmark_2g import matrix, select_trials
 from report_2g import curve, measured, pairs, peak, refine
-from score_2g import split_views
+from score_2g import prediction, split_views
 
 
 class BenchmarkTest(unittest.TestCase):
@@ -15,6 +17,23 @@ class BenchmarkTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_lichtfeld_caption_and_separator(self):
+        folder = self.root / "eval_step_7000"
+        folder.mkdir()
+        for h, band in [(259, 20), (840, 42), (840, 20), (3000, 128)]:
+            with self.subTest(height=h, band=band):
+                grid = Image.new("RGB", (18, h + band))
+                grid.paste("red", (11, band, 18, h + band))
+                grid.save(folder / "view.png")
+                tile = prediction(self.root, "lf", 7000, 0,
+                                  {"name": "view.jpg"}, (7, h))
+                self.assertEqual(tile.size, (7, h))
+                self.assertEqual(tile.tobytes(), bytes([255, 0, 0]) * 7 * h)
+        for size in [(18, 883), (19, 882), (18, 2654)]:
+            Image.new("RGB", size).save(folder / "view.png")
+            with self.assertRaises(ValueError):
+                prediction(self.root, "lf", 7000, 0, {"name": "view.jpg"}, (7, 840))
 
     def test_matrix(self):
         cases = list(matrix(["room", "bicycle"], [500000, 1000000, 3000000, 0],

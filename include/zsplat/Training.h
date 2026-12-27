@@ -222,6 +222,7 @@ public:
                                    const zt::Device& device);
 
 private:
+    friend struct TrainingEvaluation;
     using Parameters = std::array<zt::Tensor, 6>;
     struct RowBuffers {
         Parameters parameters;

@@ -37,7 +37,8 @@ struct RefineBudget {
                      int64_t rows,
                      RefineMemory& memory,
                      int64_t added,
-                     int64_t cap) const;
+                     int64_t cap,
+                     bool reserve_near_cap) const;
 };
 RefineBudget refine_budget(const TrainingOptions&,
                            int degree,
