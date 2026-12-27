@@ -64,8 +64,17 @@ Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
                          initial.rotations().clone(),
                          initial.opacity_logits().clone(),
                          initial.sh_dc().clone(),
-                         initial.sh_rest().clone()};
+                         options_.compact_sh
+                             ? initial.sh_rest().to(zt::kHalf).contiguous()
+                             : initial.sh_rest().clone()};
     for (std::size_t i = 0; i < state_.parameters.size(); ++i) {
+        if (options_.compact_sh && i == kShRest) {
+            state_.first[i] =
+                zt::zeros(state_.parameters[i].sizes(),
+                          initial.means().options().dtype(zt::kBFloat16));
+            state_.second[i] = zt::zeros_like(state_.first[i]);
+            continue;
+        }
         state_.first[i] = zt::zeros_like(state_.parameters[i]);
         state_.second[i] = zt::zeros_like(state_.parameters[i]);
     }
@@ -91,9 +100,10 @@ Trainer::Trainer(TrainingOptions options, int max_sh_degree, State state)
 
 GaussianCloud Trainer::cloud_for(const State& state, int degree) const {
     const auto& p = state.parameters;
-    const auto rest = degree == max_sh_degree_
-                          ? p[kShRest]
-                          : p[kShRest].slice(1, 0, sh_rest_count(degree));
+    auto rest = degree == max_sh_degree_
+                    ? p[kShRest]
+                    : p[kShRest].slice(1, 0, sh_rest_count(degree));
+    if (options_.compact_sh) rest = rest.to(zt::kFloat);
     auto scales = p[kLogScales];
     auto logits = p[kOpacity];
     if (!options_.smoothing_views.empty() && p[kMeans].size(0) > 0) {
@@ -117,11 +127,27 @@ GaussianCloud Trainer::cloud_for(const State& state, int degree) const {
         p[kMeans], scales, p[kRotations], logits, p[kShDc], rest, degree);
 }
 
+void Trainer::flush_sh() const {
+#ifdef BUILD_CUDA_MODULE
+    if (pending_sh_.defined()) {
+        CompactSH compact{state_.parameters[kShRest],
+                          state_.first[kShRest],
+                          state_.second[kShRest],
+                          pending_sh_,
+                          &options_,
+                          state_.iteration};
+        raster_cuda::flush_sh(compact);
+    }
+#endif
+}
+
 GaussianCloud Trainer::cloud() const {
+    flush_sh();
     return cloud_for(state_, max_sh_degree_);
 }
 
 GaussianCloud Trainer::active_cloud() const {
+    flush_sh();
     return cloud_for(state_, state_.active_sh_degree);
 }
 
@@ -176,13 +202,42 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
 
     RenderContext context;
     zt::Tensor image;
-    const auto active = cloud_for(next, next.active_sh_degree);
+    const bool factor_sh =
+        max_sh_degree_ == 3 && next.active_sh_degree > 0 && options_.sh == 0.F;
+    const bool maskable = factor_sh && options_.depth == 0.F &&
+                          options_.smoothing_views.empty() &&
+                          options_.scale_regularization == 0.F &&
+                          options_.rank == 0.F && options_.entropy == 0.F &&
+                          options_.opacity_regularization == 0.F &&
+                          options_.dc == 0.F;
+    const bool direct = options_.compact_sh && maskable && !detach &&
+                        next.active_sh_degree == 3 &&
+                        schedule.rates[kShRest] != 0.F;
+    const bool sparse = direct && options_.sparse_sh && !schedule.refine &&
+                        next.iteration % kReplayInterval != 0;
+    if (!sparse && pending_sh_.defined()) {
+        flush_sh();
+        pending_sh_ = {};
+    }
+    if (sparse && !pending_sh_.defined())
+        pending_sh_ =
+            zt::zeros({next.parameters[kMeans].size(0)},
+                      zt::TensorOptions().device(device).dtype(zt::kByte));
+    CompactSH compact{next.parameters[kShRest],
+                      next.first[kShRest],
+                      next.second[kShRest],
+                      pending_sh_,
+                      &options_,
+                      state_.iteration};
+    // Full compact training supplies SH separately after geometric culling.
+    const auto active = cloud_for(next, direct ? 0 : next.active_sh_degree);
     RasterForward::run(active,
                        camera,
                        options_.render,
                        context,
                        image,
-                       RasterForward::Storage::Borrow);
+                       RasterForward::Storage::Borrow,
+                       direct ? &compact : nullptr);
     TrainingStep result{next.iteration, 0, context.size, 0, 0, 0};
     Exposure exposure;
     if (options_.exposure) {
@@ -231,16 +286,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
 #endif
     // L2 regularization consumes and modifies the full gradient.
     zt::Tensor sh_factors;
-    const bool factor_sh =
-        max_sh_degree_ == 3 && next.active_sh_degree > 0 && options_.sh == 0.F;
-    // Screen-space statistics stay dense. Parameter losses and filtering
-    // need complete gradients before Adam, including culled rows.
-    const bool masked_adam =
-        factor_sh && context.point_list.numel() != 0 && options_.depth == 0.F &&
-        options_.smoothing_views.empty() &&
-        options_.scale_regularization == 0.F && options_.rank == 0.F &&
-        options_.entropy == 0.F && options_.opacity_regularization == 0.F &&
-        options_.dc == 0.F;
+    const bool masked_adam = maskable && context.point_list.numel() != 0;
     const bool refined = collecting && schedule.refine;
     // Snapshots require staged Adam. Otherwise even refinement can use
     // the fused full-SH kernel: commit_rows snapshots each aliased source
@@ -333,7 +379,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                       next.first[kShRest],
                                       next.second[kShRest],
                                       schedule.rates[kShRest],
-                                      next.iteration);
+                                      next.iteration,
+                                      sparse ? &pending_sh_ : nullptr);
     }
     const std::array gradients = {&grads.means,
                                   &grads.log_scales,
@@ -344,6 +391,23 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const auto* radii = masked_adam ? &context.radii : nullptr;
     const auto groups = fused_sh ? kShRest : gradients.size();
     for (std::size_t i = 0; i < groups; ++i) {
+        if (i == kShRest && options_.compact_sh) {
+            // Empty bins bypass DeferredSH. Finish old debt before applying
+            // the current dense zero gradient.
+            if (sparse) flush_sh();
+            detail::compact_adam_cuda(
+                next.parameters[i],
+                next.first[i],
+                next.second[i],
+                factor_sh ? sh_factors : grads.sh_rest,
+                int(sh_rest_count(next.active_sh_degree) * 3),
+                factor_sh,
+                schedule.rates[i],
+                next.iteration,
+                detach,
+                radii);
+            continue;
+        }
         if (i == kShRest && factor_sh) {
             detail::adam_sh_cuda(next.parameters[i],
                                  next.first[i],

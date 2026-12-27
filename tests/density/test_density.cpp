@@ -76,6 +76,9 @@ TEST_F(TrainingTest, ReservedRowsMatchGatherForEveryAdamBuffer) {
                                        cloud.opacity_logits(),
                                        cloud.sh_dc(),
                                        cloud.sh_rest()};
+    original[5][0].fill_(.123F);
+    original[5][1].fill_(-.567F);
+    original[5][2].fill_(1.789F);
     auto params = original, first = original, second = original;
     for (auto& t : first) t = t + 1.F;
     for (auto& t : second) t = t - 2.F;
@@ -98,6 +101,19 @@ TEST_F(TrainingTest, ReservedRowsMatchGatherForEveryAdamBuffer) {
             zsplat::density_cuda::write_density_rows(
                 plan, i, src, dest, moment);
             EXPECT_EQ((dest - expected).abs().max().item<float>(), 0);
+            if (i == 5) {
+                const auto type = moment ? zt::kBFloat16 : zt::kHalf;
+                auto packed =
+                    zt::empty(expected.sizes(), expected.options().dtype(type));
+                zsplat::density_cuda::write_density_rows(
+                    plan, i, src.to(type), packed, moment);
+                EXPECT_EQ(
+                    (packed.to(zt::kFloat) - expected.to(type).to(zt::kFloat))
+                        .abs()
+                        .max()
+                        .item<float>(),
+                    0);
+            }
         };
         check(original[i], params[i], false);
         check(m[i], first[i], true);

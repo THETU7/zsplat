@@ -131,6 +131,13 @@ void TrainingPanel::configure() {
     balanced->setChecked(config_.stop_the_pop_binning.value_or(
         RenderOptions{}.stop_the_pop_binning));
     form->addRow(tr("StopThePop binning"), balanced);
+    auto* sh_mode = new QComboBox(&dialog);
+    sh_mode->addItems(
+        {tr("FP32"), tr("FP16 + BF16 Adam"), tr("FP16 + BF16 Adam, sparse")});
+    sh_mode->setCurrentIndex(config_.sparse_sh    ? 2
+                             : config_.compact_sh ? 1
+                                                  : 0);
+    form->addRow(tr("Higher SH"), sh_mode);
     auto* smooth = new QCheckBox(tr("Smooth using training cameras"), &dialog);
     smooth->setChecked(config_.smooth_3d);
     form->addRow(tr("3D smoothing"), smooth);
@@ -197,6 +204,7 @@ void TrainingPanel::configure() {
     const auto validate = [=] {
         mip->setEnabled(checkpoint->text().trimmed().isEmpty());
         balanced->setEnabled(mip->isEnabled());
+        sh_mode->setEnabled(mip->isEnabled());
         smooth->setEnabled(mip->isEnabled());
         policy->setEnabled(mip->isEnabled());
         losses->setEnabled(mip->isEnabled());
@@ -243,6 +251,8 @@ void TrainingPanel::configure() {
                     benchmark->isEnabled() && benchmark->isChecked();
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
+                config.compact_sh = sh_mode->currentIndex() > 0;
+                config.sparse_sh = sh_mode->currentIndex() == 2;
                 config.smooth_3d = smooth->isChecked();
                 config.losses = losses->text().trimmed().toStdString();
                 config.preset = preset->currentText().toStdString();

@@ -202,6 +202,10 @@ int main(int argc, char** argv) {
                     config.max_gaussians = static_cast<int64_t>(limit);
                 } else if (arg == "--abs-gradient")
                     config.abs_gradient = true;
+                else if (arg == "--compact-sh")
+                    config.compact_sh = true;
+                else if (arg == "--sparse-sh")
+                    config.sparse_sh = true;
                 else if (arg == "--smooth-3d")
                     config.smooth_3d = true;
                 else if (arg == "--stop-the-pop-binning")
@@ -229,7 +233,8 @@ int main(int argc, char** argv) {
                      "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
                      "[--losses preset|name=weight,...] "
                      "[--mip-variance "
-                     "pixels_squared] [--smooth-3d] [--density-policy "
+                     "pixels_squared] [--smooth-3d] [--compact-sh "
+                     "[--sparse-sh]] [--density-policy "
                      "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
                      "[--position-noise|--no-position-noise] [--mcmc-sampling "
                      "error|opacity] [--max-gaussians N] [--refine-mib N] "

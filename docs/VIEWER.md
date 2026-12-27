@@ -173,6 +173,11 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 传入 `{"mip_variance": 0.1}` 设置像素方差，0 恢复原版。
 `viewer.get_state` 返回当前值。每次打开 PLY 时重置为 0，训练进行中禁止手动修改。
 
+新训练窗口的 **Higher SH** 默认使用 FP32。选择 FP16 + BF16 Adam 对应
+`training.start` 的 `compact_sh=true`，选择稀疏模式同时设置 `sparse_sh=true`。
+两项默认均为 false。单独开启稀疏模式会报错。续训时省略这两项，加载后通过
+`training.get_status` 查询断点恢复的值。[压缩模式说明](compact-sh/README.md)列出了适用条件。
+
 新训练可在训练对话框中选择二维方差和三维平滑，或给 `training.start` 传入
 `mip_variance` 和 `smooth_3d`，默认分别为 0 和 false。续训从断点读取两项设置。
 场景加载完成后，`training.get_status` 返回训练实际使用的值，预览自动跟随。

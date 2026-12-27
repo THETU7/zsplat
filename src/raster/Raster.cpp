@@ -147,12 +147,18 @@ void RasterForward::run(const GaussianCloud& cloud,
                         const RenderOptions& options,
                         RenderContext& context,
                         zt::Tensor& out_image,
-                        Storage storage) {
+                        Storage storage,
+                        CompactSH* compact) {
     RenderContext next;
     raster_preprocess(cloud, camera, options, next);
 #ifdef BUILD_CUDA_MODULE
     const auto device = cloud.means().device();
     const zt::CUDAScopedDevice scoped(device);
+    if (compact) {
+        ZT_CHECK(storage == Storage::Borrow && cloud.sh_degree() == 0,
+                 "invalid compact SH input");
+        raster_cuda::compact_color(*compact, cloud, next);
+    }
     raster_cuda::bin_and_sort(next);
     const auto device_options = zt::TensorOptions().device(device);
     const auto float_options = device_options.dtype(zt::kFloat);
@@ -185,6 +191,7 @@ void RasterForward::run(const GaussianCloud& cloud,
 #else
     (void)context;
     (void)out_image;
+    (void)compact;
     (void)storage;
 #endif
 }

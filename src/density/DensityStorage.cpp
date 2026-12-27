@@ -67,12 +67,20 @@ void Trainer::commit_rows(State& next,
     // a time, reusing the same scratch on the trainer stream. Growth and
     // detached snapshots already have separate destination buffers.
     zt::Tensor scratch;
-    if (!replace && plan && plan->index.defined() && rows) {
-        const auto count = std::max(next.parameters[kRotations].numel(),
-                                    next.parameters[kShRest].numel());
-        scratch = zt::empty({count}, next.parameters[kMeans].options());
-    }
     const auto snapshot = [&](const zt::Tensor& source) {
+        if (!scratch.defined() ||
+            scratch.scalar_type() != source.scalar_type() ||
+            scratch.numel() < source.numel()) {
+            scratch = {};
+            const auto count =
+                source.scalar_type() == zt::kFloat
+                    ? std::max(next.parameters[kRotations].numel(),
+                               options_.compact_sh
+                                   ? source.numel()
+                                   : next.parameters[kShRest].numel())
+                    : source.numel();
+            scratch = zt::empty({count}, source.options());
+        }
         auto copy = scratch.narrow(0, 0, source.numel()).view(source.sizes());
         copy.copy_(source);
         return copy;

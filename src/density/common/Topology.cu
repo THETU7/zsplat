@@ -14,6 +14,18 @@ void synchronize_refine(const zt::Device& device) {
 
 // Gather a parameter or Adam buffer directly into its reserved active prefix.
 // Each lane writes one scalar. Scale deltas can be isotropic or per axis.
+// Copy compressed coefficients and moments as raw 16-bit words.
+__global__ void gather_sh(int64_t count,
+                          int width,
+                          const int64_t* index,
+                          const bool* keep,
+                          const uint16_t* source,
+                          uint16_t* dest) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto row = i / width;
+    dest[i] = keep && !keep[row] ? 0 : source[index[row] * width + i % width];
+}
 __global__ void gather_density(int64_t count,
                                int width,
                                const int64_t* index,
@@ -45,6 +57,23 @@ void write_density_rows(const DensityPlan& plan,
     const auto& delta = group == 0 ? plan.offsets : plan.shrink;
     bool adjust = !moment && group < 2 && delta.defined();
     auto count = destination.numel();
+    if (source.element_size() == 2) {
+        ZT_CHECK(
+            group == 5 && source.scalar_type() == destination.scalar_type(),
+            "invalid compact SH gather");
+        gather_sh<<<(count + kBlockSize - 1) / kBlockSize,
+                    kBlockSize,
+                    0,
+                    zt::cuda::GetStream()>>>(
+            count,
+            int(count / plan.index.numel()),
+            plan.index.data_ptr<int64_t>(),
+            moment ? plan.keep.data_ptr<bool>() : nullptr,
+            static_cast<const uint16_t*>(source.data_ptr()),
+            static_cast<uint16_t*>(destination.data_ptr()));
+        ZT_CUDA_GET_LAST_ERROR("write compact SH rows");
+        return;
+    }
     gather_density<<<(count + kBlockSize - 1) / kBlockSize,
                      kBlockSize,
                      0,

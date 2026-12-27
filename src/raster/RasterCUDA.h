@@ -27,6 +27,10 @@ void launch_preprocess(const zt::Tensor& means,
 zt::Tensor smoothing_variance(const zt::Tensor& means,
                               const std::vector<PinholeCamera>& views);
 
+void flush_sh(CompactSH& compact);
+void compact_color(CompactSH& compact,
+                   const GaussianCloud& cloud,
+                   RenderContext& context);
 void bin_and_sort(RenderContext& context);
 void launch_composite(RenderContext& context,
                       zt::Tensor& image,
@@ -52,7 +56,8 @@ void backward_sh_adam(const RenderContext& context,
                       zt::Tensor& first,
                       zt::Tensor& second,
                       float rate,
-                      uint64_t iteration);
+                      uint64_t iteration,
+                      zt::Tensor* pending = nullptr);
 
 }  // namespace raster_cuda
 }  // namespace zsplat

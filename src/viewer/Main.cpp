@@ -77,6 +77,8 @@ QJsonObject training_status(const TrainingTask& task) {
         {"benchmark", progress.benchmark},
         {"held_out", iteration_value(progress.held_out)},
         {"mip_variance", progress.mip_variance},
+        {"compact_sh", progress.compact_sh},
+        {"sparse_sh", progress.sparse_sh},
         {"smooth_3d", progress.smooth_3d},
         {"preset", QString::fromStdString(progress.preset)},
         {"total_steps", iteration_value(progress.total_steps)},
@@ -693,6 +695,15 @@ void ViewerWindow::register_tools(McpServer& server) {
           "boolean",
           "New training: absolute pixel gradients",
           false},
+         {"compact_sh",
+          "boolean",
+          "New training only. FP16 SH and BF16 moments (default false)",
+          false},
+         {"sparse_sh",
+          "boolean",
+          "Defer culled degree-three SH updates. Requires compact_sh (default "
+          "false)",
+          false},
          {"smooth_3d",
           "boolean",
           "New training only. Smooth using training cameras (default false)",
@@ -735,6 +746,8 @@ void ViewerWindow::register_tools(McpServer& server) {
             if (args.contains("position_noise"))
                 config.position_noise = args.value("position_noise").toBool();
             config.abs_gradient = args.value("abs_gradient").toBool();
+            config.compact_sh = args.value("compact_sh").toBool();
+            config.sparse_sh = args.value("sparse_sh").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();
             const auto id =
                 start_training(std::move(config),

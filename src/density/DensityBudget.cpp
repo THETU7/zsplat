@@ -17,6 +17,7 @@ RefineBudget refine_budget(const TrainingOptions& options,
     const auto window =
         uses_maps(options.density_policy) ? options.window_width() : 0;
     memory.row_bytes = 4 * (3 * (14 + 3 * sh_rest_count(degree)) + 3 + window);
+    if (options.compact_sh) memory.row_bytes -= 18 * sh_rest_count(degree);
     // Leave driver headroom. Current storage and any detached Adam
     // outputs are already charged against cudaMemGetInfo.
     memory.available_bytes = std::max<int64_t>(0, free_bytes - (64LL << 20));
@@ -30,7 +31,8 @@ RefineBudget refine_budget(const TrainingOptions& options,
     // gather buffer. The fixed allowance covers widths up to four for
     // degree zero. New rows need only the output side of the plan.
     memory.temporary_bytes =
-        (8LL << 20) + n * (256 + 12 * sh_rest_count(degree));
+        (8LL << 20) +
+        n * (256 + (options.compact_sh ? 6 : 12) * sh_rest_count(degree));
     auto remaining =
         std::max<int64_t>(0, memory.available_bytes - memory.temporary_bytes);
     auto reuse = detach ? 0 : std::min(reserved - n, remaining / output_bytes);

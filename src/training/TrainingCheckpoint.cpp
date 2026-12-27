@@ -9,7 +9,7 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
-#include "zsplat/Training.h"
+#include "TrainingInternal.h"
 
 namespace zsplat {
 namespace {
@@ -28,6 +28,7 @@ constexpr std::array<char, 8> kMagicV11{'Z', 'S', 'T', 'R', 'A', 'I', '1', '1'};
 constexpr std::array<char, 8> kMagicV12{'Z', 'S', 'T', 'R', 'A', 'I', '1', '2'};
 constexpr std::array<char, 8> kMagicV13{'Z', 'S', 'T', 'R', 'A', 'I', '1', '3'};
 constexpr std::array<char, 8> kMagicV14{'Z', 'S', 'T', 'R', 'A', 'I', '1', '4'};
+constexpr std::array<char, 8> kMagicV15{'Z', 'S', 'T', 'R', 'A', 'I', '1', '5'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -89,17 +90,18 @@ void write_tensor(std::ostream& stream, const zt::Tensor& tensor) {
     if (tensor.numel() != 0) {
         const auto host = tensor.cpu().contiguous();
         stream.write(static_cast<const char*>(host.data_ptr()),
-                     host.numel() * static_cast<int64_t>(sizeof(float)));
+                     static_cast<std::streamsize>(host.nbytes()));
     }
 }
 
 zt::Tensor read_tensor(std::istream& stream,
                        zt::IntArrayRef shape,
-                       const zt::Device& device) {
-    auto host = zt::empty(shape, zt::TensorOptions().dtype(zt::kFloat));
+                       const zt::Device& device,
+                       zt::ScalarType dtype = zt::kFloat) {
+    auto host = zt::empty(shape, zt::TensorOptions().dtype(dtype));
     if (host.numel() != 0) {
         stream.read(static_cast<char*>(host.data_ptr()),
-                    host.numel() * static_cast<int64_t>(sizeof(float)));
+                    static_cast<std::streamsize>(host.nbytes()));
         ZT_CHECK(stream.good(), "truncated training checkpoint");
     }
     return host.to(device);
@@ -163,6 +165,11 @@ void Trainer::save_checkpoint(const std::string& path) const {
         magic = kMagicV3;
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
+    }
+    if (options_.compact_sh) {
+        flush_sh();
+        write_value(stream, kMagicV15);
+        write_value(stream, static_cast<uint8_t>(options_.sparse_sh));
     }
     if (!options_.benchmark_ids.empty()) {
         write_value(stream, kMagicV14);
@@ -257,6 +264,14 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     TrainingOptions options;
     std::map<int64_t, Exposure> exposures;
     uint64_t updates = 0;
+    if (magic == kMagicV15) {
+        uint8_t sparse = 0;
+        read_value(stream, sparse);
+        ZT_CHECK(sparse <= 1, "invalid sparse SH mode");
+        options.compact_sh = true;
+        options.sparse_sh = sparse != 0;
+        read_value(stream, magic);
+    }
     if (magic == kMagicV14) {
         uint64_t count = 0;
         read_value(stream, count);
@@ -418,7 +433,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         rows *
         (3 * (14 + 3 * higher) + 3 +
          (uses_maps(options.density_policy) ? options.window_width() : 0));
-    const auto bytes = scalars * static_cast<int64_t>(sizeof(float));
+    const auto bytes = scalars * static_cast<int64_t>(sizeof(float)) -
+                       (options.compact_sh ? rows * 18 * higher : 0);
     ZT_CHECK(file_length - stream.tellg() == bytes,
              "invalid training checkpoint payload length");
 
@@ -428,7 +444,12 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     for (auto* group :
          {&restored.parameters, &restored.first, &restored.second}) {
         for (std::size_t i = 0; i < group->size(); ++i) {
-            (*group)[i] = read_tensor(stream, shapes[i], device);
+            const auto dtype =
+                options.compact_sh && i == kShRest
+                    ? (group == &restored.parameters ? zt::kHalf
+                                                     : zt::kBFloat16)
+                    : zt::kFloat;
+            (*group)[i] = read_tensor(stream, shapes[i], device, dtype);
         }
     }
     restored.gradient_sum = read_tensor(stream, {rows}, device);

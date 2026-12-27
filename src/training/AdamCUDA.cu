@@ -7,7 +7,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "AdamCUDA.h"
-#include "AdamStep.cuh"
+#include "CompactSH.cuh"
 #include "raster/SHBasis.cuh"
 
 namespace zsplat::detail {
@@ -118,6 +118,35 @@ __global__ void update_sh(Buffers src,
     }
 }
 
+// Partial bands, detached snapshots and optional dense losses.
+__global__ void compact_update(cuda_detail::CompactBuffers buffers,
+                               const float* gradient,
+                               int64_t count,
+                               int width,
+                               int active,
+                               bool factored,
+                               cuda_detail::AdamStep step,
+                               uint64_t iteration,
+                               const int* radii) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const auto row = i / active;
+    const int col = int(i % active);
+    const auto offset = row * width + col;
+    float grad = 0;
+    if (!radii || radii[row]) {
+        if (factored) {
+            auto f = gradient + 6 * row;
+            float basis[16];
+            cuda_detail::sh_basis(f[3], f[4], f[5], basis);
+            grad = __fmul_rn(basis[1 + col / 3], f[col % 3]);
+        } else
+            grad = gradient[i];
+    }
+    buffers.update(
+        offset, __half2float(buffers.sh[offset]), grad, &step, iteration);
+}
+
 void adam_impl(zt::Tensor& parameter,
                zt::Tensor& first,
                zt::Tensor& second,
@@ -192,6 +221,42 @@ void adam_impl(zt::Tensor& parameter,
     }
 }
 }  // namespace
+
+void compact_adam_cuda(zt::Tensor& parameter,
+                       zt::Tensor& first,
+                       zt::Tensor& second,
+                       const zt::Tensor& gradient,
+                       int active,
+                       bool factored,
+                       float rate,
+                       uint64_t iteration,
+                       bool stage,
+                       const zt::Tensor* radii) {
+    if (!rate || !active || !parameter.numel()) return;
+    const zt::CUDAScopedDevice guard(parameter.device());
+    const auto rows = parameter.size(0);
+    ZT_CHECK(gradient.is_contiguous() &&
+                 gradient.numel() == rows * (factored ? 6 : active) &&
+                 active <= parameter.size(1) * 3,
+             "invalid compact gradient");
+    if (stage) {
+        parameter = parameter.clone();
+        first = first.clone();
+        second = second.clone();
+    }
+    const auto n = rows * active;
+    compact_update<<<(n + 255) / 256, 256, 0, zt::cuda::GetStream()>>>(
+        cuda_detail::compact_buffers(parameter, first, second),
+        gradient.data_ptr<float>(),
+        n,
+        int(parameter.size(1) * 3),
+        active,
+        factored,
+        cuda_detail::adam_step(rate, iteration),
+        iteration,
+        radii ? radii->data_ptr<int>() : nullptr);
+    ZT_CUDA_GET_LAST_ERROR("compact SH Adam");
+}
 
 void adam_cuda(zt::Tensor& parameter,
                zt::Tensor& first,

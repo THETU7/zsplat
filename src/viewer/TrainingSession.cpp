@@ -102,6 +102,8 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                                            : settings.densify_until;
                 progress_.refine_until = settings.densify_until;
                 progress_.degree = trainer.active_sh_degree();
+                progress_.compact_sh = settings.compact_sh;
+                progress_.sparse_sh = settings.sparse_sh;
                 progress_.smooth_3d =
                     !trainer.options().smoothing_views.empty();
                 progress_.phase = TrainingPhase::Running;

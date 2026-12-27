@@ -39,6 +39,7 @@ struct ColmapTrainingConfig {
     bool benchmark = false;
     int64_t seed = 0;
     float mip_variance = 0;
+    bool compact_sh = false, sparse_sh = false;
     bool smooth_3d = false;
     std::string density_policy{};
     std::string preset = "legacy";
@@ -97,8 +98,8 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
     if (c.refine_mib < 0 || c.refine_mib > 2147483647)
         throw std::invalid_argument("invalid refine_mib");
     if (!c.checkpoint.empty() &&
-        (c.seed || !c.losses.empty() || c.position_noise ||
-         !c.mcmc_sampling.empty() || c.max_gaussians ||
+        (c.compact_sh || c.sparse_sh || c.seed || !c.losses.empty() ||
+         c.position_noise || !c.mcmc_sampling.empty() || c.max_gaussians ||
          !c.density_policy.empty() || c.abs_gradient || c.total_steps ||
          c.preset != "legacy"))
         throw std::invalid_argument("resume restores training plan");
@@ -108,6 +109,10 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                              extent,
                              c.total_steps,
                              c.max_gaussians.value_or(0));
+    if (c.sparse_sh && !c.compact_sh)
+        throw std::invalid_argument("sparse SH requires compact SH");
+    o.compact_sh = c.compact_sh;
+    o.sparse_sh = c.sparse_sh;
     o.seed = static_cast<uint64_t>(c.seed);
     if (o.total_steps && c.steps > o.total_steps)
         throw std::invalid_argument("steps exceed training plan");

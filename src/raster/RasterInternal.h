@@ -4,6 +4,15 @@
 
 namespace zsplat {
 
+struct TrainingOptions;
+// Degree-three training only. The accompanying cloud supplies geometry and DC.
+struct CompactSH {
+    zt::Tensor parameter, first, second, pending;
+    const TrainingOptions* options;
+    uint64_t iteration;
+};
+constexpr uint64_t kReplayInterval = 8;
+
 // Borrowed inputs must remain unchanged until backward has been enqueued
 // on the same stream. Never expose a borrowed context to a caller.
 struct RasterForward {
@@ -14,7 +23,8 @@ struct RasterForward {
                     const RenderOptions& options,
                     RenderContext& context,
                     zt::Tensor& image,
-                    Storage storage);
+                    Storage storage,
+                    CompactSH* compact = nullptr);
 };
 
 struct RasterBackward {

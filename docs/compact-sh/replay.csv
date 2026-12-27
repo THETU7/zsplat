@@ -1,0 +1,13 @@
+scene,mode,order,steps_s,steps,refines
+garden,p1,1,77.59,1000,6
+garden,compact,2,77.0382,1000,6
+garden,p2,3,72.9964,1000,6
+garden,p2,4,76.3068,1000,6
+garden,compact,5,77.8151,1000,6
+garden,p1,6,71.1607,1000,6
+room,p1,1,135.291,1000,6
+room,compact,2,143.028,1000,6
+room,p2,3,151.843,1000,6
+room,p2,4,150.967,1000,6
+room,compact,5,142.987,1000,6
+room,p1,6,137.586,1000,6

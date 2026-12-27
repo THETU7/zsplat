@@ -18,7 +18,8 @@
 #include "CudaUtils.cuh"
 #include "RasterCUDA.h"
 #include "SHBasis.cuh"
-#include "training/AdamStep.cuh"
+#include "training/CompactSH.cuh"
+#include "training/TrainingInternal.h"
 #include "WarpGradients.cuh"
 
 #include <cub/device/device_select.cuh>
@@ -1358,6 +1359,82 @@ __global__ void preprocess_backward(int count,
 // direction derivatives in coefficient order. The full block streams
 // parameters and moments in storage order, including invisible rows.
 constexpr int kRows = 64;
+struct Replay {
+    uint8_t* pending;
+    uint64_t iteration;
+    cuda_detail::AdamStep previous[kReplayInterval];
+};
+
+Replay history(CompactSH& compact) {
+    Replay replay{};
+    if (!compact.pending.defined()) return replay;
+    replay.pending = compact.pending.data_ptr<uint8_t>();
+    replay.iteration = compact.iteration;
+    for (uint64_t age = 0; age < kReplayInterval && age < compact.iteration;
+         ++age) {
+        auto it = compact.iteration - age;
+        auto rate = training_schedule(*compact.options, it, 3).rates[kShRest];
+        replay.previous[age] = cuda_detail::adam_step(rate, it);
+    }
+    return replay;
+}
+
+// Replay before evaluating color. An explicit flush also includes hidden
+// rows, so a topology change never reassigns pending work to a child.
+template<bool Flush>
+__global__ void color_kernel(int count,
+                             CameraArgs cam,
+                             const float* means,
+                             const float* dc,
+                             const int* radii,
+                             float* rgb,
+                             bool* clamped,
+                             cuda_detail::CompactBuffers buffers,
+                             Replay replay) {
+    __shared__ float values[kRows * 45];
+    __shared__ int ages[kRows];
+    const int lane = threadIdx.x;
+    const int64_t start = blockIdx.x * kRows;
+    const int rows = min(kRows, count - int(start));
+    if (lane < rows) {
+        const auto idx = start + lane;
+        ages[lane] = !Flush && !radii[idx]
+                         ? -1
+                         : (replay.pending ? replay.pending[idx] : 0);
+    }
+    __syncthreads();
+    for (int j = lane; j < rows * 45; j += blockDim.x) {
+        const int age = ages[j / 45];
+        if (age < 0 || (Flush && !age)) continue;
+        const auto i = start * 45 + j;
+        float value = __half2float(buffers.sh[i]);
+        if (age)
+            value = buffers.update(
+                i, value, 0.F, replay.previous, replay.iteration, age - 1);
+        if constexpr (!Flush) values[j] = value;
+    }
+    __syncthreads();
+    if (lane >= rows || ages[lane] < 0) return;
+    const int64_t idx = start + lane;
+    if (ages[lane]) replay.pending[idx] = 0;
+    if constexpr (!Flush) {
+        auto p = means + idx * 3;
+        float3 dir;
+        view_direction(cam, p[0], p[1], p[2], dir);
+        float basis[16];
+        sh_basis(dir.x, dir.y, dir.z, basis);
+        for (int c = 0; c < 3; ++c) {
+            float color = basis[0] * dc[idx * 3 + c];
+            for (int k = 1; k < 16; ++k)
+                color += basis[k] * values[lane * 45 + 3 * (k - 1) + c];
+            color += .5F;
+            clamped[idx * 3 + c] = color < 0;
+            rgb[idx * 3 + c] = color < 0 ? 0 : color;
+        }
+    }
+}
+
+template<bool Compact>
 __global__ void fused_sh(int count,
                          CameraArgs cam,
                          const float* means,
@@ -1368,15 +1445,23 @@ __global__ void fused_sh(int count,
                          float* sh,
                          float* first,
                          float* second,
-                         cuda_detail::AdamStep step) {
+                         cuda_detail::AdamStep step,
+                         cuda_detail::CompactBuffers buffers,
+                         uint64_t iteration,
+                         uint8_t* pending) {
     // Preserve the old coefficients for both the dot products and Adam.
     __shared__ float old[kRows * 45];
     __shared__ float tile[kRows][18];
     const int lane = threadIdx.x;
     const int64_t start = blockIdx.x * kRows;
     const int rows = min(kRows, count - int(start));
-    for (int j = lane; j < rows * 45; j += blockDim.x)
-        old[j] = sh[start * 45 + j];
+    for (int j = lane; j < rows * 45; j += blockDim.x) {
+        if constexpr (Compact) {
+            if (!pending || radii[start + j / 45])
+                old[j] = __half2float(buffers.sh[start * 45 + j]);
+        } else
+            old[j] = sh[start * 45 + j];
+    }
     __syncthreads();
     if (lane < rows) {
         const int64_t idx = start + lane;
@@ -1399,6 +1484,7 @@ __global__ void fused_sh(int count,
             means_grad[3 * idx + 1] += grad.y;
             means_grad[3 * idx + 2] += grad.z;
         } else {
+            if (pending) ++pending[idx];
             // Match the factored Adam path, including signed zero products.
             float basis[16];
             sh_basis(0.F, 0.F, 0.F, basis);
@@ -1410,8 +1496,13 @@ __global__ void fused_sh(int count,
     __syncthreads();
     for (int j = lane; j < rows * 45; j += blockDim.x) {
         const auto i = start * 45 + j;
+        if (Compact && pending && !radii[start + j / 45]) continue;
         const auto* row = tile[j / 45];
         float grad = __fmul_rn(row[3 + (j % 45) / 3], row[j % 3]);
+        if constexpr (Compact) {
+            buffers.update(i, old[j], grad, &step, iteration);
+            continue;
+        }
         float m = first[i], v = second[i];
         sh[i] = cuda_detail::adam_update(old[j], m, v, grad, step);
         first[i] = m;
@@ -1859,6 +1950,49 @@ void launch_backward(const RenderContext& context,
     ZT_CUDA_GET_LAST_ERROR("zsplat preprocess_backward kernel launch");
 }
 
+void flush_sh(CompactSH& compact) {
+    const int count = int(compact.parameter.size(0));
+    if (!count || !compact.pending.defined()) return;
+    const zt::CUDAScopedDevice guard(compact.parameter.device());
+    color_kernel<true>
+        <<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+            count,
+            CameraArgs{},
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            cuda_detail::compact_buffers(
+                compact.parameter, compact.first, compact.second),
+            history(compact));
+    ZT_CUDA_GET_LAST_ERROR("flush sparse SH");
+}
+
+void compact_color(CompactSH& compact,
+                   const GaussianCloud& cloud,
+                   RenderContext& context) {
+    context.sh_degree = 3;
+    const int count = int(context.size);
+    if (!count) return;
+    ZT_CHECK(compact.parameter.numel() == context.size * 45 &&
+                 cloud.means().is_contiguous() && cloud.sh_dc().is_contiguous(),
+             "invalid compact color layout");
+    color_kernel<false>
+        <<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+            count,
+            camera_args(context),
+            cloud.means().data_ptr<float>(),
+            cloud.sh_dc().data_ptr<float>(),
+            context.radii.data_ptr<int>(),
+            context.rgb.data_ptr<float>(),
+            context.clamped.data_ptr<bool>(),
+            cuda_detail::compact_buffers(
+                compact.parameter, compact.first, compact.second),
+            history(compact));
+    ZT_CUDA_GET_LAST_ERROR("compact SH color");
+}
+
 void backward_sh_adam(const RenderContext& context,
                       const zt::Tensor& means,
                       RenderGradients& grads,
@@ -1866,7 +2000,8 @@ void backward_sh_adam(const RenderContext& context,
                       zt::Tensor& first,
                       zt::Tensor& second,
                       float rate,
-                      uint64_t iteration) {
+                      uint64_t iteration,
+                      zt::Tensor* pending) {
     const zt::CUDAScopedDevice guard(means.device());
     ZT_CHECK(context.sh_degree == 3 && context.size > 0 && sh.is_contiguous() &&
                  first.is_contiguous() && second.is_contiguous() &&
@@ -1874,7 +2009,9 @@ void backward_sh_adam(const RenderContext& context,
                  first.sizes() == sh.sizes() && second.sizes() == sh.sizes(),
              "invalid full SH Adam layout");
     const int count = static_cast<int>(context.size);
-    fused_sh<<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+    const bool compact = sh.scalar_type() == zt::kHalf;
+    auto kernel = compact ? fused_sh<true> : fused_sh<false>;
+    kernel<<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
         count,
         camera_args(context),
         means.data_ptr<float>(),
@@ -1882,10 +2019,14 @@ void backward_sh_adam(const RenderContext& context,
         context.clamped.data_ptr<bool>(),
         grads.sh_dc.data_ptr<float>(),
         grads.means.data_ptr<float>(),
-        sh.data_ptr<float>(),
-        first.data_ptr<float>(),
-        second.data_ptr<float>(),
-        cuda_detail::adam_step(rate, iteration));
+        compact ? nullptr : sh.data_ptr<float>(),
+        compact ? nullptr : first.data_ptr<float>(),
+        compact ? nullptr : second.data_ptr<float>(),
+        cuda_detail::adam_step(rate, iteration),
+        compact ? cuda_detail::compact_buffers(sh, first, second)
+                : cuda_detail::CompactBuffers{},
+        iteration,
+        pending ? pending->data_ptr<uint8_t>() : nullptr);
     ZT_CUDA_GET_LAST_ERROR("fused SH backward Adam");
 }
 

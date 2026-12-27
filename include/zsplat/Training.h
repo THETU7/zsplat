@@ -88,6 +88,10 @@ struct TrainingOptions : LossWeights {
     float rotations_lr = 0.001F;
     float opacity_lr = 0.05F;
     float sh_dc_lr = 0.0025F;
+    // FP16 higher SH with BF16 moments. Sparse replay additionally
+    // defers zero-gradient updates for culled full-degree rows.
+    bool compact_sh = false;
+    bool sparse_sh = false;
     float sh_rest_lr = 0.000125F;
     float dssim_weight = 0.2F;
 
@@ -179,7 +183,8 @@ public:
     // read-only. Holding a snapshot across step() forces a fresh set of
     // buffers so the snapshot remains valid. cloud() retains all coefficients
     // for PLY export. With smoothing, scale and opacity are freshly allocated,
-    // fused values.
+    // fused values. Compact SH snapshots materialize higher coefficients
+    // as fresh float32 tensors after applying any deferred Adam steps.
     GaussianCloud cloud() const;
     GaussianCloud active_cloud() const;
     const TrainingOptions& options() const { return options_; }
@@ -238,6 +243,8 @@ private:
         int active_sh_degree = 0;
     };
 
+    void flush_sh() const;
+    zt::Tensor pending_sh_;
     Trainer(TrainingOptions options, int max_sh_degree, State state);
     GaussianCloud cloud_for(const State& state, int degree) const;
     void update_density(State& next,

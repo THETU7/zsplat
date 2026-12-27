@@ -23,6 +23,8 @@ bool scheduled(uint64_t iteration, uint64_t interval) {
 }  // namespace
 
 void detail::validate_options(const TrainingOptions& options) {
+    ZT_CHECK(!options.sparse_sh || options.compact_sh,
+             "sparse SH requires compact SH");
     ZT_CHECK(options.training_views <= 2147483647 &&
                  options.preset <= TrainingPreset::Igs &&
                  options.init_scale > 0 && std::isfinite(options.init_scale) &&

@@ -110,6 +110,10 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 普通步和增密步都直接更新参数和动量。增密重排行时[复用一块临时缓冲区](docs/refine-adam/README.md)，
 保护被多次读取的父行。持有快照时仍分离输出。断点保存完整球谐及两组动量。
 
+新建训练可选 `--compact-sh`，高阶 SH 使用 FP16，两组 Adam 动量各用 BF16。
+加上 `--sparse-sh` 可在三阶融合路径延迟不可见行的更新。默认仍为 FP32。
+续训从断点恢复两项设置。用法、精度取舍和 30000 步结果见[高阶 SH 对照](docs/compact-sh/README.md)。
+
 ### 多视角评测
 
 自适应 MRNF 训练默认使用 [warp 归约](docs/mrnf-warp/README.md)合并反向合成的密度统计写入。该报告包含 garden 和 room 各 30000 步的优化前后对照。

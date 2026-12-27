@@ -6,8 +6,41 @@
 #include "training/ColmapTraining.h"
 #include "training/TrainingLoss.h"
 #include "TrainingTest.h"
+#include "zsplat/Ply.h"
 
 namespace zsplat_test {
+TEST_F(TrainingTest, CompactSHCheckpointAndPlyKeepFloatPublicContract) {
+    const zt::Device cpu(zt::kCPU);
+    auto initial = test_cloud(cpu, 3);
+    auto rest = initial.sh_rest();
+    rest.fill_(.12345F);
+    zsplat::ColmapTrainingConfig config;
+    config.sparse_sh = true;
+    EXPECT_THROW(zsplat::resolve_training(config, 1), std::invalid_argument);
+    config.compact_sh = true;
+    auto o = zsplat::resolve_training(config, 1);
+    config.checkpoint = path_;
+    EXPECT_THROW(zsplat::resolve_training(config, 1), std::invalid_argument);
+    zsplat::Trainer(initial).save_checkpoint(path_.string());
+    const auto bytes = std::filesystem::file_size(path_);
+    zsplat::Trainer trainer(initial, o);
+    trainer.save_checkpoint(path_.string());
+    EXPECT_EQ(bytes + 9 - 3 * 45 * 6, std::filesystem::file_size(path_));
+    auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_TRUE(restored.options().compact_sh);
+    EXPECT_TRUE(restored.options().sparse_sh);
+    EXPECT_EQ(restored.active_cloud().sh_rest().numel(), 0);
+    auto cloud = restored.cloud();
+    EXPECT_EQ(cloud.sh_rest().scalar_type(), zt::kFloat);
+    EXPECT_LT((cloud.sh_rest() - rest).abs().max().item<float>(), .0001F);
+    std::filesystem::resize_file(path_, std::filesystem::file_size(path_) - 1);
+    EXPECT_THROW(zsplat::Trainer::load_checkpoint(path_.string(), cpu),
+                 std::runtime_error);
+    zsplat::save_gaussian_ply(path_.string(), cloud);
+    auto ply = zsplat::load_gaussian_ply(path_.string());
+    EXPECT_EQ((cloud.sh_rest() - ply.sh_rest()).abs().max().item<float>(), 0);
+}
+
 TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
     const zt::Device cpu(zt::kCPU);
     zsplat::TrainingOptions options;
@@ -465,6 +498,117 @@ TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
 }
 
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeIntrinsics intrinsics{20, 16, 21, 20, 10, 8};
+    const zsplat::PinholeCamera visible(intrinsics, {});
+    zsplat::CameraPose shifted;
+    shifted.translation[0] = -2.F;
+    const zsplat::PinholeCamera partial(intrinsics, shifted);
+    shifted.translation[2] = -5.F;
+    const zsplat::PinholeCamera hidden(intrinsics, shifted);
+    auto target = zt::full({3, 16, 20}, .9F, zt::TensorOptions().device(cuda));
+    auto cloud = test_cloud(cuda, 3);
+    zsplat::TrainingOptions o;
+    o.sh_interval = o.densify_interval = 0;
+    o.means_lr = o.log_scales_lr = o.opacity_lr = o.rotations_lr = o.sh_dc_lr =
+        0;
+    o.dssim_weight = 0;
+    o.compact_sh = true;
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    render(cloud, partial, o.render, context, image);
+    ASSERT_EQ(context.radii[0].item<int>(), 0);
+    ASSERT_GT(context.radii[1].item<int>(), 0);
+    ASSERT_GT(context.point_list.numel(), 0);
+    zsplat::Trainer dense(cloud, o);
+    o.sparse_sh = true;
+    zsplat::Trainer sparse(cloud, o);
+    dense.step(visible, target);
+    sparse.step(visible, target);
+    const auto before = sparse.cloud().sh_rest()[0].clone();
+    ASSERT_GT(before.abs().max().item<float>(), 0);
+    for (int i = 2; i <= 20; ++i) {
+        const auto& camera =
+            i == 14 ? hidden : (i == 6 || i == 20 ? visible : partial);
+        auto a = dense.step(camera, target);
+        auto b = sparse.step(camera, target);
+        EXPECT_NEAR(a.loss, b.loss, 1e-6);
+        if (i == 4) {
+            sparse.save_checkpoint(path_.string());
+            sparse = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+            EXPECT_GT((sparse.cloud().sh_rest()[0] - before)
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      0);
+        }
+        if (i == 6 || i == 14 || i == 20)
+            EXPECT_EQ((dense.cloud().sh_rest() - sparse.cloud().sh_rest())
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      0);
+    }
+}
+
+TEST_F(TrainingTest, CompactSHRegularizationAndFrozenRate) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
+    auto cloud = test_cloud(cuda, 2);
+    auto rest = cloud.sh_rest();
+    rest.fill_(.25F);
+    zsplat::TrainingOptions o;
+    o.sh_interval = 0;
+    o.compact_sh = o.sparse_sh = true;
+    o.sh = .1F;
+    zsplat::Trainer train(cloud, o);
+    EXPECT_GT(train.step(camera, target).losses.sh, 0);
+    EXPECT_GT((train.cloud().sh_rest() - rest).abs().max().item<float>(), 0);
+    o.sh_rest_lr = 0;
+    zsplat::Trainer frozen(cloud, o);
+    frozen.step(camera, target);
+    EXPECT_EQ((frozen.cloud().sh_rest() - rest).abs().max().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, CompactSHBandsSnapshotsAndRefine) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    auto target = zt::full({3, 16, 20}, .9F, zt::TensorOptions().device(cuda));
+    zsplat::TrainingOptions o;
+    o.compact_sh = o.sparse_sh = true;
+    o.sh_interval = 1;
+    o.densify_interval = o.densify_from = 5;
+    o.densify_until = 11;
+    o.densify_grad_threshold = 0;
+    o.clone_scale_fraction = .2F;
+    o.dssim_weight = 0;
+    zsplat::Trainer trainer(test_cloud(cuda, 3), o);
+    trainer.step(camera, target);
+    auto rest = trainer.cloud().sh_rest();
+    EXPECT_GT(rest.abs().max().item<float>(), 0);
+    EXPECT_EQ(rest.slice(1, 3, 15).abs().max().item<float>(), 0);
+    {
+        const auto snapshot = trainer.cloud();
+        trainer.step(camera, target);
+        EXPECT_EQ((snapshot.sh_rest() - rest).abs().max().item<float>(), 0);
+        EXPECT_GT((trainer.cloud().sh_rest() - rest).abs().max().item<float>(),
+                  0);
+    }
+    for (int i = 3; i <= 10; ++i) {
+        const auto step = trainer.step(camera, target);
+        if (i == 5) {
+            EXPECT_EQ(step.gaussians, 4);
+            EXPECT_EQ(step.memory.row_bytes, 4 * (3 * 14 + 3) + 270);
+            trainer.save_checkpoint(path_.string());
+            trainer = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        }
+        EXPECT_TRUE(std::isfinite(step.loss));
+    }
+    EXPECT_GT(trainer.cloud().sh_rest().abs().max().item<float>(), 0);
+}
+
 TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
