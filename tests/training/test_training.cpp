@@ -543,7 +543,7 @@ TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
                           .item<float>(),
                       0);
         }
-        if (i == 6 || i == 14 || i == 20)
+        if (i == 6 || i == 8 || i == 14 || i == 16 || i == 20)
             EXPECT_EQ((dense.cloud().sh_rest() - sparse.cloud().sh_rest())
                           .abs()
                           .max()

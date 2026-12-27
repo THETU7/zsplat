@@ -154,19 +154,27 @@ void RasterForward::run(const GaussianCloud& cloud,
 #ifdef BUILD_CUDA_MODULE
     const auto device = cloud.means().device();
     const zt::CUDAScopedDevice scoped(device);
+    // Binning needs geometry only. Queue compact color after the counts
+    // readback so the CPU can submit the remaining work sooner.
+    raster_cuda::bin_and_sort(next);
     if (compact) {
         ZT_CHECK(storage == Storage::Borrow && cloud.sh_degree() == 0,
                  "invalid compact SH input");
         raster_cuda::compact_color(*compact, cloud, next);
     }
-    raster_cuda::bin_and_sort(next);
     const auto device_options = zt::TensorOptions().device(device);
     const auto float_options = device_options.dtype(zt::kFloat);
     const int64_t height = next.camera.height;
     const int64_t width = next.camera.width;
+    zt::Tensor image = zt::empty({3, height, width}, float_options);
+    if (storage == Storage::ImageOnly) {
+        raster_cuda::launch_composite(next, image, next.warp_coverage_);
+        context = {};
+        out_image = std::move(image);
+        return;
+    }
     next.final_T = zt::empty({height, width}, float_options);
     next.n_contrib = zt::empty({height, width}, device_options.dtype(zt::kInt));
-    zt::Tensor image = zt::empty({3, height, width}, float_options);
     const auto retain = [storage](const zt::Tensor& input) {
         return storage == Storage::Snapshot ? input.clone()
                                             : input.contiguous();

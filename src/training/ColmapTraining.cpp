@@ -14,7 +14,9 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "JpegDecoder.h"
+#include "raster/RasterInternal.h"
 #include "TrainingInternal.h"
+#include "TrainingLoss.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Init.h"
 #include "zsplat/Ply.h"
@@ -37,7 +39,12 @@ zt::Tensor render_view(const GaussianCloud& cloud,
                        const RenderOptions& options = {}) {
     RenderContext context;
     zt::Tensor image;
-    render(cloud, camera, options, context, image);
+    RasterForward::run(cloud,
+                       camera,
+                       options,
+                       context,
+                       image,
+                       RasterForward::Storage::ImageOnly);
     return image;
 }
 
@@ -149,10 +156,9 @@ struct Benchmark {
             auto target = decoder.load((c.images / v.name).string(),
                                        v.camera.intrinsics());
             auto image = render_at(i).clamp(zt::Scalar(0.F), zt::Scalar(1.F));
-            zt::Tensor grad;
             float ssim =
                 1.F -
-                2.F * photometric_loss(image, target, 1.F, grad).item<float>();
+                2.F * detail::evaluation_dssim(image, target).item<float>();
             auto scores = score(image, target, v.id);
             metrics << step << ',' << v.id << ',' << scores.psnr << ',' << ssim
                     << ',' << scores.edge_mse << '\n';

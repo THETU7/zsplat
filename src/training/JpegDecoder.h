@@ -34,6 +34,10 @@ inline void check_jpeg(nvjpegStatus_t status, const std::string& context) {
              static_cast<int>(status));
 }
 
+// Convert nvJPEG planar bytes directly into the training target on the
+// caller stream. The slot can be reused after this kernel completes.
+zt::Tensor jpeg_target(const zt::Tensor& pixels);
+
 class JpegDecoder {
 public:
     JpegDecoder(JpegCache& cache, const zt::Device& device, bool prefetch)
@@ -90,7 +94,7 @@ public:
             const auto status = cudaStreamSynchronize(stream_);
             if (status == cudaSuccess) {
                 pending_.reset();
-                auto target = slot.pixels.to(zt::kFloat) / 255.F;
+                auto target = jpeg_target(slot.pixels);
                 ZT_CUDA_CHECK(cudaEventRecord(slot.free, current));
                 index_ ^= 1U;
                 return target;
@@ -106,7 +110,7 @@ public:
                  "could not decode {}: {}",
                  path,
                  cudaGetErrorString(status));
-        return pixels.to(zt::kFloat) / 255.F;
+        return jpeg_target(pixels);
     }
 
 private:

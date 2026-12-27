@@ -54,12 +54,10 @@ zt::Tensor blur(const zt::Tensor& image) {
     return blur_axis(blur_axis(image, 2), 1);
 }
 
-}  // namespace
-
-zt::Tensor photometric_loss(const zt::Tensor& prediction,
+zt::Tensor photometric_impl(const zt::Tensor& prediction,
                             const zt::Tensor& target,
                             float dssim_weight,
-                            zt::Tensor& image_gradient,
+                            zt::Tensor* image_gradient,
                             zt::Tensor* contrast_error) {
     ZT_CHECK(prediction.defined() && target.defined() &&
                  prediction.scalar_type() == zt::kFloat &&
@@ -86,9 +84,31 @@ zt::Tensor photometric_loss(const zt::Tensor& prediction,
                                         gaussian_window().data());
     }
 #endif
-    return detail::photometric_tensor(
-        prediction, target, dssim_weight, image_gradient, contrast_error);
+    zt::Tensor unused;
+    return detail::photometric_tensor(prediction,
+                                      target,
+                                      dssim_weight,
+                                      image_gradient ? *image_gradient : unused,
+                                      contrast_error);
 }
+
+}  // namespace
+
+zt::Tensor photometric_loss(const zt::Tensor& prediction,
+                            const zt::Tensor& target,
+                            float dssim_weight,
+                            zt::Tensor& image_gradient,
+                            zt::Tensor* contrast_error) {
+    return photometric_impl(
+        prediction, target, dssim_weight, &image_gradient, contrast_error);
+}
+
+#ifdef BUILD_CUDA_MODULE
+zt::Tensor detail::evaluation_dssim(const zt::Tensor& image,
+                                    const zt::Tensor& target) {
+    return photometric_impl(image, target, 1.F, nullptr, nullptr);
+}
+#endif
 
 zt::Tensor detail::photometric_tensor(const zt::Tensor& prediction,
                                       const zt::Tensor& target,

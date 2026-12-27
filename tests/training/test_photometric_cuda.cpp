@@ -20,6 +20,9 @@ void check_loss(const zt::Tensor& x,
         x, y, weight, reference, with_contrast ? &reference_map : nullptr);
     auto actual = zsplat::photometric_loss(
         x, y, weight, grad, with_contrast ? &map : nullptr);
+    if (weight == 1.F)
+        EXPECT_EQ(zsplat::detail::evaluation_dssim(x, y).item<float>(),
+                  actual.item<float>());
     EXPECT_TRUE(actual.sizes() == expected.sizes());
     EXPECT_TRUE(actual.device() == x.device());
     EXPECT_TRUE(grad.sizes() == x.sizes());

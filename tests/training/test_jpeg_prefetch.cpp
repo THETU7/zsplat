@@ -10,6 +10,17 @@
 namespace {
 using zsplat::detail::JpegDecoder;
 
+TEST(JpegPrefetch, NormalizationMatchesByteConversionExactly) {
+    auto bytes = zt::empty({3, 1, 257}, zt::TensorOptions().dtype(zt::kByte));
+    for (int i = 0; i < bytes.numel(); ++i)
+        bytes.data_ptr<uint8_t>()[i] = static_cast<uint8_t>(i);
+    auto pixels = bytes.to(zt::Device(zt::kCUDA));
+    auto expected = pixels.to(zt::kFloat) / 255.F;
+    auto actual = zsplat::detail::jpeg_target(pixels);
+    EXPECT_EQ((expected - actual).abs().max().item<float>(), 0);
+    EXPECT_ANY_THROW(zsplat::detail::jpeg_target(expected));
+}
+
 TEST(JpegPrefetch, ValidatesOverride) {
     using zsplat::detail::jpeg_prefetch_enabled;
     EXPECT_TRUE(jpeg_prefetch_enabled(nullptr));

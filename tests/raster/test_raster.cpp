@@ -1465,6 +1465,17 @@ TEST(RasterBackward, BorrowedRowsMatchPackedSnapshots) {
         zt::Tensor saved;
         zsplat::render(cloud(rest.clone()), camera, options, reference, image);
         zsplat::render(cloud(rest), camera, options, snapshot, saved);
+        zsplat::RenderContext inference;
+        zt::Tensor preview;
+        zsplat::RasterForward::run(cloud(rest),
+                                   camera,
+                                   options,
+                                   inference,
+                                   preview,
+                                   zsplat::RasterForward::Storage::ImageOnly);
+        EXPECT_EQ((preview - image).abs().max().item<float>(), 0);
+        EXPECT_FALSE(inference.final_T.defined());
+        EXPECT_FALSE(inference.n_contrib.defined());
         const auto owners = full.means().GetBlob().use_count();
         zsplat::RasterForward::run(cloud(rest),
                                    camera,

@@ -215,7 +215,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         schedule.rates[kShRest] != 0.F;
     const bool sparse = direct && options_.sparse_sh && !schedule.refine &&
                         next.iteration % kReplayInterval != 0;
-    if (!sparse && pending_sh_.defined()) {
+    if (!direct && pending_sh_.defined()) {
         flush_sh();
         pending_sh_ = {};
     }
@@ -228,7 +228,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                       next.second[kShRest],
                       pending_sh_,
                       &options_,
-                      state_.iteration};
+                      state_.iteration,
+                      !sparse && pending_sh_.defined()};
     // Full compact training supplies SH separately after geometric culling.
     const auto active = cloud_for(next, direct ? 0 : next.active_sh_degree);
     RasterForward::run(active,
@@ -238,6 +239,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                        image,
                        RasterForward::Storage::Borrow,
                        direct ? &compact : nullptr);
+    // Full replay clears every age in place. Only refinement can resize it.
+    if (schedule.refine) pending_sh_ = {};
     TrainingStep result{next.iteration, 0, context.size, 0, 0, 0};
     Exposure exposure;
     if (options_.exposure) {

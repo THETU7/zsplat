@@ -7,10 +7,11 @@ inline constexpr int kBlurRadius = 5;
 zt::Tensor photometric_tensor(
     const zt::Tensor&, const zt::Tensor&, float, zt::Tensor&, zt::Tensor*);
 #ifdef BUILD_CUDA_MODULE
+zt::Tensor evaluation_dssim(const zt::Tensor&, const zt::Tensor&);
 zt::Tensor photometric_cuda(const zt::Tensor&,
                             const zt::Tensor&,
                             float,
-                            zt::Tensor&,
+                            zt::Tensor*,
                             zt::Tensor*,
                             const float* weights);
 #endif

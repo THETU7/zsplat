@@ -10,13 +10,15 @@ struct CompactSH {
     zt::Tensor parameter, first, second, pending;
     const TrainingOptions* options;
     uint64_t iteration;
+    bool flush_hidden = false;
 };
 constexpr uint64_t kReplayInterval = 8;
 
 // Borrowed inputs must remain unchanged until backward has been enqueued
 // on the same stream. Never expose a borrowed context to a caller.
 struct RasterForward {
-    enum class Storage { Snapshot, Borrow };
+    // ImageOnly is for evaluation. It returns an empty context.
+    enum class Storage { Snapshot, Borrow, ImageOnly };
 
     static void run(const GaussianCloud& cloud,
                     const PinholeCamera& camera,

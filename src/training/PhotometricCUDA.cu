@@ -79,17 +79,27 @@ __device__ Channels<N> filter(Tile tile, Window window, Load load) {
 
 // Reduce L1 and SSIM separately so we combine their means only once.
 __device__ float2 block_sum(float2 value) {
+    // Keep the 128,64,...,1 tree. After folding the eight warps,
+    // the final five levels need no more block-wide barriers.
     __shared__ float2 sums[kThreads];
     const int t = threadIdx.x;
     sums[t] = value;
-    for (int stride = kThreads / 2; stride; stride /= 2) {
+#pragma unroll
+    for (int stride = kThreads / 2; stride >= 32; stride >>= 1) {
         __syncthreads();
         if (t < stride) {
             sums[t].x += sums[t + stride].x;
             sums[t].y += sums[t + stride].y;
         }
     }
-    return t == 0 ? sums[0] : float2{};
+    if (t >= 32) return {};
+    value = sums[t];
+#pragma unroll
+    for (int stride = 16; stride; stride >>= 1) {
+        value.x += __shfl_down_sync(0xffffffffu, value.x, stride);
+        value.y += __shfl_down_sync(0xffffffffu, value.y, stride);
+    }
+    return value;
 }
 
 __global__ void forward(int w,
@@ -118,12 +128,14 @@ __global__ void forward(int w,
         const float ssim = (a / c) * cs;
         if (contrast) contrast[p] = fminf(2.F, fmaxf(0.F, 1.F - cs));
         value = make_float2(fabsf(pred[p] - target[p]), ssim);
-        const float da = b / (c * d), db = a / (c * d);
-        const float dc = ssim / c, dd = ssim / d;
-        // Derivatives w.r.t. E[X], E[X^2] and E[XY].
-        adjoints[3LL * p] = 2.F * (y * (da - db) + x * (dd - dc));
-        adjoints[3LL * p + 1] = -dd;
-        adjoints[3LL * p + 2] = 2.F * db;
+        if (adjoints) {
+            const float da = b / (c * d), db = a / (c * d);
+            const float dc = ssim / c, dd = ssim / d;
+            // Derivatives w.r.t. E[X], E[X^2] and E[XY].
+            adjoints[3LL * p] = 2.F * (y * (da - db) + x * (dd - dc));
+            adjoints[3LL * p + 1] = -dd;
+            adjoints[3LL * p + 2] = 2.F * db;
+        }
     }
     const float2 sum = block_sum(value);
     if (!threadIdx.x) partial[blockIdx.x] = sum;
@@ -169,7 +181,7 @@ __global__ void finish(
 zt::Tensor photometric_cuda(const zt::Tensor& prediction,
                             const zt::Tensor& target,
                             float weight,
-                            zt::Tensor& gradient,
+                            zt::Tensor* gradient,
                             zt::Tensor* contrast,
                             const float* weights) {
     const zt::CUDAScopedDevice guard(prediction.device());
@@ -182,8 +194,8 @@ zt::Tensor photometric_cuda(const zt::Tensor& prediction,
     std::copy_n(weights, 2 * kBlurRadius + 1, window.weights);
     const auto options = prediction.options();
     auto partial = zt::empty({blocks, 2}, options);
-    auto adjoints = zt::empty({prediction.numel(), 3}, options);
-    auto grad = zt::empty_like(prediction);
+    auto adjoints =
+        gradient ? zt::empty({prediction.numel(), 3}, options) : zt::Tensor{};
     auto loss = zt::empty({}, options);
     auto cs = contrast ? zt::empty_like(prediction) : zt::Tensor{};
     const auto* x = prediction.data_ptr<float>();
@@ -197,26 +209,30 @@ zt::Tensor photometric_cuda(const zt::Tensor& prediction,
         window,
         x,
         y,
-        adjoints.data_ptr<float>(),
+        gradient ? adjoints.data_ptr<float>() : nullptr,
         contrast ? cs.data_ptr<float>() : nullptr,
         sums);
     ZT_CUDA_GET_LAST_ERROR("photometric forward");
-    backward<<<blocks, kThreads, 0, stream>>>(w,
-                                              h,
-                                              columns,
-                                              window,
-                                              x,
-                                              y,
-                                              adjoints.data_ptr<float>(),
-                                              (1.F - weight) * inv,
-                                              .5F * weight * inv,
-                                              grad.data_ptr<float>());
-    ZT_CUDA_GET_LAST_ERROR("photometric backward");
+    if (gradient) {
+        auto grad = zt::empty_like(prediction);
+        backward<<<blocks, kThreads, 0, stream>>>(w,
+                                                  h,
+                                                  columns,
+                                                  window,
+                                                  x,
+                                                  y,
+                                                  adjoints.data_ptr<float>(),
+                                                  (1.F - weight) * inv,
+                                                  .5F * weight * inv,
+                                                  grad.data_ptr<float>());
+        ZT_CUDA_GET_LAST_ERROR("photometric backward");
+        *gradient = std::move(grad);
+    }
     finish<<<1, kThreads, 0, stream>>>(
         sums, blocks, inv, weight, loss.data_ptr<float>());
     ZT_CUDA_GET_LAST_ERROR("photometric mean");
     if (contrast) *contrast = std::move(cs);
-    gradient = std::move(grad);
+
     return loss;
 }
 }  // namespace zsplat::detail

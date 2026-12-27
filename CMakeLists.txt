@@ -87,8 +87,11 @@ endif()
 option(ZSPLAT_BUILD_EXAMPLES "Build zsplat examples" ON)
 option(ZSPLAT_BUILD_VIEWER "Build the Qt/Vulkan Gaussian viewer" OFF)
 if(TARGET CUDA::nvjpeg AND (ZSPLAT_BUILD_EXAMPLES OR ZSPLAT_BUILD_VIEWER))
-    add_library(zsplat_colmap_training STATIC src/training/ColmapTraining.cpp)
-    target_include_directories(zsplat_colmap_training PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/training")
+    add_library(zsplat_colmap_training STATIC src/training/ColmapTraining.cpp
+                src/training/JpegCUDA.cu)
+    target_include_directories(zsplat_colmap_training
+        PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/training"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(zsplat_colmap_training PUBLIC zsplat::zsplat
                           PRIVATE CUDA::nvjpeg CUDA::cudart zt::warnings)
 endif()

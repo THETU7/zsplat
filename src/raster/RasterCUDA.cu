@@ -887,8 +887,10 @@ __global__ void composite(int width,
     if (inside) {
         const int64_t plane = static_cast<int64_t>(width) * height;
         const int64_t pixel = static_cast<int64_t>(y) * width + x;
-        final_T[pixel] = transmittance;
-        n_contrib[pixel] = last;
+        if (final_T) {
+            final_T[pixel] = transmittance;
+            n_contrib[pixel] = last;
+        }
         image[pixel] = color.x + transmittance * background.x;
         image[pixel + plane] = color.y + transmittance * background.y;
         image[pixel + 2 * plane] = color.z + transmittance * background.z;
@@ -937,10 +939,14 @@ __global__ void composite_backward(int width,
     const int2 range = ranges[blockIdx.x];
     int last = 0;
     float transmittance = 1.0F;
+    float2 pixel_scores{};
     float3 pixel_grad = make_float3(0, 0, 0);
     if (x < width && y < height) {
         const int64_t plane = static_cast<int64_t>(width) * height;
         const int64_t pixel = static_cast<int64_t>(y) * width + x;
+        if constexpr (Stats == Density::Mrnf)
+            pixel_scores =
+                make_float2(grads.maps[pixel], grads.maps[pixel + plane]);
         last = n_contrib[pixel];
         transmittance = final_T[pixel];
         pixel_grad = make_float3(image_grad[pixel],
@@ -968,7 +974,9 @@ __global__ void composite_backward(int width,
     const WarpOutput output(slot,
                             grads.rgb,
                             reinterpret_cast<float*>(grads.means2d),
-                            reinterpret_cast<float*>(grads.conic_opacity));
+                            reinterpret_cast<float*>(grads.conic_opacity),
+                            Stats == Density::Mrnf ? grads.scores : nullptr,
+                            grads.stats);
     // Suffix color contracted with the pixel gradient. Starting it at the
     // background accounts for the dependence of final_T on each alpha.
     float suffix = dot(background, pixel_grad);
@@ -1042,15 +1050,15 @@ __global__ void composite_backward(int width,
                 values[6] = -dx * dy * d_power;
                 values[7] = -0.5F * dy * dy * d_power;
                 values[8] = g * d_alpha;
-                if (Stats != Density::None && grads.maps) {
-                    const int64_t p = int64_t(y) * width + x;
+                if constexpr (Stats == Density::Mrnf) {
                     mass = weight;
-                    error = weight * grads.maps[p];
-                    edge = weight * grads.maps[p + int64_t(width) * height];
-                    if constexpr (Stats == Density::Full) {
-                        atomicAdd(grads.scores + 2 * id, error);
-                        atomicAdd(grads.scores + 2 * id + 1, edge);
-                    }
+                    error = weight * pixel_scores.x;
+                    edge = weight * pixel_scores.y;
+                } else if (Stats == Density::Full && grads.maps) {
+                    const int64_t p = int64_t(y) * width + x;
+                    atomicAdd(grads.scores + 2 * id, weight * grads.maps[p]);
+                    atomicAdd(grads.scores + 2 * id + 1,
+                              weight * grads.maps[p + int64_t(width) * height]);
                 }
                 if (Stats == Density::Full && grads.stats) {
                     auto* row = grads.stats + 5 * id;
@@ -1063,16 +1071,9 @@ __global__ void composite_backward(int width,
                               __float_as_uint(weight));
                 }
             }
-            if constexpr (Stats == Density::Mrnf) {
-                accumulate_mrnf(slot,
-                                mass,
-                                error,
-                                edge,
-                                grads.scores + 2 * id,
-                                grads.stats + 5 * id);
-            }
             if constexpr (Reduce) {
-                accumulate_warp_gradients(slot, values, output, id);
+                accumulate_warp_gradients<Stats == Density::Mrnf>(
+                    slot, values, output, id, mass, error, edge, grads.stats);
                 continue;
             }
             atomicAdd(grads.rgb + 3 * id, values[0]);
@@ -1360,6 +1361,7 @@ __global__ void preprocess_backward(int count,
 // parameters and moments in storage order, including invisible rows.
 constexpr int kRows = 64;
 struct Replay {
+    bool flush_hidden;
     uint8_t* pending;
     uint64_t iteration;
     cuda_detail::AdamStep previous[kReplayInterval];
@@ -1368,6 +1370,7 @@ struct Replay {
 Replay history(CompactSH& compact) {
     Replay replay{};
     if (!compact.pending.defined()) return replay;
+    replay.flush_hidden = compact.flush_hidden;
     replay.pending = compact.pending.data_ptr<uint8_t>();
     replay.iteration = compact.iteration;
     for (uint64_t age = 0; age < kReplayInterval && age < compact.iteration;
@@ -1398,9 +1401,10 @@ __global__ void color_kernel(int count,
     const int rows = min(kRows, count - int(start));
     if (lane < rows) {
         const auto idx = start + lane;
-        ages[lane] = !Flush && !radii[idx]
-                         ? -1
-                         : (replay.pending ? replay.pending[idx] : 0);
+        const int age = replay.pending ? replay.pending[idx] : 0;
+        const bool skip =
+            !Flush && !radii[idx] && !(replay.flush_hidden && age);
+        ages[lane] = skip ? -1 : age;
     }
     __syncthreads();
     for (int j = lane; j < rows * 45; j += blockDim.x) {
@@ -1418,6 +1422,7 @@ __global__ void color_kernel(int count,
     const int64_t idx = start + lane;
     if (ages[lane]) replay.pending[idx] = 0;
     if constexpr (!Flush) {
+        if (replay.flush_hidden && !radii[idx]) return;
         auto p = means + idx * 3;
         float3 dir;
         view_direction(cam, p[0], p[1], p[2], dir);
@@ -1780,9 +1785,10 @@ void bin_and_sort(RenderContext& context) {
                           visible_ids.data_ptr<int>(),
                           ordered_ids.data_ptr<int>(),
                           visible_count,
-                          32,
+                          31,  // Positive finite depths share a zero sign bit.
                           stream);
     }
+    visible_ids = {};
     const auto* order = ordered_ids.data_ptr<int>();
     gather_tile_counts<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
         visible_count,
@@ -1791,6 +1797,7 @@ void bin_and_sort(RenderContext& context) {
         counts.data_ptr<int64_t>());
     ZT_CUDA_GET_LAST_ERROR("zsplat gather_tile_counts kernel launch");
     const auto offsets = counts.cumsum(0);
+    counts = {};
     // Instances are emitted into depth-ordered ranges. Stability of the
     // tile-only sort keeps that order within each tile.
     const int end_bit = tile_bits == 0 ? 1 : tile_bits;
@@ -1833,8 +1840,9 @@ void launch_composite(RenderContext& context,
         static_cast<const float4*>(context.conic_opacity.data_ptr()),
         static_cast<const float*>(context.rgb.data_ptr()),
         image.data_ptr<float>(),
-        context.final_T.data_ptr<float>(),
-        context.n_contrib.data_ptr<int>(),
+        context.final_T.defined() ? context.final_T.data_ptr<float>() : nullptr,
+        context.n_contrib.defined() ? context.n_contrib.data_ptr<int>()
+                                    : nullptr,
         coverage.defined() ? static_cast<unsigned*>(coverage.data_ptr())
                            : nullptr);
     ZT_CUDA_GET_LAST_ERROR("zsplat composite kernel launch");
