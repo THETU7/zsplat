@@ -17,8 +17,8 @@ RefineBudget refine_budget(const TrainingOptions& options,
     const auto window =
         uses_maps(options.density_policy) ? options.window_width() : 0;
     memory.row_bytes = 4 * (3 * (14 + 3 * sh_rest_count(degree)) + 3 + window);
-    // Leave driver headroom. The staged Adam outputs, raster context and
-    // current storage are already charged against cudaMemGetInfo.
+    // Leave driver headroom. Current storage and any detached Adam
+    // outputs are already charged against cudaMemGetInfo.
     memory.available_bytes = std::max<int64_t>(0, free_bytes - (64LL << 20));
     AppendBudget budget;
     budget.reason = "cuda";
@@ -26,8 +26,9 @@ RefineBudget refine_budget(const TrainingOptions& options,
         memory.available_bytes = static_cast<int64_t>(ceiling);
         budget.reason = "budget";
     }
-    // Sort/scan workspace, scores, row plan, window and at most one
-    // frozen SH buffer. New rows need only the output side of the plan.
+    // Sort/scan workspace, scores, row plan, window and one reusable
+    // gather buffer. The fixed allowance covers widths up to four for
+    // degree zero. New rows need only the output side of the plan.
     memory.temporary_bytes =
         (8LL << 20) + n * (256 + 12 * sh_rest_count(degree));
     auto remaining =

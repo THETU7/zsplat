@@ -1,0 +1,9 @@
+scene,variant,sequence,steps_s,steps,refines
+garden,base,1,67.0591,1000,6
+garden,p1,2,66.6895,1000,6
+garden,p1,3,66.9588,1000,6
+garden,base,4,64.4664,1000,6
+room,base,1,118.895,1000,6
+room,p1,2,121.935,1000,6
+room,p1,3,121.713,1000,6
+room,base,4,120.572,1000,6

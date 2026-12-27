@@ -6,6 +6,9 @@
 
 ## 数据依赖与实现
 
+以下为最初的融合条件。后续[行重排优化](refine-adam/README.md)允许无外部共享的
+增密步使用三阶 SH 融合内核，其他条件不变。
+
 参考 LichtFeld-Studio `405ef3e4b` FastGS 的
 [独立 SH 反向内核](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L1493-L1624)
 和[读取旧系数后求导并更新](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernel_utils.cuh#L1904-L2007)

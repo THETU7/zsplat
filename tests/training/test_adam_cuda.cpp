@@ -509,6 +509,56 @@ TEST_F(TrainingTest, AdamReusesStorageUntilSnapshotOrTrainerCopy) {
               1e-6F);
 }
 
+TEST_F(TrainingTest, MrnfInPlaceRefineMatchesDetachedAdamState) {
+    // A single pixel makes the gradient reduction deterministic. A held
+    // snapshot forces the reference to stage all three Adam outputs.
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const auto target =
+        zt::full({3, 1, 1}, .7F, zt::TensorOptions().device(cuda));
+    auto checkpoint = [&](const zsplat::Trainer& trainer) {
+        trainer.save_checkpoint(path_.string());
+        std::ifstream file(path_, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    for (int degree : {0, 3}) {
+        SCOPED_TRACE(degree);
+        auto o = training_preset(Preset::Mrnf, 1, 30, 12);
+        o.grow_fraction = .5F;
+        o.densify_from = o.densify_interval = 1;
+        o.grow_until = 8;
+        o.densify_until = 10;
+        o.rotations_lr = 0.F;
+        const auto initial = test_cloud(cuda, degree);
+        zsplat::Trainer inplace(initial, o);
+        zsplat::Trainer staged(initial, o);
+        int64_t reused = 0, grown = 0;
+        for (int i = 1; i <= 10; ++i) {
+            SCOPED_TRACE(i);
+            const auto held = staged.cloud();
+            const auto saved = held.means().clone();
+            const auto saved_sh = held.sh_rest().clone();
+            const auto capacity = inplace.capacity();
+            const auto address = inplace.cloud().means().data_ptr();
+            const auto step = inplace.step(camera, target);
+            staged.step(camera, target);
+            expect_same(held.means(), saved);
+            expect_same(held.sh_rest(), saved_sh);
+            // Compare the entire serialized state, including retained and
+            // reset moments, inactive SH and the MRNF history.
+            ASSERT_TRUE(checkpoint(inplace) == checkpoint(staged));
+            if (capacity == inplace.capacity()) {
+                EXPECT_EQ(address, inplace.cloud().means().data_ptr());
+                reused += step.split;
+            } else {
+                grown += step.appended;
+            }
+        }
+        EXPECT_GT(grown, 0);
+        EXPECT_GT(reused, 0);
+    }
+}
+
 TEST_F(TrainingTest, AdamSnapshotsAndResumedStateAgreeThroughRefine) {
     const zt::Device cuda(zt::kCUDA);
     // A single pixel avoids any variation in atomic gradient accumulation.

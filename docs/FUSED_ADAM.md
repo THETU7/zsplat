@@ -8,6 +8,9 @@ Adam 和行写回占已记录 GPU 活动的 68%–76%。本次参考 LichtFeld-S
 
 ## 数据流
 
+以下描述初版实现。后续的[增密显存优化](refine-adam/README.md)将原地更新扩展至
+无外部共享的增密步，行重排按张量复用同一块工作区。
+
 - [Trainer::step](../src/training/Training.cpp) 保留原有损失、梯度、绝对步数、
   学习率调度和冻结规则。在更新前完成不依赖新参数的密度统计。
 - [AdamCUDA.cu](../src/training/AdamCUDA.cu) 对每个有梯度且学习率非零的

@@ -242,11 +242,11 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         options_.entropy == 0.F && options_.opacity_regularization == 0.F &&
         options_.dc == 0.F;
     const bool refined = collecting && schedule.refine;
-    // A gather may read any old row more than once. Keep its updated
-    // source disjoint from the reserved output, even at full capacity.
-    const bool stage = detach || refined;
-    // Only full, in-place rows have the packed layout of the fused kernel.
-    const bool fused_sh = masked_adam && !stage && next.active_sh_degree == 3 &&
+    // Snapshots require staged Adam. Otherwise even refinement can use
+    // the fused full-SH kernel: commit_rows snapshots each aliased source
+    // before gathering from it.
+    const bool fused_sh = masked_adam && !detach &&
+                          next.active_sh_degree == 3 &&
                           schedule.rates[kShRest] != 0.F;
     using Mode = RasterBackward::Mode;
     const auto fallback = masked_adam ? Mode::Masked : Mode::Dense;
@@ -335,12 +335,12 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                       schedule.rates[kShRest],
                                       next.iteration);
     }
-    const Parameters gradients = {grads.means,
-                                  grads.log_scales,
-                                  grads.rotations,
-                                  grads.opacity_logits,
-                                  grads.sh_dc,
-                                  grads.sh_rest};
+    const std::array gradients = {&grads.means,
+                                  &grads.log_scales,
+                                  &grads.rotations,
+                                  &grads.opacity_logits,
+                                  &grads.sh_dc,
+                                  &grads.sh_rest};
     const auto* radii = masked_adam ? &context.radii : nullptr;
     const auto groups = fused_sh ? kShRest : gradients.size();
     for (std::size_t i = 0; i < groups; ++i) {
@@ -352,18 +352,29 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                  static_cast<int>(active.sh_rest().size(1)),
                                  schedule.rates[i],
                                  next.iteration,
-                                 stage,
+                                 detach,
                                  radii);
             continue;
         }
         detail::adam_cuda(next.parameters[i],
                           next.first[i],
                           next.second[i],
-                          gradients[i],
+                          *gradients[i],
                           schedule.rates[i],
                           next.iteration,
-                          stage,
+                          detach,
                           radii);
+    }
+    // All consumers are enqueued on the same stream. Recycle raster and
+    // gradient storage before allocating the topology plan and row buffers.
+    if (refined) {
+        context = {};
+        grads = {};
+        image = {};
+        image_gradient = {};
+        contrast = {};
+        maps = {};
+        sh_factors = {};
     }
     const auto seed = options_.seed + next.iteration;
     control.before_refine(

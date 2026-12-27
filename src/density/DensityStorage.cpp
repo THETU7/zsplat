@@ -61,6 +61,23 @@ void Trainer::commit_rows(State& next,
     if (replace) replacement = storage_;
     auto& buffers = replace ? replacement : storage_;
     constexpr int stats = -1, history = -2;
+#ifdef BUILD_CUDA_MODULE
+    // In-place Adam leaves sources in the destination storage. A plan can
+    // permute rows or read a parent repeatedly. Save one active tensor at
+    // a time, reusing the same scratch on the trainer stream. Growth and
+    // detached snapshots already have separate destination buffers.
+    zt::Tensor scratch;
+    if (!replace && plan && plan->index.defined() && rows) {
+        const auto count = std::max(next.parameters[kRotations].numel(),
+                                    next.parameters[kShRest].numel());
+        scratch = zt::empty({count}, next.parameters[kMeans].options());
+    }
+    const auto snapshot = [&](const zt::Tensor& source) {
+        auto copy = scratch.narrow(0, 0, source.numel()).view(source.sizes());
+        copy.copy_(source);
+        return copy;
+    };
+#endif
     auto store =
         [&](zt::Tensor& full, zt::Tensor& value, int group, bool moment) {
             if (!full.defined()) return;
@@ -87,13 +104,10 @@ void Trainer::commit_rows(State& next,
                     prefix.zero_();
                 else if (gather) {
 #ifdef BUILD_CUDA_MODULE
-                    // Frozen groups have no staged Adam output. Snapshot one
-                    // buffer at a time before arbitrary permutations or
-                    // fan-out.
                     density_cuda::write_density_rows(
                         *plan,
                         static_cast<size_t>(group),
-                        alias ? value.clone() : value,
+                        alias ? snapshot(value) : value,
                         prefix,
                         moment);
 #else
