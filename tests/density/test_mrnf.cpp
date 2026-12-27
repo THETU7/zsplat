@@ -1,8 +1,11 @@
 #include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <limits>
 #include <vector>
 
 #include "density/Density.h"
+#include "training/TrainingInternal.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
@@ -50,12 +53,126 @@ TEST_F(TrainingTest, MrnfViewScoresAndNoise) {
     auto p = zt::zeros({2, 3}, opt), l = zt::zeros({2, 1}, opt);
     l[0].fill_(-6);
     auto noise = [&] {
-        return zsplat::density_cuda::perturb(p, l, p, w, .001F, 42);
+        zsplat::DensityParameters params{};
+        params[zsplat::kMeans] = p.clone();
+        params[zsplat::kOpacity] = l;
+        params[zsplat::kLogScales] = p;
+        auto history = w.clone();
+        auto maximum = zt::zeros({2}, opt);
+        zsplat::RenderGradients g;
+        g.density_stats = zt::zeros_like(stats);
+        g.density_scores = scores;
+        zsplat::density_cuda::update_mrnf(history,
+                                          maximum,
+                                          params,
+                                          g,
+                                          zt::zeros({2}, opt.dtype(zt::kInt)),
+                                          .1F,
+                                          .001F,
+                                          42);
+        return params[zsplat::kMeans];
     };
     auto a = noise();
     EXPECT_GT(a[0].abs().sum().item<float>(), 0);
     EXPECT_EQ(a[1].abs().sum().item<float>(), 0);
     EXPECT_EQ((a - noise()).abs().sum().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, MrnfFusedWindowAndNoisePreserveSourceRowKeys) {
+    constexpr int n = 513;
+    const auto opt = zt::TensorOptions().device(zt::Device(zt::kCUDA));
+    zsplat::DensityParameters p{};
+    auto& means = p[zsplat::kMeans];
+    auto& logits = p[zsplat::kOpacity];
+    auto& scales = p[zsplat::kLogScales];
+    means = zt::zeros({n, 3}, opt);
+    logits = zt::full({n, 1}, -100.F, opt);
+    scales = zt::zeros_like(means);
+    zsplat::RenderGradients g;
+    g.density_stats = zt::ones({n, 5}, opt);
+    g.density_scores = zt::ones({n, 2}, opt);
+    auto initial = zt::ones({n, 11}, opt);
+    initial.slice(1, 4, 5).zero_();
+    // Full block, mixed eligibility, then one active lane in the tail.
+    g.density_stats[257].zero_();
+    g.density_stats[258].zero_();
+    initial[258][4].fill_(2.F);
+    logits[259].fill_(-1.5F);
+    logits[260].fill_(-1.6F);
+    scales[261].fill_(-10.F);
+    auto radius = zt::full({n}, 7, opt.dtype(zt::kInt));
+    auto max_radius = zt::zeros({n}, opt);
+    max_radius[0].fill_(12.F);
+    auto expected = zsplat::density_cuda::accumulate(
+        initial, g.density_stats, g.density_scores, radius, .25F);
+    auto run = [&](float lr, uint64_t seed) {
+        auto window = initial.clone();
+        means.zero_();
+        zsplat::density_cuda::update_mrnf(
+            window, max_radius, p, g, radius, .25F, lr, seed);
+        EXPECT_EQ((window - expected).abs().max().item<float>(), 0);
+        EXPECT_EQ(max_radius[0].item<float>(), 12);
+        EXPECT_EQ(max_radius[257].item<float>(), 7);
+        return means.cpu();
+    };
+    // Box-Muller reference from the original seed, source row and axis.
+    auto a = run(.001F, 42);
+    EXPECT_NEAR(a[0][0].item<float>(), -.13107195F, 1e-7F);
+    EXPECT_NEAR(a[255][1].item<float>(), .01182864F, 1e-7F);
+    EXPECT_NEAR(a[256][2].item<float>(), .03105935F, 1e-7F);
+    EXPECT_NEAR(a[512][0].item<float>(), -.00472944F, 1e-7F);
+    EXPECT_EQ(a[257].abs().sum().item<float>(), 0);
+    EXPECT_GT(a[258].abs().sum().item<float>(), 0);
+    EXPECT_EQ(a[259].abs().sum().item<float>(), 0);
+    EXPECT_EQ(a[260].abs().sum().item<float>(), 0);
+    EXPECT_NEAR(a[261].abs().max().item<float>(), std::exp(-10.F), 1e-10F);
+    EXPECT_EQ((a - run(.001F, 42)).abs().max().item<float>(), 0);
+    EXPECT_GT((a - run(.001F, 43)).abs().max().item<float>(), 0);
+    EXPECT_EQ(run(0, 42).abs().max().item<float>(), 0);
+    auto edge = run(.1F, 42);
+    EXPECT_EQ(edge[259].abs().sum().item<float>(), 0);
+    EXPECT_GT(edge[260].abs().sum().item<float>(), 0);
+    EXPECT_GT(run(1.F, 42)[259].abs().sum().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, MrnfWindowIsolatedOnCopyFailureAndResume) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    auto cloud = test_cloud(cuda, 3);
+    auto logits = cloud.opacity_logits();
+    logits.fill_(-4.F);
+    auto o = training_preset(Preset::Mrnf, 1, 30, 10);
+    o.compact_sh = o.sparse_sh = true;
+    o.densify_interval = 4;
+    o.seed = 312;
+    auto target = zt::full({3, 1, 1}, .8F, cloud.means().options());
+    auto bytes = [&](const zsplat::Trainer& t) {
+        t.save_checkpoint(path_.string());
+        std::ifstream file(path_, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    zsplat::Trainer a(cloud, o);
+    a.step(camera, target);
+    const auto before = bytes(a);
+    auto invalid =
+        zt::full_like(target, std::numeric_limits<float>::quiet_NaN());
+    EXPECT_ANY_THROW(a.step(camera, invalid));
+    EXPECT_TRUE(bytes(a) == before);
+    auto b = a;
+    const auto snapshot = b.cloud();
+    a.step(camera, target);
+    EXPECT_TRUE(bytes(b) == before);
+    EXPECT_EQ((b.cloud().means() - snapshot.means()).abs().max().item<float>(),
+              0);
+    b.step(camera, target);
+    EXPECT_TRUE(bytes(a) == bytes(b));
+    for (int i = 3; i <= 8; ++i) {
+        b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        a.step(camera, target);
+        b.step(camera, target);
+        const auto expected = bytes(a);
+        EXPECT_TRUE(expected == bytes(b)) << i;
+    }
 }
 
 TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {

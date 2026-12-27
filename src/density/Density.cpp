@@ -19,15 +19,6 @@ DensityStep density_step(const TrainingOptions& o,
 }
 
 #ifdef BUILD_CUDA_MODULE
-void DensityStep::before_refine(DensityParameters& p,
-                                const zt::Tensor& window,
-                                float lr,
-                                uint64_t seed) const {
-    if (perturb_before)
-        p[kMeans] = density_cuda::perturb(
-            p[kMeans], p[kOpacity], p[kLogScales], window, lr, seed);
-}
-
 void DensityStep::after_refine(DensityParameters& p,
                                float lr,
                                uint64_t seed) const {

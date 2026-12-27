@@ -1,4 +1,5 @@
 #include "density/common/MapRanking.cuh"
+#include "training/TrainingInternal.h"
 
 namespace zsplat::density_cuda {
 namespace {
@@ -103,37 +104,20 @@ __global__ void mark_retired(int n, const int* victims, int* dead) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dead[victims[i]] = 1;
 }
-__global__ void diffuse(int n,
-                        float* points,
-                        const float* logits,
-                        const float* scales,
-                        const float* window,
-                        float lr,
-                        uint64_t seed) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n || window[11 * i + 4] <= 0) return;
-    float sigma = 50 * lr * powf(1 / (1 + expf(logits[i])), 150);
-    if (sigma < 1e-12F) return;
-    auto s = scales + 3 * i;
-    float bound = expf(s[longest(s)]);
-    for (int j = 0; j < 3; j++) {
-        double normal = normal_draw(i, j, seed);
-        points[3 * i + j] += fminf(bound, fmaxf(-bound, float(normal) * sigma));
-    }
-}
+struct Noise {
+    float* points;
+    const float* logits;
+    const float* scales;
+    float lr;
+    uint64_t seed;
+};
 
-__global__ void fold_mrnf(int n,
-                          const float* old,
+__device__ void fold_view(int i,
+                          float* w,
                           const float* scores,
-                          float* out,
                           const float* stats,
                           const int* radius,
                           float diameter_scale) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    constexpr int stride = 11;
-    auto w = out + stride * i;
-    for (int j = 0; j < stride; j++) w[j] = old[stride * i + j];
     w[3] *= exp2f(-1.F / 800);
     float weight = stats[5 * i + 3];
     if (weight > 0) {
@@ -150,50 +134,115 @@ __global__ void fold_mrnf(int n,
     }
 }
 
+struct Candidate {
+    int row;
+    float sigma, bound;
+};
+
+template<bool Diffuse>
+__global__ void fold_mrnf(int n,
+                          float* window,
+                          const float* scores,
+                          const float* stats,
+                          const int* radius,
+                          float diameter_scale,
+                          float* max_radius,
+                          Noise noise) {
+    __shared__ Candidate candidates[kBlockSize];
+    __shared__ int count;
+    if constexpr (Diffuse) {
+        if (threadIdx.x == 0) count = 0;
+        __syncthreads();
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        auto w = window + 11 * i;
+        fold_view(i, w, scores, stats, radius, diameter_scale);
+        if (max_radius) max_radius[i] = fmaxf(max_radius[i], float(radius[i]));
+        if constexpr (Diffuse) {
+            // At logit >= -1.5 and lr <= 0.1, sigma is at most
+            // 5 * sigmoid(1.5)^150 < 4e-13. Keep the exact cutoff below.
+            if (w[4] > 0 && (noise.lr > .1F || noise.logits[i] < -1.5F)) {
+                float sigma =
+                    50 * noise.lr * powf(1 / (1 + expf(noise.logits[i])), 150);
+                if (sigma >= 1e-12F) {
+                    const auto s = noise.scales + 3 * i;
+                    candidates[atomicAdd(&count, 1)] = {
+                        i, sigma, expf(s[longest(s)])};
+                }
+            }
+        }
+    }
+    if constexpr (Diffuse) {
+        // Pack eligible axes into full warps for the double-precision
+        // sampler. Row/axis keys are independent of queue insertion order.
+        __syncthreads();
+        for (int k = threadIdx.x; k < 3 * count; k += kBlockSize) {
+            const auto c = candidates[k / 3];
+            const int axis = k % 3;
+            const float normal = float(normal_draw(c.row, axis, noise.seed));
+            noise.points[3 * c.row + axis] +=
+                fminf(c.bound, fmaxf(-c.bound, normal * c.sigma));
+        }
+    }
+}
+
+void launch_fold(zt::Tensor& window,
+                 const zt::Tensor& stats,
+                 const zt::Tensor& scores,
+                 const zt::Tensor& radius,
+                 float diameter_scale,
+                 float* max_radius,
+                 Noise noise) {
+    const int n = static_cast<int>(window.size(0));
+    ZT_CHECK(radius.defined() && radius.device() == window.device() &&
+                 radius.numel() == n && radius.is_contiguous() &&
+                 radius.scalar_type() == zt::kInt,
+             "MRNF requires projected radii");
+    if (!n) return;
+    auto kernel = noise.lr > 0 ? fold_mrnf<true> : fold_mrnf<false>;
+    kernel<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
+        n,
+        window.data_ptr<float>(),
+        scores.data_ptr<float>(),
+        stats.data_ptr<float>(),
+        radius.data_ptr<int>(),
+        diameter_scale,
+        max_radius,
+        noise);
+    ZT_CUDA_GET_LAST_ERROR("fold mrnf views");
+}
 }  // namespace
+
+void update_mrnf(zt::Tensor& window,
+                 zt::Tensor& max_radius,
+                 DensityParameters& p,
+                 const RenderGradients& grads,
+                 const zt::Tensor& radius,
+                 float diameter_scale,
+                 float lr,
+                 uint64_t seed) {
+    const zt::CUDAScopedDevice guard(window.device());
+    launch_fold(window,
+                grads.density_stats,
+                grads.density_scores,
+                radius,
+                diameter_scale,
+                max_radius.data_ptr<float>(),
+                {p[kMeans].data_ptr<float>(),
+                 p[kOpacity].data_ptr<float>(),
+                 p[kLogScales].data_ptr<float>(),
+                 lr,
+                 seed});
+}
 
 zt::Tensor accumulate_mrnf(const zt::Tensor& previous,
                            const zt::Tensor& stats,
                            const zt::Tensor& scores,
                            const zt::Tensor& radius,
                            float diameter_scale) {
-    int n = static_cast<int>(previous.size(0));
-    auto out = zt::empty_like(previous);
-    ZT_CHECK(radius.defined() && radius.device() == previous.device() &&
-                 radius.numel() == n && radius.is_contiguous() &&
-                 radius.scalar_type() == zt::kInt,
-             "MRNF requires projected radii");
-    fold_mrnf<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
-        n,
-        previous.data_ptr<float>(),
-        scores.data_ptr<float>(),
-        out.data_ptr<float>(),
-        stats.data_ptr<float>(),
-        radius.data_ptr<int>(),
-        diameter_scale);
-    ZT_CUDA_GET_LAST_ERROR("fold mrnf views");
-    return out;
-}
-zt::Tensor perturb(const zt::Tensor& means,
-                   const zt::Tensor& logits,
-                   const zt::Tensor& scales,
-                   const zt::Tensor& window,
-                   float lr,
-                   uint64_t seed) {
-    const zt::CUDAScopedDevice guard(means.device());
-    auto out = means.clone();
-    int n = static_cast<int>(means.size(0));
-    if (n) {
-        diffuse<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
-            n,
-            out.data_ptr<float>(),
-            logits.data_ptr<float>(),
-            scales.data_ptr<float>(),
-            window.data_ptr<float>(),
-            lr,
-            seed);
-        ZT_CUDA_GET_LAST_ERROR("MRNF noise");
-    }
+    auto out = previous.clone();
+    launch_fold(out, stats, scores, radius, diameter_scale, nullptr, {});
     return out;
 }
 

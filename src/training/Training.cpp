@@ -310,14 +310,15 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         factor_sh && !fused_sh ? &sh_factors : nullptr,
                         fused_sh ? Mode::DeferredSH : fallback);
 #ifdef BUILD_CUDA_MODULE
-    if (maps.defined())
-        next.window = density_cuda::accumulate(
-            next.window,
-            grads.density_stats,
-            grads.density_scores,
-            context.radii,
-            2.F / static_cast<float>(
-                      std::min(intrinsics.width, intrinsics.height)));
+    const bool mrnf = maps.defined() && options_.adaptive_mrnf();
+    const float diameter_scale =
+        2.F / static_cast<float>(std::min(intrinsics.width, intrinsics.height));
+    if (maps.defined() && !mrnf)
+        next.window = density_cuda::accumulate(next.window,
+                                               grads.density_stats,
+                                               grads.density_scores,
+                                               context.radii,
+                                               diameter_scale);
 #endif
 
     detail::depth_loss(active,
@@ -356,7 +357,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     result.loss = result.photometric;
     for (auto field : loss_fields) result.loss += result.losses.*field.value;
     ZT_CHECK(std::isfinite(result.loss), "training loss is not finite");
-    if (collecting) {
+    if (collecting && !options_.adaptive_mrnf()) {
         const auto radius = context.radii.to(zt::kFloat);
         if (!uses_maps(options_.density_policy)) {
             density::accumulate_gradient(options_,
@@ -429,6 +430,25 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                           detach,
                           radii);
     }
+    const auto seed = options_.seed + next.iteration;
+    if (mrnf) {
+        // Loss validation and Adam are complete. Detached means already
+        // have staged storage for nonzero rates. History still aliases the
+        // old trainer and must also be separated before the fused write.
+        if (detach) {
+            next.window = next.window.clone();
+            next.max_radius = next.max_radius.clone();
+        }
+        density_cuda::update_mrnf(
+            next.window,
+            next.max_radius,
+            next.parameters,
+            grads,
+            context.radii,
+            diameter_scale,
+            control.perturb_before ? schedule.rates[kMeans] : 0.F,
+            seed);
+    }
     // All consumers are enqueued on the same stream. Recycle raster and
     // gradient storage before allocating the topology plan and row buffers.
     if (refined) {
@@ -440,9 +460,6 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         maps = {};
         sh_factors = {};
     }
-    const auto seed = options_.seed + next.iteration;
-    control.before_refine(
-        next.parameters, next.window, schedule.rates[kMeans], seed);
 #endif
 
     if (refined) update_density(next, result, schedule.grow, detach);
