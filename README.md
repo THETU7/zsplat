@@ -115,6 +115,8 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 还可在 `--compact-sh` 基础上使用 `--compact-adam`，将高阶 SH 的两组动量压成每系数共 2 字节，其他参数的两组动量改为 BF16。此选项有损，独立于 `--sparse-sh`，默认关闭。续训从断点恢复这三项设置。
 详见[高阶 SH 对照](docs/compact-sh/README.md)、[工作区复用、可见行反向与 Adam 压缩](docs/training-p6/README.md)、[小图工作区分档和增密显存对照](docs/training-p7/README.md)及[分阶段扩容与在线评估显存对照](docs/training-p8/README.md)。
 
+新建训练默认使用 `legacy` 和 FP32。P8 报告中的“常规组”显式启用了 `--preset mrnf --compact-sh --sparse-sh`，压缩组另加 `--compact-adam`。各阶段的启用条件、大图显存短测和剩余工作见 [P9 计划](docs/training-p9/README.md)。
+
 ### 多视角评测
 
 自适应 MRNF 训练默认使用 [warp 归约](docs/mrnf-warp/README.md)合并反向合成的密度统计写入。在 Adam 更新后，[融合内核](docs/mrnf-noise/README.md)原地更新统计窗口和最大半径，并按原随机序列扰动位置。[后续优化](docs/training-hotspots/README.md)进一步合并反向统计归约、延迟 SH 更新和 JPEG 归一化，减少评测临时显存。各报告均包含 garden 和 room 各 30000 步的优化前后对照。
