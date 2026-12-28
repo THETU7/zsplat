@@ -112,10 +112,13 @@ void Trainer::commit_rows(State& next,
                     prefix.zero_();
                 else if (gather) {
 #ifdef BUILD_CUDA_MODULE
+                    const bool inplace_sh =
+                        group == kShRest &&
+                        plan->mapping != DensityPlan::Mapping::General;
                     density_cuda::write_density_rows(
                         *plan,
                         static_cast<size_t>(group),
-                        alias ? snapshot(value) : value,
+                        alias && !inplace_sh ? snapshot(value) : value,
                         prefix,
                         moment);
 #else

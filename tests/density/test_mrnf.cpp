@@ -10,6 +10,52 @@
 
 namespace zsplat_test {
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, InPlaceSHRefillAndOrderedCompactionMatchSnapshot) {
+    using Mapping = zsplat::DensityPlan::Mapping;
+    const zt::Device cuda(zt::kCUDA);
+    for (const auto mode : {Mapping::Refill, Mapping::Compact}) {
+        // Cross the 4 MiB chunk boundary even with one-byte moments.
+        const int64_t n = mode == Mapping::Refill ? 7 : 100003;
+        std::vector<int64_t> rows(n);
+        if (mode == Mapping::Refill)
+            rows = {3, 1, 2, 3, 2, 5, 1};
+        else
+            for (int64_t i = 0; i < n; ++i) rows[i] = i + 2;
+        zsplat::DensityPlan plan;
+        plan.mapping = mode;
+        plan.index = zt::from_blob(
+                         rows.data(), {n}, zt::TensorOptions().dtype(zt::kLong))
+                         .to(cuda);
+        plan.keep = zt::ones({n, 1}, plan.index.options().dtype(zt::kBool));
+        if (mode == Mapping::Refill) {
+            plan.keep.fill_(false);
+            plan.keep[5].fill_(true);
+        }
+        const auto before = mode == Mapping::Refill ? n - 1 : n + 2;
+        for (auto type : {zt::kByte, zt::kHalf, zt::kBFloat16}) {
+            const bool moment = type != zt::kHalf;
+            auto data = zt::empty({std::max(n, before), 15, 3},
+                                  zt::TensorOptions().dtype(type));
+            auto* raw = static_cast<unsigned char*>(data.data_ptr());
+            for (std::size_t i = 0; i < data.numel() * data.element_size(); ++i)
+                raw[i] = static_cast<unsigned char>(i * 37 + i / 256);
+            auto storage = data.to(cuda);
+            auto src = storage.slice(0, 0, before);
+            auto dst = storage.slice(0, 0, n);
+            auto expected = zt::empty_like(dst);
+            zsplat::density_cuda::write_density_rows(
+                plan, 5, src, expected, moment);
+            zsplat::density_cuda::write_density_rows(plan, 5, src, dst, moment);
+            const auto a = dst.cpu(), b = expected.cpu();
+            const auto* first = static_cast<const unsigned char*>(a.data_ptr());
+            EXPECT_TRUE(
+                std::equal(first,
+                           first + a.numel() * a.element_size(),
+                           static_cast<const unsigned char*>(b.data_ptr())));
+        }
+    }
+}
+
 TEST_F(TrainingTest, MrnfEntropyUsesFullVisibilityCounts) {
     const zt::Device device(zt::kCUDA);
     const auto cloud = test_cloud(device, 0);
@@ -222,7 +268,11 @@ TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {
             grow,
             first);
     };
+    using Mapping = zsplat::DensityPlan::Mapping;
+    EXPECT_EQ(run(n, 1000, true).mapping, Mapping::General);
+    o.compact_sh = true;
     auto full = run(n, 1000, true);
+    EXPECT_EQ(full.mapping, Mapping::Refill);
     EXPECT_EQ(full.first_cap, 1000);
     EXPECT_EQ(step.retired, 3);
     EXPECT_EQ(step.pruned, 3);
@@ -233,6 +283,17 @@ TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {
     for (int i = 0; i < n; i++) {
         EXPECT_GE(ids[i].item<int64_t>(), 0);
         EXPECT_LT(ids[i].item<int64_t>(), n);
+    }
+    const auto keep = full.keep.cpu();
+    for (int i = 0; i < n; ++i) {
+        const auto parent = ids.data_ptr<int64_t>()[i];
+        ASSERT_GE(parent, 0);
+        ASSERT_LT(parent, n);
+        EXPECT_EQ(ids.data_ptr<int64_t>()[parent], parent);
+        if (parent != i) {
+            EXPECT_FALSE(keep.data_ptr<bool>()[i]);
+            EXPECT_FALSE(keep.data_ptr<bool>()[parent]);
+        }
     }
     EXPECT_EQ(ids[199].item<int64_t>(), 199);
     EXPECT_EQ(ids[198].item<int64_t>(), 198);
@@ -267,6 +328,18 @@ TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {
     auto late = run(n, 28000, false, 1000);
     EXPECT_EQ(step.pruned, 1);
     EXPECT_EQ(step.split + step.exchanged, 0);
+    ASSERT_EQ(late.mapping, Mapping::Compact);
+    const auto compact = late.index.cpu();
+    const auto retained = late.keep.cpu();
+    for (int64_t i = 0; i < compact.numel(); ++i) {
+        EXPECT_GE(compact.data_ptr<int64_t>()[i], i);
+        EXPECT_TRUE(retained.data_ptr<bool>()[i]);
+    }
+    l.slice(0, 60, n).fill_(-12);
+    const auto partial = run(n, 1000, true);
+    ASSERT_GT(step.refilled, 0);
+    ASSERT_LT(step.refilled, step.pruned);
+    EXPECT_EQ(partial.mapping, Mapping::General);
     EXPECT_LT(late.shrink[195][0].item<float>(), -.1F);
 }
 

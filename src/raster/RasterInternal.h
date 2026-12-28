@@ -17,6 +17,27 @@ constexpr uint64_t kReplayInterval = 8;
 // One MRNF step, one stream. The sort input, DSSIM adjoints and screen
 // derivatives have disjoint lifetimes. The inverse map survives all three.
 struct RasterWorkspace {
+    // In ztensor's 1 MiB bucket range, key capacity to the full cloud
+    // rather than caching one block for each camera's visible count.
+    // The tail can still be used by dense gradients. Beyond 16 MiB the
+    // allocator already groups requests in steps of at least 16 MiB.
+    static constexpr int64_t capacity(int64_t pixels,
+                                      int64_t rows,
+                                      int64_t visible_rows) {
+        constexpr int64_t mib = (1 << 20) / sizeof(float);
+        const auto image = 9 * pixels;
+        const auto screen = width * visible_rows;
+        const auto required = image > screen ? image : screen;
+        if (image >= width * rows || required > 16 * mib || width * rows <= mib)
+            return required;
+        // Use an intermediate 12 MiB tier to avoid holding 16 MiB for
+        // the common case where the screen rows occupy less than 12 MiB.
+        if (width * rows <= 2 * mib) return 2 * mib;
+        if (width * rows <= 4 * mib) return 4 * mib;
+        if (width * rows <= 8 * mib) return 8 * mib;
+        return required <= 12 * mib ? 12 * mib : 16 * mib;
+    }
+
     zt::Tensor scratch, index;
     int64_t visible = 0;
     static constexpr int width = 16;  // conic4, center2, rgb3, scores2, stats5

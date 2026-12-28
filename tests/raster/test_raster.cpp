@@ -527,6 +527,32 @@ TEST(RasterRender, BinsVisibleGaussiansAndSortsByTileThenDepth) {
     }
 }
 
+TEST(RasterWorkspace, BoundsCameraDependentStorage) {
+    using Work = zsplat::RasterWorkspace;
+    constexpr int64_t mib = (1 << 20) / sizeof(float);
+    constexpr int64_t pixels = 389 * 259;
+    for (int64_t visible : {1, 56000, 170000, 196608}) {
+        EXPECT_EQ(Work::capacity(pixels, 500000, visible), 12 * mib);
+    }
+    EXPECT_EQ(Work::capacity(pixels, 500000, 196609), 16 * mib);
+    EXPECT_EQ(Work::capacity(pixels, 500000, 262144), 16 * mib);
+    EXPECT_EQ(Work::capacity(pixels, 500000, 262145), 16 * 262145);
+    EXPECT_EQ(Work::capacity(1, 16384, 7), 16 * 7);
+    EXPECT_EQ(Work::capacity(1, 16385, 7), 2 * mib);
+    EXPECT_EQ(Work::capacity(1, 112627, 70000), 8 * mib);
+    EXPECT_EQ(Work::capacity(1297 * 840, 500000, 7), 9 * 1297 * 840);
+    for (int64_t rows : {3, 10000, 33000, 100000, 500000, 2000000}) {
+        for (int64_t n = 1; n <= rows; n *= 2) {
+            for (int64_t p : {1, 100000, 500000, 4000000}) {
+                const auto size = Work::capacity(p, rows, n);
+                const auto minimum = std::max(9 * p, Work::width * n);
+                ASSERT_GE(size, minimum);
+                ASSERT_LE(size, std::max(minimum, 16 * mib));
+            }
+        }
+    }
+}
+
 TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
     CloudSpec spec{};
     // The two near Gaussians tie. Culled IDs between or ahead of visible
@@ -564,6 +590,29 @@ TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
         zsplat::render(cloud, camera, packed_options, packed, packed_image);
         zsplat::render(
             cloud, camera, two_stage_options, two_stage, two_stage_image);
+        compare_indices(packed.point_list, two_stage.point_list);
+        compare_indices(packed.tile_ranges, two_stage.tile_ranges);
+        compare_indices(packed.n_contrib, two_stage.n_contrib);
+        EXPECT_EQ((packed_image - two_stage_image).abs().max().item<float>(),
+                  0);
+
+        // Tiny images force allocation fallbacks. The wide image has
+        // enough room for both independent sorts and their CUB storage.
+        zsplat::RasterWorkspace work;
+        zsplat::RasterForward::run(cloud,
+                                   camera,
+                                   two_stage_options,
+                                   two_stage,
+                                   two_stage_image,
+                                   zsplat::RasterForward::Storage::Borrow,
+                                   nullptr,
+                                   &work);
+        ASSERT_GT(work.visible, 0);
+        EXPECT_EQ(work.scratch.numel(),
+                  zsplat::RasterWorkspace::capacity(
+                      width, cloud.size(), work.visible));
+        EXPECT_FALSE(two_stage.point_offsets.defined());
+        EXPECT_FALSE(two_stage.conic.defined());
         compare_indices(packed.point_list, two_stage.point_list);
         compare_indices(packed.tile_ranges, two_stage.tile_ranges);
         compare_indices(packed.n_contrib, two_stage.n_contrib);

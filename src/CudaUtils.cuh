@@ -50,7 +50,9 @@ void stable_radix_sort(const zt::TensorOptions& options,
                        int* sorted_points,
                        int count,
                        int end_bit,
-                       cudaStream_t stream) {
+                       cudaStream_t stream,
+                       void* workspace = nullptr,
+                       size_t available = 0) {
     size_t bytes = 0;
     ZT_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(nullptr,
                                                   bytes,
@@ -62,9 +64,13 @@ void stable_radix_sort(const zt::TensorOptions& options,
                                                   0,
                                                   end_bit,
                                                   stream));
-    auto scratch =
-        zt::empty({static_cast<int64_t>(bytes)}, options.dtype(zt::kByte));
-    ZT_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(scratch.data_ptr(),
+    zt::Tensor scratch;
+    if (!workspace || bytes > available) {
+        scratch =
+            zt::empty({static_cast<int64_t>(bytes)}, options.dtype(zt::kByte));
+        workspace = scratch.data_ptr();
+    }
+    ZT_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(workspace,
                                                   bytes,
                                                   keys,
                                                   sorted_keys,

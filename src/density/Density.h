@@ -28,7 +28,7 @@ int64_t igs_target(const TrainingOptions&, int64_t initial, uint64_t iteration);
 namespace density_cuda {
 int64_t free_bytes(const zt::Device&);
 void synchronize_refine(const zt::Device&);
-// Staged Adam outputs must be disjoint from the destination prefix.
+// Only compressed SH with a proven Refill or Compact mapping may alias.
 void write_density_rows(const DensityPlan&,
                         size_t group,
                         const zt::Tensor& source,

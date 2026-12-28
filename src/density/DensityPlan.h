@@ -12,6 +12,10 @@ struct DensityPlan {
     // Parentless rows appended after the gather, in Trainer parameter order.
     // An undefined index preserves existing rows, an empty one removes all.
     DensityParameters seeds{};
+    // Refill leaves every donor at its own index. In a pure compaction
+    // index[i] >= i and every surviving row retains its moments.
+    enum class Mapping { General, Refill, Compact };
+    Mapping mapping = Mapping::General;
 };
 void apply_density_plan(const DensityPlan& plan,
                         DensityParameters& parameters,

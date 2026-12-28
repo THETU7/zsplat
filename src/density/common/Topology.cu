@@ -25,6 +25,16 @@ __global__ void gather_sh(int64_t count,
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto row = i / width;
+    if (source == dest) {
+        // Refill only. A donor never reads a reset moment: both sides
+        // of a split reset. Parameter writers only read unchanged rows.
+        if (keep) {
+            if (!keep[row]) dest[i] = 0;
+        } else if (index[row] != row) {
+            dest[i] = source[index[row] * width + i % width];
+        }
+        return;
+    }
     dest[i] = keep && !keep[row] ? 0 : source[index[row] * width + i % width];
 }
 __global__ void gather_density(int64_t count,
@@ -64,16 +74,54 @@ void write_density_rows(const DensityPlan& plan,
                  "invalid compact SH gather");
         auto launch = [&](auto tag) {
             using Word = decltype(tag);
-            gather_sh<Word><<<(count + kBlockSize - 1) / kBlockSize,
-                              kBlockSize,
-                              0,
-                              zt::cuda::GetStream()>>>(
-                count,
-                int(count / plan.index.numel()),
-                plan.index.data_ptr<int64_t>(),
-                moment ? plan.keep.data_ptr<bool>() : nullptr,
-                static_cast<const Word*>(source.data_ptr()),
-                static_cast<Word*>(destination.data_ptr()));
+            const auto* src = static_cast<const Word*>(source.data_ptr());
+            auto* dst = static_cast<Word*>(destination.data_ptr());
+            const auto* index = plan.index.data_ptr<int64_t>();
+            const int64_t rows = plan.index.numel();
+            const int width = int(count / rows);
+            ZT_CHECK(width > 0 && width <= 45 && rows * width == count,
+                     "invalid compact row width");
+            const auto stream = zt::cuda::GetStream();
+            if (src == dst && plan.mapping == DensityPlan::Mapping::Compact) {
+                // Later chunks can only read at or above their own start.
+                // Stage one chunk before writing it back on the same stream.
+                constexpr int64_t bytes = 4 << 20;
+                const int64_t batch =
+                    std::min<int64_t>(rows, bytes / (sizeof(Word) * width));
+                auto buffer = zt::empty({batch * width}, source.options());
+                for (int64_t start = 0; start < rows; start += batch) {
+                    const auto n = std::min(rows - start, batch) * width;
+                    gather_sh<Word>
+                        <<<(n + kBlockSize - 1) / kBlockSize,
+                           kBlockSize,
+                           0,
+                           stream>>>(n,
+                                     width,
+                                     index + start,
+                                     nullptr,
+                                     src,
+                                     static_cast<Word*>(buffer.data_ptr()));
+                    ZT_CUDA_GET_LAST_ERROR("compact SH chunk");
+                    ZT_CUDA_CHECK(cudaMemcpyAsync(dst + start * width,
+                                                  buffer.data_ptr(),
+                                                  n * sizeof(Word),
+                                                  cudaMemcpyDeviceToDevice,
+                                                  stream));
+                }
+                return;
+            }
+            ZT_CHECK(src != dst || plan.mapping == DensityPlan::Mapping::Refill,
+                     "unsafe in-place SH gather");
+            gather_sh<Word>
+                <<<(count + kBlockSize - 1) / kBlockSize,
+                   kBlockSize,
+                   0,
+                   stream>>>(count,
+                             width,
+                             index,
+                             moment ? plan.keep.data_ptr<bool>() : nullptr,
+                             src,
+                             dst);
         };
         if (source.element_size() == 1)
             launch(uint8_t{});

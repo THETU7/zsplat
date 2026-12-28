@@ -1649,6 +1649,33 @@ void launch_preprocess(const zt::Tensor& means,
     ZT_CUDA_GET_LAST_ERROR("zsplat raster_preprocess kernel launch");
 }
 
+// Each sort runs on the training stream. Restart the cursor between
+// sorts. Keep CUB's temporary storage aligned like a CUDA allocation.
+struct SortScratch {
+    explicit SortScratch(RasterWorkspace* work) {
+        if (work) {
+            data = static_cast<char*>(work->scratch.data_ptr());
+            bytes = work->scratch.numel() * sizeof(float);
+        }
+    }
+    void* take(int64_t count,
+               size_t element_bytes,
+               const zt::TensorOptions& options,
+               zt::Tensor& fallback) {
+        const size_t padded = (count * element_bytes + 255) & ~size_t(255);
+        if (padded > bytes) {
+            fallback = zt::empty({count}, options);
+            return fallback.data_ptr();
+        }
+        auto* result = data;
+        data += padded;
+        bytes -= padded;
+        return result;
+    }
+    char* data = nullptr;
+    size_t bytes = 0;
+};
+
 template<typename Key>
 void sort_tile_instances(RenderContext& context,
                          const zt::Tensor& offsets,
@@ -1662,18 +1689,14 @@ void sort_tile_instances(RenderContext& context,
     constexpr auto key_type = sizeof(Key) == sizeof(uint64_t)   ? zt::kLong
                               : sizeof(Key) == sizeof(uint32_t) ? zt::kInt
                                                                 : zt::kShort;
-    auto keys = zt::empty({instances}, options.dtype(key_type));
-    auto sorted_keys = zt::empty({instances}, options.dtype(key_type));
-    zt::Tensor points;
-    int* point_data;
-    if (work && work->scratch.numel() >= instances)
-        point_data = static_cast<int*>(work->scratch.data_ptr());
-    else {
-        points = zt::empty({instances}, options.dtype(zt::kInt));
-        point_data = points.data_ptr<int>();
-    }
-    auto* keys_ptr = static_cast<Key*>(keys.data_ptr());
-    auto* sorted_keys_ptr = static_cast<Key*>(sorted_keys.data_ptr());
+    SortScratch storage(work);
+    zt::Tensor points, keys, sorted_keys;
+    auto* point_data = static_cast<int*>(
+        storage.take(instances, sizeof(int), options.dtype(zt::kInt), points));
+    auto* keys_ptr = static_cast<Key*>(
+        storage.take(instances, sizeof(Key), options.dtype(key_type), keys));
+    auto* sorted_keys_ptr = static_cast<Key*>(storage.take(
+        instances, sizeof(Key), options.dtype(key_type), sorted_keys));
     auto kernel = context.options.stop_the_pop_binning &&
                           context.options.tight_tile_culling
                       ? emit_instances<Key, true>
@@ -1700,7 +1723,9 @@ void sort_tile_instances(RenderContext& context,
                       context.point_list.data_ptr<int>(),
                       instances,
                       end_bit,
-                      stream);
+                      stream,
+                      storage.data,
+                      storage.bytes);
     identify_tile_ranges<<<blocks_for(instances), kBlockSize, 0, stream>>>(
         instances,
         sorted_keys_ptr,
@@ -1793,28 +1818,10 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
         return;
     }
 
-    auto ordered_ids = zt::empty({visible_count}, index_options);
-    auto counts = zt::empty({visible_count}, long_options);
-    {
-        auto depth_keys = zt::empty({visible_count}, index_options);
-        auto sorted_depth = zt::empty({visible_count}, index_options);
-        auto* keys_ptr = static_cast<uint32_t*>(depth_keys.data_ptr());
-        gather_depth_keys<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
-            visible_count,
-            visible_ids.data_ptr<int>(),
-            context.depths.data_ptr<float>(),
-            keys_ptr);
-        ZT_CUDA_GET_LAST_ERROR("zsplat gather_depth_keys kernel launch");
-        stable_radix_sort(options,
-                          keys_ptr,
-                          static_cast<uint32_t*>(sorted_depth.data_ptr()),
-                          visible_ids.data_ptr<int>(),
-                          ordered_ids.data_ptr<int>(),
-                          visible_count,
-                          31,  // Positive finite depths share a zero sign bit.
-                          stream);
-    }
     if (work) {
+        // Borrowed MRNF context only. These outputs have no more readers.
+        context.point_offsets = {};
+        context.conic = {};
         work->visible = visible_count;
         work->index = zt::empty({count}, index_options);
         auto* index = work->index.data_ptr<int>();
@@ -1826,11 +1833,37 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
         const int64_t pixels =
             int64_t(context.camera.width) * context.camera.height;
         work->scratch =
-            zt::empty({std::max<int64_t>(
-                          9 * pixels, RasterWorkspace::width * work->visible)},
+            zt::empty({RasterWorkspace::capacity(pixels, count, visible_count)},
                       options.dtype(zt::kFloat));
     }
+    auto ordered_ids = zt::empty({visible_count}, index_options);
+
+    {
+        SortScratch storage(work);
+        zt::Tensor depth_keys, sorted_depth;
+        auto* keys_ptr = static_cast<uint32_t*>(storage.take(
+            visible_count, sizeof(uint32_t), index_options, depth_keys));
+        auto* sorted_ptr = static_cast<uint32_t*>(storage.take(
+            visible_count, sizeof(uint32_t), index_options, sorted_depth));
+        gather_depth_keys<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
+            visible_count,
+            visible_ids.data_ptr<int>(),
+            context.depths.data_ptr<float>(),
+            keys_ptr);
+        ZT_CUDA_GET_LAST_ERROR("zsplat gather_depth_keys kernel launch");
+        stable_radix_sort(options,
+                          keys_ptr,
+                          sorted_ptr,
+                          visible_ids.data_ptr<int>(),
+                          ordered_ids.data_ptr<int>(),
+                          visible_count,
+                          31,  // Positive finite depths share a zero sign bit.
+                          stream,
+                          storage.data,
+                          storage.bytes);
+    }
     visible_ids = {};
+    auto counts = zt::empty({visible_count}, long_options);
     const auto* order = ordered_ids.data_ptr<int>();
     gather_tile_counts<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
         visible_count,

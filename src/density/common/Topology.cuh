@@ -127,6 +127,14 @@ DensityPlan finish_plan(const MapRequest& request,
                      zt::empty({size, 3}, opt)};
     plan.logits = zt::empty({size, 1}, opt);
     plan.first_cap = first_cap;
+    // mark_slots keeps every slot when all holes are filled. Without
+    // births the prefix sum instead packs survivors in increasing order.
+    if (config.adaptive_mrnf() && config.compact_sh) {
+        if (births >= holes)
+            plan.mapping = DensityPlan::Mapping::Refill;
+        else if (!births)
+            plan.mapping = DensityPlan::Mapping::Compact;
+    }
     plan.window = zt::zeros({size, config.window_width()}, opt);
     if (size) {
         Outputs out{plan.index.data_ptr<int64_t>(),

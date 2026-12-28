@@ -1,0 +1,11 @@
+scene,variant,max_pool_before_2471_mib,peak_events
+room,p5,544.0,49
+room,old,576.0,52
+room,new,544.0,48
+room,oldc,416.0,117
+room,newc,384.0,2528
+garden,p5,608.0,21
+garden,old,576.0,28
+garden,new,576.0,17
+garden,oldc,512.0,5
+garden,newc,480.0,546
