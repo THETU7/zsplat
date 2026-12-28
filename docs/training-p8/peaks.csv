@@ -1,0 +1,9 @@
+scene,mode,peak_mib,peak_samples,following_eval_step,other_interval_peak_mib
+garden,old,718,16353,1618,718
+garden,new,686,21025,2424,686
+garden,oldc,686,69,69,654
+garden,newc,654,2456,1380,654
+room,old,664,1794,1184,664
+room,new,640,61,6,640
+room,oldc,600,11535,1564,600
+room,newc,576,63,2,576

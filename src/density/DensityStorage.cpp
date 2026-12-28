@@ -51,7 +51,8 @@ void apply_density_plan(const DensityPlan& plan,
 void Trainer::commit_rows(State& next,
                           int64_t reserved,
                           bool detach,
-                          const DensityPlan* plan) {
+                          const DensityPlan* plan,
+                          int64_t sh_reserved) {
     const auto rows = plan && plan->index.defined()
                           ? plan->index.numel()
                           : next.parameters[kMeans].size(0);
@@ -96,10 +97,15 @@ void Trainer::commit_rows(State& next,
                 full = value;
                 return;
             }
-            if (replace) {
+            // Only a uniquely owned refill may reuse a staged SH buffer.
+            // Detached snapshots and general permutations stay disjoint.
+            const bool staged =
+                group == kShRest && sh_reserved >= reserved && sh_reserved > 0;
+            const auto target = staged ? sh_reserved : reserved;
+            if (replace && !(staged && full.size(0) >= target)) {
                 auto dims = full.sizes();
                 std::vector<int64_t> shape(dims.begin(), dims.end());
-                shape[0] = reserved;
+                shape[0] = target;
                 full = zt::empty(shape, full.options());
             }
             bool gather = plan && plan->index.defined() && group >= 0;

@@ -271,12 +271,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                       !sparse && pending_sh_.defined()};
     // Full compact training supplies SH separately after geometric culling.
     const auto active = cloud_for(next, direct ? 0 : next.active_sh_degree);
+    // Keep the same scratch allocation classes after the last refinement.
+    // Switching back to dense screen buffers here can strand cached blocks.
     RasterWorkspace workspace;
     auto* work = options_.adaptive_mrnf() &&
                          options_.render.two_stage_tile_sort &&
                          options_.depth == 0 && options_.entropy == 0 &&
-                         !options_.abs_gradient && options_.densify_interval &&
-                         next.iteration < options_.densify_until
+                         !options_.abs_gradient && options_.densify_interval
                      ? &workspace
                      : nullptr;
     RasterForward::run(active,

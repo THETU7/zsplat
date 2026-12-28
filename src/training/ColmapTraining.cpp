@@ -37,23 +37,8 @@ GaussianCloud upload(const GaussianCloud& cloud, const zt::Device& device) {
 HoldoutResult score(const zt::Tensor& image,
                     const zt::Tensor& target,
                     int64_t id) {
-    const auto diff = image.clamp(zt::Scalar(0.0F), zt::Scalar(1.0F)) - target;
-    const float psnr = -10.0F * std::log10((diff * diff).mean().item<float>());
-    // Fixed target-only edge mask: RGB mean change > 0.1 on either axis.
-    auto mask = zt::zeros_like(target[0]);
-    for (int dim : {1, 2}) {
-        auto n = target.size(dim);
-        if (n < 2) continue;
-        auto edge = (target.slice(dim, 1, n) - target.slice(dim, 0, n - 1))
-                        .abs()
-                        .mean({0});
-        auto dst = mask.slice(dim - 1, 1, n);
-        dst.copy_(dst.maximum(edge));
-    }
-    mask = (mask > .1F).to(zt::kFloat);
-    auto edge_mse =
-        ((diff * diff * mask).sum() / (3.F * mask.sum().maximum(1.F)))
-            .item<float>();
+    const auto [mse, edge_mse] = detail::evaluation_mse(image, target);
+    const float psnr = -10.F * std::log10(mse);
     return {id, psnr, edge_mse, {}};
 }
 using Clock = std::chrono::steady_clock;
@@ -139,9 +124,12 @@ struct Benchmark {
         if (export_images) std::filesystem::create_directories(dir);
         for (size_t i = 0; i < held; ++i) {
             auto& v = views[i];
+            // The renderer owns a fresh image. Reuse it for metrics and
+            // export, and decode the target after raster scratch retires.
+            auto image = render_at(i);
+            image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
             auto target = decoder.load((c.images / v.name).string(),
                                        v.camera.intrinsics());
-            auto image = render_at(i).clamp(zt::Scalar(0.F), zt::Scalar(1.F));
             float ssim =
                 1.F -
                 2.F * detail::evaluation_dssim(image, target).item<float>();
@@ -355,7 +343,8 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         TrainingEvaluation::prepare(trainer).render(holdout.camera);
     const auto target = decoder.load((config.images / holdout.name).string(),
                                      holdout.camera.intrinsics());
-    auto result = score(image, target, holdout.id);
+    auto result = score(
+        image.clamp(zt::Scalar(0.F), zt::Scalar(1.F)), target, holdout.id);
     result.rgb = image.cpu();
     return {true, result, rate};
 }

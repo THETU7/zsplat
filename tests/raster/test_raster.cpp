@@ -1181,6 +1181,33 @@ TEST(RasterBackward, ReuseSortAndLossStorageForVisibleRows) {
             (packed.rotations[i] - full.rotations[i]).abs().max().item<float>(),
             1e-5F);
     }
+    // Keep the packed screen layout when the MRNF window closes. Dirty
+    // the old score region, now available for dense parameter gradients.
+    work.scratch.fill_(13.F);
+    Backward::run(context,
+                  reference,
+                  packed,
+                  Backward::Density::None,
+                  {},
+                  nullptr,
+                  Backward::Mode::Masked,
+                  &work);
+    EXPECT_FALSE(packed.density_scores.defined());
+    EXPECT_FALSE(packed.density_stats.defined());
+    EXPECT_EQ(packed.means.data_ptr<float>(),
+              work.scratch.data_ptr<float>() + 9 * work.visible);
+    for (int i : {0, 1, 3, 5}) {
+        for (auto field : {&zsplat::RenderGradients::means,
+                           &zsplat::RenderGradients::sh_dc,
+                           &zsplat::RenderGradients::log_scales,
+                           &zsplat::RenderGradients::rotations,
+                           &zsplat::RenderGradients::opacity_logits})
+            EXPECT_LT(((packed.*field)[i] - (full.*field)[i])
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      1e-5F);
+    }
     const auto hidden =
         make_cloud(single_gaussian({0, 0, -2}, {-2, -2, -2}, {1, 0, 0, 0}, 0));
     Forward::run(hidden,

@@ -13,6 +13,8 @@ zt::Tensor training_photometric(const zt::Tensor&,
                                 zt::Tensor*,
                                 const zt::Tensor&);
 #ifdef BUILD_CUDA_MODULE
+// Clamped RGB prediction and target. Returns global and target-edge MSE.
+std::array<float, 2> evaluation_mse(const zt::Tensor&, const zt::Tensor&);
 zt::Tensor evaluation_dssim(const zt::Tensor&, const zt::Tensor&);
 zt::Tensor photometric_cuda(const zt::Tensor&,
                             const zt::Tensor&,

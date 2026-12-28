@@ -20,6 +20,15 @@ TEST(RefineBudgetTest, BoundedReserveRespectsExpansionAndReuse) {
     EXPECT_EQ(limits.capacity(250000, 250000, memory, 1, 500000, true), 252000);
 }
 
+TEST(RefineBudgetTest, StageSHOnlyWithinNearCapBudget) {
+    zsplat::RefineBudget limits{{}, 300000};
+    EXPECT_EQ(limits.sh_capacity(200000, 250000, 500000, 494), 500000);
+    EXPECT_EQ(limits.sh_capacity(200000, 249999, 500000, 494), 249999);
+    EXPECT_EQ(limits.sh_capacity(200000, 250000, 500000, 600), 250000);
+    --limits.expansion;
+    EXPECT_EQ(limits.sh_capacity(200000, 250000, 500000, 494), 250000);
+}
+
 TEST_F(TrainingTest, TopologyReordersMomentsAndAppendsIndependentSeeds) {
     for (int degree : {0, 1}) {
         auto cloud = test_cloud(zt::Device(zt::kCPU), degree);

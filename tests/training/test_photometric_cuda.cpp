@@ -34,6 +34,51 @@ void check_loss(const zt::Tensor& x,
     }
 }
 
+TEST_F(TrainingTest, HoldoutMseMatchesTargetOnlyEdgeMask) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto opt = zt::TensorOptions().device(cuda);
+    for (int h : {1, 3, 33}) {
+        for (int w : {1, 17, 42}) {
+            auto target = zt::zeros({3, h, w + 1}, opt);
+            if (w > 1) target[0].slice(1, 1, w).fill_(.75F);
+            if (h > 1) target[2].slice(0, 1, h).fill_(.75F);
+            target = target.slice(2, 0, w);
+            auto image = zt::full({3, h, w}, .25F, opt);
+            image[1][0][0].fill_(1.F);
+            const auto errors = zsplat::detail::evaluation_mse(image, target);
+            const auto diff = image - target;
+            const auto squared = diff * diff;
+            auto mask = zt::zeros({h, w}, opt);
+            for (int dim : {1, 2}) {
+                const auto n = target.size(dim);
+                if (n == 1) continue;
+                auto edge =
+                    (target.slice(dim, 1, n) - target.slice(dim, 0, n - 1))
+                        .abs()
+                        .mean({0});
+                auto dst = mask.slice(dim - 1, 1, n);
+                dst.copy_(dst.maximum(edge));
+            }
+            mask = (mask > .1F).to(zt::kFloat);
+            EXPECT_NEAR(errors[0], squared.mean().item<float>(), 1e-6F);
+            EXPECT_NEAR(
+                errors[1],
+                ((squared * mask).sum() / (3.F * mask.sum().maximum(1.F)))
+                    .item<float>(),
+                1e-6F);
+            const auto exact = zsplat::detail::evaluation_mse(target, target);
+            EXPECT_EQ(exact[0], 0.F);
+            EXPECT_EQ(exact[1], 0.F);
+        }
+    }
+    auto flat = zt::zeros({3, 1, 2}, opt);
+    flat.slice(2, 1, 2).fill_(.1F);
+    EXPECT_EQ(zsplat::detail::evaluation_mse(zt::ones_like(flat), flat)[1],
+              0.F);
+    EXPECT_ANY_THROW(zsplat::detail::evaluation_mse(flat, flat[0]));
+    EXPECT_ANY_THROW(zsplat::detail::evaluation_mse(flat, flat.cpu()));
+}
+
 TEST_F(TrainingTest, FusedPhotometricMatchesTensorPath) {
     // Reproducible inputs across runs.
     std::mt19937 rng(42);  // NOLINT(bugprone-random-generator-seed)

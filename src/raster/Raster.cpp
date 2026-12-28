@@ -66,10 +66,11 @@ RenderCamera make_render_camera(const PinholeCamera& camera) {
 
 }  // namespace
 
-void raster_preprocess(const GaussianCloud& cloud,
+static void preprocess(const GaussianCloud& cloud,
                        const PinholeCamera& camera,
                        const RenderOptions& options,
-                       RenderContext& context) {
+                       RenderContext& context,
+                       [[maybe_unused]] bool image_only) {
     ZT_CHECK(std::isfinite(options.mip_variance) && options.mip_variance >= 0,
              "Mip variance must be finite and nonnegative");
     const zt::Tensor& means = cloud.means();
@@ -99,14 +100,19 @@ void raster_preprocess(const GaussianCloud& cloud,
     const int64_t n = cloud.size();
     next.means2D = zt::empty({n, 2}, float_options);
     next.depths = zt::empty({n}, float_options);
-    next.cov3D = zt::empty({n, 6}, float_options);
-    next.conic = zt::empty({n, 3}, float_options);
+    // Image-only rendering never consumes covariance, the separate conic
+    // or the SH clamp flags. Retain conic_opacity for compositing.
+    if (!image_only) {
+        next.cov3D = zt::empty({n, 6}, float_options);
+        next.conic = zt::empty({n, 3}, float_options);
+    }
     next.conic_opacity = zt::empty({n, 4}, float_options);
     if (options.mip_variance > 0)
         next.mip_state = zt::zeros({n, 4}, float_options);
     next.rgb = zt::empty({n, 3}, float_options);
     const auto device_options = zt::TensorOptions().device(means.device());
-    next.clamped = zt::empty({n, 3}, device_options.dtype(zt::kBool));
+    if (!image_only)
+        next.clamped = zt::empty({n, 3}, device_options.dtype(zt::kBool));
     next.radii = zt::empty({n}, device_options.dtype(zt::kInt));
     next.tiles_touched = zt::empty({n}, device_options.dtype(zt::kLong));
 
@@ -127,6 +133,13 @@ void raster_preprocess(const GaussianCloud& cloud,
              "zsplat was built without the CUDA module; rebuild with "
              "-DBUILD_CUDA_MODULE=ON");
 #endif
+}
+
+void raster_preprocess(const GaussianCloud& cloud,
+                       const PinholeCamera& camera,
+                       const RenderOptions& options,
+                       RenderContext& context) {
+    preprocess(cloud, camera, options, context, false);
 }
 
 void render(const GaussianCloud& cloud,
@@ -151,7 +164,7 @@ void RasterForward::run(const GaussianCloud& cloud,
                         CompactSH* compact,
                         RasterWorkspace* work) {
     RenderContext next;
-    raster_preprocess(cloud, camera, options, next);
+    preprocess(cloud, camera, options, next, storage == Storage::ImageOnly);
 #ifdef BUILD_CUDA_MODULE
     const auto device = cloud.means().device();
     const zt::CUDAScopedDevice scoped(device);
@@ -173,6 +186,11 @@ void RasterForward::run(const GaussianCloud& cloud,
                 (storage != Storage::ImageOnly || !compact->pending.defined()),
             "invalid compact SH input");
         raster_cuda::compact_color(*compact, cloud, next);
+    }
+    if (storage == Storage::ImageOnly) {
+        next.depths = {};
+        next.radii = {};
+        next.mip_state = {};
     }
     const auto device_options = zt::TensorOptions().device(device);
     const auto float_options = device_options.dtype(zt::kFloat);
@@ -271,10 +289,11 @@ void RasterBackward::run(const RenderContext& context,
     const auto options = zt::TensorOptions().dtype(zt::kFloat).device(device);
     const int64_t n = context.size;
     RenderGradients next;
+    int64_t offset = 0;
     if (work && work->index.defined()) {
         ZT_CHECK(
-            density == Density::Mrnf && work->index.numel() == n &&
-                work->index.device() == device &&
+            (density == Density::Mrnf || density == Density::None) &&
+                work->index.numel() == n && work->index.device() == device &&
                 work->index.scalar_type() == zt::kInt &&
                 work->index.is_contiguous() && work->scratch.defined() &&
                 work->scratch.scalar_type() == zt::kFloat &&
@@ -284,11 +303,15 @@ void RasterBackward::run(const RenderContext& context,
                 work->scratch.numel() >= RasterWorkspace::width * work->visible,
             "invalid MRNF screen workspace");
         const auto v = work->visible;
-        auto screen = work->scratch.narrow(0, 0, RasterWorkspace::width * v);
+        // After densification, only conic, center and RGB are live.
+        offset = (collect_density ? RasterWorkspace::width : 9) * v;
+        auto screen = work->scratch.narrow(0, 0, offset);
         screen.zero_();
         next.means2D = screen.narrow(0, 4 * v, 2 * v).view({v, 2});
-        next.density_scores = screen.narrow(0, 9 * v, 2 * v).view({v, 2});
-        next.density_stats = screen.narrow(0, 11 * v, 5 * v).view({v, 5});
+        if (collect_density) {
+            next.density_scores = screen.narrow(0, 9 * v, 2 * v).view({v, 2});
+            next.density_stats = screen.narrow(0, 11 * v, 5 * v).view({v, 5});
+        }
     } else {
         work = nullptr;
         next.means2D = zt::zeros({n, 2}, options);
@@ -308,7 +331,6 @@ void RasterBackward::run(const RenderContext& context,
     // On large images the expired DSSIM adjoints may leave substantial
     // space after the packed screen rows. Fit complete dense outputs there
     // without increasing the allocation or changing their row layout.
-    int64_t offset = work ? RasterWorkspace::width * work->visible : 0;
     const auto output = [&](zt::IntArrayRef shape) {
         if (work && overwrite) {
             const auto elements = shape[0] * shape[1];

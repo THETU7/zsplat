@@ -5,11 +5,73 @@
 #include <vector>
 
 #include "density/Density.h"
+#include "training/TrainingEvaluation.h"
 #include "training/TrainingInternal.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, StagedSHSurvivesGrowthAndResumesFromActiveRows) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto base = test_cloud(cuda, 3);
+    auto opacity = zt::full({300, 1}, -4.F, base.means().options());
+    const zsplat::GaussianCloud cloud(base.means().repeat({100, 1}),
+                                      base.log_scales().repeat({100, 1}),
+                                      base.rotations().repeat({100, 1}),
+                                      opacity,
+                                      base.sh_dc().repeat({100, 1}),
+                                      base.sh_rest().repeat({100, 1, 1}),
+                                      3);
+    const zsplat::PinholeCamera camera({4, 3, 4, 4, 2, 1.5F}, {});
+    auto target = zt::full({3, 3, 4}, .8F, opacity.options());
+    for (bool compressed : {false, true}) {
+        auto o = training_preset(Preset::Mrnf, 1, 100, 700);
+        o.compact_sh = o.sparse_sh = true;
+        o.compact_adam = compressed;
+        o.densify_interval = 4;
+        o.grow_fraction = .6F;
+        o.training_views = 4;
+        zsplat::Trainer t(cloud, o);
+        for (int i = 0; i < 4; ++i) t.step(camera, target);
+        ASSERT_EQ(t.capacity(), 556);
+        const auto buffers = [](const auto& trainer) {
+            auto c = zsplat::TrainingEvaluation::prepare(trainer).compact;
+            return std::array<const void*, 3>{c.parameter.data_ptr(),
+                                              c.first.data_ptr(),
+                                              c.second.data_ptr()};
+        };
+        const auto before = buffers(t);
+        t.save_checkpoint(path_.string());
+        auto resumed = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        EXPECT_LT(resumed.capacity(), t.capacity());
+        {
+            auto copy = t;
+            for (int i = 4; i < 8; ++i) copy.step(camera, target);
+            EXPECT_NE(before, buffers(copy));
+            EXPECT_EQ(t.iteration(), 4u);
+            EXPECT_EQ(before, buffers(t));
+            EXPECT_EQ((t.cloud().sh_rest() - resumed.cloud().sh_rest())
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      0.F);
+        }
+        for (int i = 4; i < 8; ++i) {
+            auto a = t.step(camera, target);
+            auto b = resumed.step(camera, target);
+            EXPECT_EQ(a.gaussians, b.gaussians);
+            EXPECT_FLOAT_EQ(a.loss, b.loss);
+        }
+        ASSERT_EQ(t.capacity(), 700);
+        EXPECT_EQ(before, buffers(t));
+        EXPECT_EQ((t.cloud().sh_rest() - resumed.cloud().sh_rest())
+                      .abs()
+                      .max()
+                      .item<float>(),
+                  0.F);
+    }
+}
+
 TEST_F(TrainingTest, InPlaceSHRefillAndOrderedCompactionMatchSnapshot) {
     using Mapping = zsplat::DensityPlan::Mapping;
     const zt::Device cuda(zt::kCUDA);

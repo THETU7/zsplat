@@ -257,7 +257,8 @@ private:
     void commit_rows(State& next,
                      int64_t capacity,
                      bool detach,
-                     const struct DensityPlan* plan);
+                     const struct DensityPlan* plan,
+                     int64_t sh_reserved = 0);
 
     struct Exposure {
         uint64_t updates = 0;

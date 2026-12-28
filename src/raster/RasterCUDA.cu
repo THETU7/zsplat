@@ -337,13 +337,14 @@ __global__ void preprocess_kernel(int num,
     // Culled Gaussians keep zeroed outputs.
     out_means2d[idx] = make_float2(0.0F, 0.0F);
     out_depths[idx] = 0.0F;
-    for (int i = 0; i < 6; ++i) {
-        out_cov3d[6 * idx + i] = 0.0F;
-    }
+    if (out_cov3d)
+        for (int i = 0; i < 6; ++i) {
+            out_cov3d[6 * idx + i] = 0.0F;
+        }
     for (int i = 0; i < 3; ++i) {
-        out_conic[3 * idx + i] = 0.0F;
+        if (out_conic) out_conic[3 * idx + i] = 0.0F;
         out_rgb[3 * idx + i] = 0.0F;
-        out_clamped[3 * idx + i] = false;
+        if (out_clamped) out_clamped[3 * idx + i] = false;
     }
     out_radii[idx] = 0;
     out_tiles_touched[idx] = 0;
@@ -464,18 +465,20 @@ __global__ void preprocess_kernel(int num,
             color += basis[k] * sh_rest[idx * rest_stride + (k - 1) * 3 + c];
         }
         color += 0.5F;
-        out_clamped[3 * idx + c] = color < 0.0F;
+        if (out_clamped) out_clamped[3 * idx + c] = color < 0.0F;
         out_rgb[3 * idx + c] = color < 0.0F ? 0.0F : color;
     }
 
     out_means2d[idx] = center;
     out_depths[idx] = tz;
-    out_cov3d[6 * idx + 0] = sigma[0][0];
-    out_cov3d[6 * idx + 1] = sigma[0][1];
-    out_cov3d[6 * idx + 2] = sigma[0][2];
-    out_cov3d[6 * idx + 3] = sigma[1][1];
-    out_cov3d[6 * idx + 4] = sigma[1][2];
-    out_cov3d[6 * idx + 5] = sigma[2][2];
+    if (out_cov3d) {
+        out_cov3d[6 * idx + 0] = sigma[0][0];
+        out_cov3d[6 * idx + 1] = sigma[0][1];
+        out_cov3d[6 * idx + 2] = sigma[0][2];
+        out_cov3d[6 * idx + 3] = sigma[1][1];
+        out_cov3d[6 * idx + 4] = sigma[1][2];
+        out_cov3d[6 * idx + 5] = sigma[2][2];
+    }
     const float raw_opacity = 1.0F / (1.0F + expf(-opacity_logits[idx]));
     float opacity = raw_opacity;
     if (mip_state) {
@@ -492,9 +495,11 @@ __global__ void preprocess_kernel(int num,
     }
     const float4 conic =
         make_float4(cyy * det_inv, -cxy * det_inv, cxx * det_inv, opacity);
-    out_conic[3 * idx + 0] = conic.x;
-    out_conic[3 * idx + 1] = conic.y;
-    out_conic[3 * idx + 2] = conic.z;
+    if (out_conic) {
+        out_conic[3 * idx + 0] = conic.x;
+        out_conic[3 * idx + 1] = conic.y;
+        out_conic[3 * idx + 2] = conic.z;
+    }
     out_conic_opacity[idx] = conic;
     out_radii[idx] = radius;
     out_tiles_touched[idx] =
@@ -1445,7 +1450,7 @@ __global__ void color_kernel(int count,
             for (int k = 1; k < 16; ++k)
                 color += basis[k] * values[lane * 45 + 3 * (k - 1) + c];
             color += .5F;
-            clamped[idx * 3 + c] = color < 0;
+            if (clamped) clamped[idx * 3 + c] = color < 0;
             rgb[idx * 3 + c] = color < 0 ? 0 : color;
         }
     }
@@ -1636,14 +1641,14 @@ void launch_preprocess(const zt::Tensor& means,
             : nullptr,
         static_cast<float2*>(context.means2D.data_ptr()),
         static_cast<float*>(context.depths.data_ptr()),
-        static_cast<float*>(context.cov3D.data_ptr()),
-        static_cast<float*>(context.conic.data_ptr()),
+        context.cov3D.defined() ? context.cov3D.data_ptr<float>() : nullptr,
+        context.conic.defined() ? context.conic.data_ptr<float>() : nullptr,
         static_cast<float4*>(context.conic_opacity.data_ptr()),
         context.mip_state.defined()
             ? static_cast<float4*>(context.mip_state.data_ptr())
             : nullptr,
         static_cast<float*>(context.rgb.data_ptr()),
-        static_cast<bool*>(context.clamped.data_ptr()),
+        context.clamped.defined() ? context.clamped.data_ptr<bool>() : nullptr,
         static_cast<int*>(context.radii.data_ptr()),
         context.tiles_touched.data_ptr<int64_t>());
     ZT_CUDA_GET_LAST_ERROR("zsplat raster_preprocess kernel launch");
@@ -2076,7 +2081,8 @@ void compact_color(CompactSH& compact,
             cloud.sh_dc().data_ptr<float>(),
             context.radii.data_ptr<int>(),
             context.rgb.data_ptr<float>(),
-            context.clamped.data_ptr<bool>(),
+            context.clamped.defined() ? context.clamped.data_ptr<bool>()
+                                      : nullptr,
             cuda_detail::compact_buffers(
                 compact.parameter, compact.first, compact.second),
             history(compact));

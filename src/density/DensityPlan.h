@@ -37,6 +37,11 @@ struct AppendBudget {
 struct RefineBudget {
     AppendBudget append;
     int64_t expansion;
+    // Stage the widest group one growth before the remaining rows.
+    int64_t sh_capacity(int64_t rows,
+                        int64_t reserved,
+                        int64_t cap,
+                        int64_t row_bytes) const;
     int64_t capacity(int64_t current,
                      int64_t rows,
                      RefineMemory& memory,

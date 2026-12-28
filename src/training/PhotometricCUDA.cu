@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <limits>
 
 #include "ztensor/zt/cuda/Exception.h"
 #include "ztensor/zt/cuda/Guard.h"
@@ -176,7 +177,67 @@ __global__ void finish(
         *loss = (1.F - weight) * (total.x * inv) +
                 .5F * weight * (1.F - total.y * inv);
 }
+// Each pixel belongs to the edge mask at most once. Compare against
+// the left and upper neighbours only, as in the tensor reference.
+__global__ void errors(const float* image,
+                       const float* target,
+                       int pixels,
+                       int width,
+                       float* partial) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    float2 value{};
+    bool edge = false;
+    if (p < pixels) {
+        float dx = 0.F, dy = 0.F;
+        for (int c = 0; c < 3; ++c) {
+            const int i = p + c * pixels;
+            const float y = target[i];
+            const float d = image[i] - y;
+            value.x += d * d;
+            if (p % width) dx += fabsf(y - target[i - 1]);
+            if (p >= width) dy += fabsf(y - target[i - width]);
+        }
+        edge = fmaxf(dx, dy) / 3.F > .1F;
+        value.y = edge ? value.x : 0.F;
+    }
+    const int count = __syncthreads_count(edge);
+    const auto sums = block_sum(value);
+    if (threadIdx.x == 0) {
+        partial[3 * blockIdx.x] = sums.x;
+        partial[3 * blockIdx.x + 1] = sums.y;
+        partial[3 * blockIdx.x + 2] = float(count);
+    }
+}
 }  // namespace
+
+std::array<float, 2> evaluation_mse(const zt::Tensor& image,
+                                    const zt::Tensor& target) {
+    ZT_CHECK(image.defined() && target.defined() && image.device().is_cuda() &&
+                 image.device() == target.device() &&
+                 image.scalar_type() == zt::kFloat &&
+                 target.scalar_type() == zt::kFloat && image.dim() == 3 &&
+                 image.size(0) == 3 && image.sizes() == target.sizes() &&
+                 image.numel() > 0 &&
+                 image.numel() <= std::numeric_limits<int>::max(),
+             "evaluation requires matching nonempty float32 CUDA RGB images");
+    const zt::CUDAScopedDevice guard(image.device());
+    const int pixels = int(image.numel() / 3);
+    const int blocks = (pixels + kThreads - 1) / kThreads;
+    const auto rgb = image.contiguous();
+    const auto reference = target.contiguous();
+    auto partial = zt::empty({blocks, 3}, image.options());
+    errors<<<blocks, kThreads, 0, zt::cuda::GetStream()>>>(
+        rgb.data_ptr<float>(),
+        reference.data_ptr<float>(),
+        pixels,
+        int(image.size(2)),
+        partial.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("holdout image errors");
+    const auto result = partial.sum({0}).cpu();
+    const auto* sums = result.data_ptr<float>();
+    return {sums[0] / float(image.numel()),
+            sums[1] / (3.F * std::max(1.F, sums[2]))};
+}
 
 zt::Tensor photometric_cuda(const zt::Tensor& prediction,
                             const zt::Tensor& target,

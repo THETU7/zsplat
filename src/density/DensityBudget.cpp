@@ -43,6 +43,18 @@ RefineBudget refine_budget(const TrainingOptions& options,
     budget.rows = std::max(reuse, expand);
     return {budget, expand};
 }
+int64_t RefineBudget::sh_capacity(int64_t rows,
+                                  int64_t reserved,
+                                  int64_t cap,
+                                  int64_t row_bytes) const {
+    // Only anticipate a near-cap reservation we could afford in full
+    // today. Do not change the logical row limit or the append budget.
+    if (reserved < cap && cap <= 2 * reserved && cap - rows <= expansion &&
+        cap <= (256LL << 20) / row_bytes)
+        return cap;
+    return reserved;
+}
+
 int64_t RefineBudget::capacity(int64_t current,
                                int64_t rows,
                                RefineMemory& memory,

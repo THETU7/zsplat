@@ -34,6 +34,7 @@ void Trainer::update_density(State& next,
                              bool detach) {
     DensityPlan plan;
     auto reserved = capacity();
+    int64_t sh_reserved = 0;
 #ifdef BUILD_CUDA_MODULE
     const auto device = next.parameters[kMeans].device();
     density_cuda::synchronize_refine(device);
@@ -81,8 +82,13 @@ void Trainer::update_density(State& next,
         result.appended,
         options_.max_gaussians,
         !detach && options_.compact_sh && options_.adaptive_mrnf());
+    if (reserved > capacity() && !detach && options_.compact_sh &&
+        options_.adaptive_mrnf() &&
+        plan.mapping == DensityPlan::Mapping::Refill)
+        sh_reserved = limits.sh_capacity(
+            n, reserved, options_.max_gaussians, memory.row_bytes);
 #endif
-    commit_rows(next, reserved, detach, &plan);
+    commit_rows(next, reserved, detach, &plan, sh_reserved);
 #ifdef BUILD_CUDA_MODULE
     density_cuda::synchronize_refine(device);
     if (trace_refine_) {
