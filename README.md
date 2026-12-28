@@ -112,7 +112,8 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 
 新建训练可选 `--compact-sh`，高阶 SH 使用 FP16，两组 Adam 动量各用 BF16。
 加上 `--sparse-sh` 可在三阶融合路径延迟不可见行的更新。默认仍为 FP32。
-续训从断点恢复两项设置。用法、精度取舍和 30000 步结果见[高阶 SH 对照](docs/compact-sh/README.md)。
+还可在 `--compact-sh` 基础上使用 `--compact-adam`，将高阶 SH 的两组动量压成每系数共 2 字节，其他参数的两组动量改为 BF16。此选项有损，独立于 `--sparse-sh`，默认关闭。续训从断点恢复这三项设置。
+详见[高阶 SH 对照](docs/compact-sh/README.md)和[工作区复用、可见行反向与 Adam 压缩](docs/training-p6/README.md)。
 
 ### 多视角评测
 

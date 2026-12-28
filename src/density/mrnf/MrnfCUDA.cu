@@ -113,23 +113,25 @@ struct Noise {
 };
 
 __device__ void fold_view(int i,
+                          int row,
                           float* w,
                           const float* scores,
                           const float* stats,
                           const int* radius,
                           float diameter_scale) {
     w[3] *= exp2f(-1.F / 800);
-    float weight = stats[5 * i + 3];
+    if (row < 0) return;
+    float weight = stats[5 * row + 3];
     if (weight > 0) {
-        if (scores[2 * i] > 0) {
-            w[0] += powf(scores[2 * i], .2F);
+        if (scores[2 * row] > 0) {
+            w[0] += powf(scores[2 * row], .2F);
             w[8] += 1;
         }
         w[9] += 1;
         w[10] = fmaxf(w[10], radius[i] * diameter_scale);
-        w[1] += scores[2 * i + 1] / weight;
+        w[1] += scores[2 * row + 1] / weight;
         w[2] += weight;
-        w[3] = fmaxf(w[3], stats[5 * i + 4]);
+        w[3] = fmaxf(w[3], stats[5 * row + 4]);
         w[4] += 1;
     }
 }
@@ -147,7 +149,8 @@ __global__ void fold_mrnf(int n,
                           const int* radius,
                           float diameter_scale,
                           float* max_radius,
-                          Noise noise) {
+                          Noise noise,
+                          const int* index) {
     __shared__ Candidate candidates[kBlockSize];
     __shared__ int count;
     if constexpr (Diffuse) {
@@ -157,7 +160,8 @@ __global__ void fold_mrnf(int n,
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         auto w = window + 11 * i;
-        fold_view(i, w, scores, stats, radius, diameter_scale);
+        fold_view(
+            i, index ? index[i] : i, w, scores, stats, radius, diameter_scale);
         if (max_radius) max_radius[i] = fmaxf(max_radius[i], float(radius[i]));
         if constexpr (Diffuse) {
             // At logit >= -1.5 and lr <= 0.1, sigma is at most
@@ -193,7 +197,8 @@ void launch_fold(zt::Tensor& window,
                  const zt::Tensor& radius,
                  float diameter_scale,
                  float* max_radius,
-                 Noise noise) {
+                 Noise noise,
+                 const zt::Tensor& index = {}) {
     const int n = static_cast<int>(window.size(0));
     ZT_CHECK(radius.defined() && radius.device() == window.device() &&
                  radius.numel() == n && radius.is_contiguous() &&
@@ -209,7 +214,8 @@ void launch_fold(zt::Tensor& window,
         radius.data_ptr<int>(),
         diameter_scale,
         max_radius,
-        noise);
+        noise,
+        index.defined() ? index.data_ptr<int>() : nullptr);
     ZT_CUDA_GET_LAST_ERROR("fold mrnf views");
 }
 }  // namespace
@@ -221,7 +227,8 @@ void update_mrnf(zt::Tensor& window,
                  const zt::Tensor& radius,
                  float diameter_scale,
                  float lr,
-                 uint64_t seed) {
+                 uint64_t seed,
+                 const zt::Tensor& index) {
     const zt::CUDAScopedDevice guard(window.device());
     launch_fold(window,
                 grads.density_stats,
@@ -233,7 +240,8 @@ void update_mrnf(zt::Tensor& window,
                  p[kOpacity].data_ptr<float>(),
                  p[kLogScales].data_ptr<float>(),
                  lr,
-                 seed});
+                 seed},
+                index);
 }
 
 zt::Tensor accumulate_mrnf(const zt::Tensor& previous,

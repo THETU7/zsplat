@@ -58,7 +58,8 @@ zt::Tensor photometric_impl(const zt::Tensor& prediction,
                             const zt::Tensor& target,
                             float dssim_weight,
                             zt::Tensor* image_gradient,
-                            zt::Tensor* contrast_error) {
+                            zt::Tensor* contrast_error,
+                            [[maybe_unused]] const zt::Tensor& scratch = {}) {
     ZT_CHECK(prediction.defined() && target.defined() &&
                  prediction.scalar_type() == zt::kFloat &&
                  target.scalar_type() == zt::kFloat && prediction.dim() == 3 &&
@@ -81,7 +82,8 @@ zt::Tensor photometric_impl(const zt::Tensor& prediction,
                                         dssim_weight,
                                         image_gradient,
                                         contrast_error,
-                                        gaussian_window().data());
+                                        gaussian_window().data(),
+                                        scratch);
     }
 #endif
     zt::Tensor unused;
@@ -93,6 +95,16 @@ zt::Tensor photometric_impl(const zt::Tensor& prediction,
 }
 
 }  // namespace
+
+zt::Tensor detail::training_photometric(const zt::Tensor& prediction,
+                                        const zt::Tensor& target,
+                                        float weight,
+                                        zt::Tensor& gradient,
+                                        zt::Tensor* contrast,
+                                        const zt::Tensor& scratch) {
+    return photometric_impl(
+        prediction, target, weight, &gradient, contrast, scratch);
+}
 
 zt::Tensor photometric_loss(const zt::Tensor& prediction,
                             const zt::Tensor& target,

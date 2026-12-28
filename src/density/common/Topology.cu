@@ -14,13 +14,14 @@ void synchronize_refine(const zt::Device& device) {
 
 // Gather a parameter or Adam buffer directly into its reserved active prefix.
 // Each lane writes one scalar. Scale deltas can be isotropic or per axis.
-// Copy compressed coefficients and moments as raw 16-bit words.
+// Copy compressed coefficients and moments without decoding.
+template<typename Word>
 __global__ void gather_sh(int64_t count,
                           int width,
                           const int64_t* index,
                           const bool* keep,
-                          const uint16_t* source,
-                          uint16_t* dest) {
+                          const Word* source,
+                          Word* dest) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const auto row = i / width;
@@ -57,20 +58,27 @@ void write_density_rows(const DensityPlan& plan,
     const auto& delta = group == 0 ? plan.offsets : plan.shrink;
     bool adjust = !moment && group < 2 && delta.defined();
     auto count = destination.numel();
-    if (source.element_size() == 2) {
-        ZT_CHECK(
-            group == 5 && source.scalar_type() == destination.scalar_type(),
-            "invalid compact SH gather");
-        gather_sh<<<(count + kBlockSize - 1) / kBlockSize,
-                    kBlockSize,
-                    0,
-                    zt::cuda::GetStream()>>>(
-            count,
-            int(count / plan.index.numel()),
-            plan.index.data_ptr<int64_t>(),
-            moment ? plan.keep.data_ptr<bool>() : nullptr,
-            static_cast<const uint16_t*>(source.data_ptr()),
-            static_cast<uint16_t*>(destination.data_ptr()));
+    if (source.element_size() <= 2) {
+        ZT_CHECK((group == 5 || moment) &&
+                     source.scalar_type() == destination.scalar_type(),
+                 "invalid compact SH gather");
+        auto launch = [&](auto tag) {
+            using Word = decltype(tag);
+            gather_sh<Word><<<(count + kBlockSize - 1) / kBlockSize,
+                              kBlockSize,
+                              0,
+                              zt::cuda::GetStream()>>>(
+                count,
+                int(count / plan.index.numel()),
+                plan.index.data_ptr<int64_t>(),
+                moment ? plan.keep.data_ptr<bool>() : nullptr,
+                static_cast<const Word*>(source.data_ptr()),
+                static_cast<Word*>(destination.data_ptr()));
+        };
+        if (source.element_size() == 1)
+            launch(uint8_t{});
+        else
+            launch(uint16_t{});
         ZT_CUDA_GET_LAST_ERROR("write compact SH rows");
         return;
     }

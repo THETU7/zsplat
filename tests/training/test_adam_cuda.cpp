@@ -122,6 +122,50 @@ void check_adam_views(const std::array<zt::Tensor, 4>& inputs,
     }
 }
 
+TEST_F(TrainingTest, CompactSHMomentsEncodeSignZeroAndInactiveBands) {
+    const auto options = zt::TensorOptions().device(zt::Device(zt::kCUDA));
+    auto p = zt::zeros({257, 15, 3}, options.dtype(zt::kHalf));
+    auto first = zt::zeros(p.sizes(), options.dtype(zt::kByte));
+    auto second = zt::zeros_like(first);
+    auto g = zt::ones({257, 3, 3}, options);
+    g.slice(1, 1, 2).fill_(-1.F);
+    g.slice(1, 2, 3).zero_();
+    zsplat::detail::compact_adam_cuda(
+        p, first, second, g, 9, false, .001F, 1, false, nullptr);
+    const auto a = first.cpu(), b = second.cpu();
+    for (int i = 0; i < 257 * 45; ++i) {
+        const auto m = a.data_ptr<uint8_t>()[i], v = b.data_ptr<uint8_t>()[i];
+        if (i % 45 >= 6) {
+            ASSERT_EQ(m, 0);
+            ASSERT_EQ(v, 0);
+            continue;
+        }
+        EXPECT_EQ(bool(m & 128), i % 45 >= 3);
+        // First step with unit gradient has |m|=0.1, v=0.001.
+        // Both stored codes must be adjacent to their exact values.
+        EXPECT_TRUE((m & 127) == 80 || (m & 127) == 81);
+        EXPECT_TRUE(v == 172 || v == 173);
+    }
+}
+
+TEST_F(TrainingTest, CompactAdamMatchesFirstStepAndDecaysMaskedHistory) {
+    const auto opts = zt::TensorOptions().device(zt::Device(zt::kCUDA));
+    auto a = zt::zeros({257, 3}, opts), b = a.clone();
+    auto m = zt::zeros_like(a), v = m.clone();
+    auto u = zt::zeros({257, 3}, opts.dtype(zt::kBFloat16)), w = u.clone();
+    const auto mask = zt::ones({257}, opts.dtype(zt::kInt));
+    auto g = zt::full_like(a, .03F);
+    zsplat::detail::adam_cuda(a, m, v, g, .01F, 1, false);
+    zsplat::detail::adam_cuda(b, u, w, g, .01F, 1, false);
+    EXPECT_EQ((a - b).abs().max().item<float>(), 0);
+    auto old = b;
+    const auto hidden = zt::zeros_like(mask);
+    zsplat::detail::adam_cuda(b, u, w, g, .01F, 2, true, &hidden);
+    zsplat::detail::adam_cuda(a, m, v, zt::zeros_like(g), .01F, 2, false);
+    EXPECT_GT((old - b).abs().min().item<float>(), .005F);
+    EXPECT_LT((a - b).abs().max().item<float>(), .0001F);
+}
+
 TEST_F(TrainingTest, MaskedAdamMatchesZeroFilledDenseRows) {
     const zt::Device cuda(zt::kCUDA);
     constexpr uint64_t step = 15401;

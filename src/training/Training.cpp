@@ -69,15 +69,11 @@ Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
                              ? initial.sh_rest().to(zt::kHalf).contiguous()
                              : initial.sh_rest().clone()};
     for (std::size_t i = 0; i < state_.parameters.size(); ++i) {
-        if (options_.compact_sh && i == kShRest) {
-            state_.first[i] =
-                zt::zeros(state_.parameters[i].sizes(),
-                          initial.means().options().dtype(zt::kBFloat16));
-            state_.second[i] = zt::zeros_like(state_.first[i]);
-            continue;
-        }
-        state_.first[i] = zt::zeros_like(state_.parameters[i]);
-        state_.second[i] = zt::zeros_like(state_.parameters[i]);
+        const auto& parameter = state_.parameters[i];
+        state_.first[i] = zt::zeros(
+            parameter.sizes(),
+            parameter.options().dtype(detail::moment_type(options_, i)));
+        state_.second[i] = zt::zeros_like(state_.first[i]);
     }
     const auto tensor_options = initial.means().options();
     if (uses_maps(options_.density_policy))
@@ -275,13 +271,22 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                       !sparse && pending_sh_.defined()};
     // Full compact training supplies SH separately after geometric culling.
     const auto active = cloud_for(next, direct ? 0 : next.active_sh_degree);
+    RasterWorkspace workspace;
+    auto* work = options_.adaptive_mrnf() &&
+                         options_.render.two_stage_tile_sort &&
+                         options_.depth == 0 && options_.entropy == 0 &&
+                         !options_.abs_gradient && options_.densify_interval &&
+                         next.iteration < options_.densify_until
+                     ? &workspace
+                     : nullptr;
     RasterForward::run(active,
                        camera,
                        options_.render,
                        context,
                        image,
                        RasterForward::Storage::Borrow,
-                       direct ? &compact : nullptr);
+                       direct ? &compact : nullptr,
+                       work);
     // Full replay clears every age in place. Only refinement can resize it.
     if (schedule.refine) pending_sh_ = {};
     TrainingStep result{next.iteration, 0, context.size, 0, 0, 0};
@@ -297,11 +302,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                             next.iteration < options_.densify_until &&
                             context.size > 0;
     const auto control = density_step(options_, next.iteration, collecting);
-    const auto loss = photometric_loss(image,
-                                       target,
-                                       options_.dssim_weight,
-                                       image_gradient,
-                                       control.contrast ? &contrast : nullptr);
+    const auto loss =
+        detail::training_photometric(image,
+                                     target,
+                                     options_.dssim_weight,
+                                     image_gradient,
+                                     control.contrast ? &contrast : nullptr,
+                                     workspace.scratch);
     result.photometric = loss.item<float>();
     if (options_.gradient || options_.fine)
         detail::structure_loss(
@@ -357,7 +364,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         density,
                         maps,
                         factor_sh && !fused_sh ? &sh_factors : nullptr,
-                        fused_sh ? Mode::DeferredSH : fallback);
+                        fused_sh ? Mode::DeferredSH : fallback,
+                        work);
 #ifdef BUILD_CUDA_MODULE
     const bool mrnf = maps.defined() && options_.adaptive_mrnf();
     const float diameter_scale =
@@ -496,11 +504,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
             context.radii,
             diameter_scale,
             control.perturb_before ? schedule.rates[kMeans] : 0.F,
-            seed);
+            seed,
+            workspace.index);
     }
     // All consumers are enqueued on the same stream. Recycle raster and
     // gradient storage before allocating the topology plan and row buffers.
     if (refined) {
+        workspace = {};
         context = {};
         grads = {};
         image_gradient = {};

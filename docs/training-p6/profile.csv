@@ -1,0 +1,5 @@
+scene,mode,alloc_events,free_events,pool_mib,used_at_adam_mib,live_at_adam_mib,reserved_at_adam_mib,ms_per_step,backward_ms,sh_ms,geometry_ms
+garden,p5,908,902,544.0,493.25,351.25,544.0,5.5925,1.46541,0.78461,0.39858
+garden,p6,404,398,448.0,395.25,284.39,448.0,5.1574,1.30679,0.73185,0.36001
+room,p5,254,253,416.0,350.25,292.98,416.0,2.5834,0.49073,0.41965,0.29861
+room,p6,378,377,384.0,347.25,223.87,384.0,2.6316,0.46305,0.4682,0.21895

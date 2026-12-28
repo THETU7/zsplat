@@ -43,6 +43,30 @@ TEST_F(TrainingTest, CompactSHCheckpointAndPlyKeepFloatPublicContract) {
     EXPECT_EQ((cloud.sh_rest() - ply.sh_rest()).abs().max().item<float>(), 0);
 }
 
+TEST_F(TrainingTest, CompactAdamVersionAndPayload) {
+    const zt::Device cpu(zt::kCPU);
+    auto cloud = test_cloud(cpu, 3);
+    zsplat::ColmapTrainingConfig config;
+    config.compact_adam = true;
+    EXPECT_THROW(zsplat::resolve_training(config, 1), std::invalid_argument);
+    config.compact_sh = true;
+    auto options = zsplat::resolve_training(config, 1);
+    options.compact_adam = false;
+    zsplat::Trainer(cloud, options).save_checkpoint(path_.string());
+    const auto old = std::filesystem::file_size(path_);
+    EXPECT_FALSE(zsplat::Trainer::load_checkpoint(path_.string(), cpu)
+                     .options()
+                     .compact_adam);
+    options.compact_adam = true;
+    zsplat::Trainer(cloud, options).save_checkpoint(path_.string());
+    EXPECT_EQ(old - 146 * cloud.size(), std::filesystem::file_size(path_));
+    EXPECT_TRUE(zsplat::Trainer::load_checkpoint(path_.string(), cpu)
+                    .options()
+                    .compact_adam);
+    std::filesystem::resize_file(path_, old);
+    EXPECT_ANY_THROW(zsplat::Trainer::load_checkpoint(path_.string(), cpu));
+}
+
 TEST_F(TrainingTest, SmoothingPreservesVolumeAndResumesFromRawParameters) {
     const zt::Device cpu(zt::kCPU);
     zsplat::TrainingOptions options;
@@ -523,52 +547,59 @@ TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
     ASSERT_EQ(context.radii[0].item<int>(), 0);
     ASSERT_GT(context.radii[1].item<int>(), 0);
     ASSERT_GT(context.point_list.numel(), 0);
-    zsplat::Trainer dense(cloud, o);
-    o.sparse_sh = true;
-    zsplat::Trainer sparse(cloud, o);
-    dense.step(visible, target);
-    sparse.step(visible, target);
-    const auto before = sparse.cloud().sh_rest()[0].clone();
-    ASSERT_GT(before.abs().max().item<float>(), 0);
-    for (int i = 2; i <= 20; ++i) {
-        const auto& camera =
-            i == 14 ? hidden : (i == 6 || i == 20 ? visible : partial);
-        auto a = dense.step(camera, target);
-        auto b = sparse.step(camera, target);
-        EXPECT_NEAR(a.loss, b.loss, 1e-6);
-        if (i == 4) {
-            sparse.save_checkpoint(path_.string());
-            sparse = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
-            EXPECT_GT((sparse.cloud().sh_rest()[0] - before)
-                          .abs()
-                          .max()
-                          .item<float>(),
-                      0);
-        }
-        if (i == 11) {
-            auto view = zsplat::TrainingEvaluation::prepare(sparse);
-            EXPECT_EQ(view.cloud.sh_degree(), 0);
-            EXPECT_EQ(view.compact.parameter.scalar_type(), zt::kHalf);
-            EXPECT_FALSE(view.compact.pending.defined());
-            for (const auto& pose : {partial, visible, hidden}) {
-                render(dense.active_cloud(), pose, o.render, context, image);
-                EXPECT_EQ((view.render(pose) - image).abs().max().item<float>(),
+    for (bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        o.compact_adam = packed;
+        o.sparse_sh = false;
+        zsplat::Trainer dense(cloud, o);
+        o.sparse_sh = true;
+        zsplat::Trainer sparse(cloud, o);
+        dense.step(visible, target);
+        sparse.step(visible, target);
+        const auto before = sparse.cloud().sh_rest()[0].clone();
+        ASSERT_GT(before.abs().max().item<float>(), 0);
+        for (int i = 2; i <= 20; ++i) {
+            const auto& camera =
+                i == 14 ? hidden : (i == 6 || i == 20 ? visible : partial);
+            auto a = dense.step(camera, target);
+            auto b = sparse.step(camera, target);
+            EXPECT_NEAR(a.loss, b.loss, 1e-6);
+            if (i == 4) {
+                sparse.save_checkpoint(path_.string());
+                sparse = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+                EXPECT_GT((sparse.cloud().sh_rest()[0] - before)
+                              .abs()
+                              .max()
+                              .item<float>(),
                           0);
             }
-            auto host = zsplat::TrainingEvaluation::host_cloud(sparse);
-            EXPECT_TRUE(host.means().device().is_cpu());
-            EXPECT_EQ((dense.cloud().sh_rest().cpu() - host.sh_rest())
-                          .abs()
-                          .max()
-                          .item<float>(),
-                      0);
+            if (i == 11) {
+                auto view = zsplat::TrainingEvaluation::prepare(sparse);
+                EXPECT_EQ(view.cloud.sh_degree(), 0);
+                EXPECT_EQ(view.compact.parameter.scalar_type(), zt::kHalf);
+                EXPECT_FALSE(view.compact.pending.defined());
+                for (const auto& pose : {partial, visible, hidden}) {
+                    render(
+                        dense.active_cloud(), pose, o.render, context, image);
+                    EXPECT_EQ(
+                        (view.render(pose) - image).abs().max().item<float>(),
+                        0);
+                }
+                auto host = zsplat::TrainingEvaluation::host_cloud(sparse);
+                EXPECT_TRUE(host.means().device().is_cpu());
+                EXPECT_EQ((dense.cloud().sh_rest().cpu() - host.sh_rest())
+                              .abs()
+                              .max()
+                              .item<float>(),
+                          0);
+            }
+            if (i == 6 || i == 8 || i == 14 || i == 16 || i == 20)
+                EXPECT_EQ((dense.cloud().sh_rest() - sparse.cloud().sh_rest())
+                              .abs()
+                              .max()
+                              .item<float>(),
+                          0);
         }
-        if (i == 6 || i == 8 || i == 14 || i == 16 || i == 20)
-            EXPECT_EQ((dense.cloud().sh_rest() - sparse.cloud().sh_rest())
-                          .abs()
-                          .max()
-                          .item<float>(),
-                      0);
     }
 }
 

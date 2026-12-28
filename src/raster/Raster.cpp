@@ -148,7 +148,8 @@ void RasterForward::run(const GaussianCloud& cloud,
                         RenderContext& context,
                         zt::Tensor& out_image,
                         Storage storage,
-                        CompactSH* compact) {
+                        CompactSH* compact,
+                        RasterWorkspace* work) {
     RenderContext next;
     raster_preprocess(cloud, camera, options, next);
 #ifdef BUILD_CUDA_MODULE
@@ -156,7 +157,10 @@ void RasterForward::run(const GaussianCloud& cloud,
     const zt::CUDAScopedDevice scoped(device);
     // Binning needs geometry only. Queue compact color after the counts
     // readback so the CPU can submit the remaining work sooner.
-    raster_cuda::bin_and_sort(next);
+    ZT_CHECK(
+        !work || (storage == Storage::Borrow && options.two_stage_tile_sort),
+        "invalid raster workspace mode");
+    raster_cuda::bin_and_sort(next, work);
     if (storage != Storage::Snapshot) {
         // Binning is the last consumer. Backward uses conic_opacity.
         next.conic = {};
@@ -208,6 +212,7 @@ void RasterForward::run(const GaussianCloud& cloud,
     (void)context;
     (void)out_image;
     (void)compact;
+    (void)work;
     (void)storage;
 #endif
 }
@@ -232,7 +237,8 @@ void RasterBackward::run(const RenderContext& context,
                          Density density,
                          const zt::Tensor& maps,
                          zt::Tensor* sh_factors,
-                         Mode mode) {
+                         Mode mode,
+                         RasterWorkspace* work) {
     const bool collect_density = density != Density::None;
     ZT_CHECK(density != Density::Mrnf || maps.defined(),
              "MRNF statistics require density maps");
@@ -265,8 +271,30 @@ void RasterBackward::run(const RenderContext& context,
     const auto options = zt::TensorOptions().dtype(zt::kFloat).device(device);
     const int64_t n = context.size;
     RenderGradients next;
-    if (maps.defined()) next.density_scores = zt::zeros({n, 2}, options);
-    if (collect_density) next.density_stats = zt::zeros({n, 5}, options);
+    if (work && work->index.defined()) {
+        ZT_CHECK(
+            density == Density::Mrnf && work->index.numel() == n &&
+                work->index.device() == device &&
+                work->index.scalar_type() == zt::kInt &&
+                work->index.is_contiguous() && work->scratch.defined() &&
+                work->scratch.scalar_type() == zt::kFloat &&
+                work->scratch.is_contiguous() && work->scratch.dim() == 1 &&
+                work->visible > 0 && work->visible <= n &&
+                work->scratch.device() == device &&
+                work->scratch.numel() >= RasterWorkspace::width * work->visible,
+            "invalid MRNF screen workspace");
+        const auto v = work->visible;
+        auto screen = work->scratch.narrow(0, 0, RasterWorkspace::width * v);
+        screen.zero_();
+        next.means2D = screen.narrow(0, 4 * v, 2 * v).view({v, 2});
+        next.density_scores = screen.narrow(0, 9 * v, 2 * v).view({v, 2});
+        next.density_stats = screen.narrow(0, 11 * v, 5 * v).view({v, 5});
+    } else {
+        work = nullptr;
+        next.means2D = zt::zeros({n, 2}, options);
+        if (maps.defined()) next.density_scores = zt::zeros({n, 2}, options);
+        if (collect_density) next.density_stats = zt::zeros({n, 5}, options);
+    }
     // Masked Adam synthesizes zero gradients for culled rows.
     // Empty bins bypass the kernel and still require zero gradients.
     const bool overwrite =
@@ -277,7 +305,20 @@ void RasterBackward::run(const RenderContext& context,
             context.sh_degree == 3 && sh_factors == nullptr && overwrite,
             "deferred SH requires nonempty degree-three bins without factors");
     }
+    // On large images the expired DSSIM adjoints may leave substantial
+    // space after the packed screen rows. Fit complete dense outputs there
+    // without increasing the allocation or changing their row layout.
+    int64_t offset = work ? RasterWorkspace::width * work->visible : 0;
     const auto output = [&](zt::IntArrayRef shape) {
+        if (work && overwrite) {
+            const auto elements = shape[0] * shape[1];
+            if (offset + elements <= work->scratch.numel()) {
+                auto view =
+                    work->scratch.narrow(0, offset, elements).view(shape);
+                offset += elements;
+                return view;
+            }
+        }
         return overwrite ? zt::empty(shape, options)
                          : zt::zeros(shape, options);
     };
@@ -285,13 +326,14 @@ void RasterBackward::run(const RenderContext& context,
     next.log_scales = output(context.raw_log_scales_.sizes());
     next.rotations = output(context.raw_rotations_.sizes());
     next.opacity_logits = output({n, 1});
-    next.sh_dc = deferred ? zt::zeros({n, 3}, options) : output({n, 3});
+    next.sh_dc =
+        deferred && !work ? zt::zeros({n, 3}, options) : output({n, 3});
     if (sh_factors != nullptr) {
         *sh_factors = output({n, 6});
     } else if (!deferred) {
         next.sh_rest = zt::zeros(context.raw_sh_rest_.sizes(), options);
     }
-    next.means2D = zt::zeros({n, 2}, options);
+
     if (context.point_list.numel() != 0) {
         raster_cuda::launch_backward(context,
                                      dL_dimage.contiguous(),
@@ -304,11 +346,13 @@ void RasterBackward::run(const RenderContext& context,
                                      sh_factors,
                                      context.warp_coverage_,
                                      density,
-                                     deferred);
+                                     deferred,
+                                     work);
     }
     out_grads = std::move(next);
 #else
     (void)mode;
+    (void)work;
     (void)sh_factors;
     (void)out_grads;
     (void)collect_density;

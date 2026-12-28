@@ -132,9 +132,13 @@ void TrainingPanel::configure() {
         RenderOptions{}.stop_the_pop_binning));
     form->addRow(tr("StopThePop binning"), balanced);
     auto* sh_mode = new QComboBox(&dialog);
-    sh_mode->addItems(
-        {tr("FP32"), tr("FP16 + BF16 Adam"), tr("FP16 + BF16 Adam, sparse")});
-    sh_mode->setCurrentIndex(config_.sparse_sh    ? 2
+    sh_mode->addItems({tr("FP32"),
+                       tr("FP16 + BF16 Adam"),
+                       tr("FP16 + BF16 Adam, sparse"),
+                       tr("FP16 + compact Adam"),
+                       tr("FP16 + compact Adam, sparse")});
+    sh_mode->setCurrentIndex(config_.compact_adam ? (config_.sparse_sh ? 4 : 3)
+                             : config_.sparse_sh  ? 2
                              : config_.compact_sh ? 1
                                                   : 0);
     form->addRow(tr("Higher SH"), sh_mode);
@@ -252,7 +256,9 @@ void TrainingPanel::configure() {
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
                 config.compact_sh = sh_mode->currentIndex() > 0;
-                config.sparse_sh = sh_mode->currentIndex() == 2;
+                config.sparse_sh = sh_mode->currentIndex() == 2 ||
+                                   sh_mode->currentIndex() == 4;
+                config.compact_adam = sh_mode->currentIndex() >= 3;
                 config.smooth_3d = smooth->isChecked();
                 config.losses = losses->text().trimmed().toStdString();
                 config.preset = preset->currentText().toStdString();

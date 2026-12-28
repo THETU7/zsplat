@@ -92,6 +92,8 @@ struct TrainingOptions : LossWeights {
     // defers zero-gradient updates for culled full-degree rows.
     bool compact_sh = false;
     bool sparse_sh = false;
+    // Optional compact SH variant: byte-pair SH moments, BF16 elsewhere.
+    bool compact_adam = false;
     float sh_rest_lr = 0.000125F;
     float dssim_weight = 0.2F;
 

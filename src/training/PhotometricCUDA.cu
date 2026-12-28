@@ -183,7 +183,8 @@ zt::Tensor photometric_cuda(const zt::Tensor& prediction,
                             float weight,
                             zt::Tensor* gradient,
                             zt::Tensor* contrast,
-                            const float* weights) {
+                            const float* weights,
+                            const zt::Tensor& scratch) {
     const zt::CUDAScopedDevice guard(prediction.device());
     const auto stream = zt::cuda::GetStream();
     const int h = static_cast<int>(prediction.size(1));
@@ -194,8 +195,18 @@ zt::Tensor photometric_cuda(const zt::Tensor& prediction,
     std::copy_n(weights, 2 * kBlurRadius + 1, window.weights);
     const auto options = prediction.options();
     auto partial = zt::empty({blocks, 2}, options);
-    auto adjoints =
-        gradient ? zt::empty({prediction.numel(), 3}, options) : zt::Tensor{};
+    zt::Tensor adjoints;
+    if (gradient) {
+        if (scratch.defined()) {
+            ZT_CHECK(scratch.is_contiguous() &&
+                         scratch.scalar_type() == zt::kFloat &&
+                         scratch.device() == prediction.device() &&
+                         scratch.numel() >= 3 * prediction.numel(),
+                     "invalid photometric scratch");
+            adjoints = scratch;
+        } else
+            adjoints = zt::empty({prediction.numel(), 3}, options);
+    }
     auto loss = zt::empty({}, options);
     auto cs = contrast ? zt::empty_like(prediction) : zt::Tensor{};
     const auto* x = prediction.data_ptr<float>();

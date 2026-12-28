@@ -8,6 +8,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "raster/RasterInternal.h"
+#include "training/TrainingLoss.h"
 #include "zsplat/GaussianCloud.h"
 #include "zsplat/PinholeCamera.h"
 #include "zsplat/Raster.h"
@@ -1046,6 +1047,104 @@ TEST(RasterBackward, MrnfWarpStatisticsMatchFullReplay) {
                 expect_near(a.data_ptr<float>()[i], b.data_ptr<float>()[i]);
         }
     }
+}
+
+TEST(RasterBackward, ReuseSortAndLossStorageForVisibleRows) {
+    using Forward = zsplat::RasterForward;
+    using Backward = zsplat::RasterBackward;
+    const zsplat::PinholeCamera camera({13, 9, 13, 13, 6.5F, 4.5F}, {});
+    CloudSpec spec{};
+    for (int i = 0; i < 7; ++i)
+        append_splat(
+            spec, {0, 0, (i == 0 || i % 2) ? 2.F : -2.F}, .2F, {.6F, .2F, .1F});
+    auto logits = std::vector<float>(7, -1.F);
+    logits[0] = -14.F;  // Positive radius but no tile passes the alpha cutoff.
+    const auto cloud = make_cloud(spec, logits);
+    zsplat::RenderContext context;
+    zsplat::RasterWorkspace work;
+    zt::Tensor image, reference, gradient;
+    Forward::run(cloud,
+                 camera,
+                 {},
+                 context,
+                 image,
+                 Forward::Storage::Borrow,
+                 nullptr,
+                 &work);
+    ASSERT_EQ(work.visible, 3);
+    ASSERT_GT(context.radii[0].item<int>(), 0);
+    const auto rows = work.index.cpu();
+    for (int i = 0; i < 7; ++i)
+        EXPECT_EQ(rows.data_ptr<int>()[i], i % 2 ? i / 2 : -1);
+    const auto target = zt::ones_like(image);
+    auto expected = zsplat::photometric_loss(image, target, .2F, reference);
+    auto loss = zsplat::detail::training_photometric(
+        image, target, .2F, gradient, nullptr, work.scratch);
+    EXPECT_EQ(loss.item<float>(), expected.item<float>());
+    EXPECT_EQ((reference - gradient).abs().max().item<float>(), 0);
+    EXPECT_ANY_THROW(zsplat::detail::training_photometric(
+        image, target, .2F, gradient, nullptr, work.scratch.narrow(0, 0, 10)));
+    auto maps = zt::ones({2, 9, 13}, image.options());
+    zsplat::RenderGradients full, packed;
+    Backward::run(
+        context, reference, full, Backward::Density::Mrnf, maps, nullptr);
+    work.scratch.fill_(13.F);
+    Backward::run(context,
+                  reference,
+                  packed,
+                  Backward::Density::Mrnf,
+                  maps,
+                  nullptr,
+                  Backward::Mode::Dense,
+                  &work);
+    for (auto field : {&zsplat::RenderGradients::density_stats,
+                       &zsplat::RenderGradients::density_scores,
+                       &zsplat::RenderGradients::means2D}) {
+        const auto& small = packed.*field;
+        EXPECT_EQ(small.GetBlob(), work.scratch.GetBlob());
+        ASSERT_EQ(small.size(0), 3);
+        for (int i = 0; i < 3; ++i)
+            EXPECT_LT(
+                (small[i] - (full.*field)[2 * i + 1]).abs().max().item<float>(),
+                1e-5F);
+    }
+    for (auto field : {&zsplat::RenderGradients::means,
+                       &zsplat::RenderGradients::sh_dc,
+                       &zsplat::RenderGradients::log_scales,
+                       &zsplat::RenderGradients::rotations,
+                       &zsplat::RenderGradients::opacity_logits})
+        EXPECT_LT(((packed.*field) - (full.*field)).abs().max().item<float>(),
+                  1e-5F);
+    Backward::run(context,
+                  reference,
+                  packed,
+                  Backward::Density::Mrnf,
+                  maps,
+                  nullptr,
+                  Backward::Mode::Masked,
+                  &work);
+    EXPECT_EQ(packed.means.GetBlob(), work.scratch.GetBlob());
+    EXPECT_EQ(packed.rotations.GetBlob(), work.scratch.GetBlob());
+    for (int i : {1, 3, 5}) {
+        EXPECT_LT((packed.means[i] - full.means[i]).abs().max().item<float>(),
+                  1e-5F);
+        EXPECT_LT(
+            (packed.rotations[i] - full.rotations[i]).abs().max().item<float>(),
+            1e-5F);
+    }
+    const auto hidden =
+        make_cloud(single_gaussian({0, 0, -2}, {-2, -2, -2}, {1, 0, 0, 0}, 0));
+    Forward::run(hidden,
+                 camera,
+                 {},
+                 context,
+                 image,
+                 Forward::Storage::Borrow,
+                 nullptr,
+                 &work);
+    EXPECT_FALSE(work.index.defined());
+    EXPECT_FALSE(work.scratch.defined());
+    EXPECT_EQ(work.visible, 0);
 }
 
 TEST(RasterBackward, MrnfEmptyBinsHaveZeroStatistics) {

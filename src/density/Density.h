@@ -57,7 +57,8 @@ void update_mrnf(zt::Tensor& window,
                  const zt::Tensor& radius,
                  float diameter_scale,
                  float lr,
-                 uint64_t seed);
+                 uint64_t seed,
+                 const zt::Tensor& index = {});
 DensityPlan refine(const TrainingOptions&,
                    const zt::Tensor& window,
                    const zt::Tensor& logits,

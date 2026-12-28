@@ -39,6 +39,31 @@ __device__ void apply(Buffers src,
     dst.second[i] = v;
 }
 
+// BF16 geometry moments share the same per-cell replay-independent
+// rounding rule as the original compact SH path.
+__global__ void update_bf16(const float* in,
+                            const uint16_t* first,
+                            const uint16_t* second,
+                            float* out,
+                            uint16_t* m_out,
+                            uint16_t* v_out,
+                            const float* gradient,
+                            int64_t count,
+                            int width,
+                            cuda_detail::AdamStep step,
+                            uint64_t iteration,
+                            const int* radii) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float g = radii && !radii[i / width] ? 0.F : gradient[i];
+    float m = __uint_as_float(unsigned(first[i]) << 16);
+    float v = __uint_as_float(unsigned(second[i]) << 16);
+    out[i] = cuda_detail::adam_update(in[i], m, v, g, step);
+    const unsigned noise = cuda_detail::sh_noise(i, iteration);
+    m_out[i] = uint16_t((__float_as_uint(m) + (noise & 65535U)) >> 16);
+    v_out[i] = uint16_t((__float_as_uint(v) + (noise >> 16)) >> 16);
+}
+
 __global__ void update(Buffers src,
                        Buffers dst,
                        const float* gradient,
@@ -179,39 +204,66 @@ void adam_impl(zt::Tensor& parameter,
             "invalid masked Adam layout");
     }
     const auto step = cuda_detail::adam_step(rate, iteration);
-    const Buffers src{parameter.data_ptr<float>(),
-                      first.data_ptr<float>(),
-                      second.data_ptr<float>()};
     auto p = stage ? zt::empty_like(parameter) : parameter;
     auto m = stage ? zt::empty_like(first) : first;
     auto v = stage ? zt::empty_like(second) : second;
-    const Buffers dst{
-        p.data_ptr<float>(), m.data_ptr<float>(), v.data_ptr<float>()};
     constexpr int threads = 256;
-    if (coefficients) {
-        const auto tiles = static_cast<unsigned>((rows + kRows - 1) / kRows);
-        update_sh<<<tiles, threads, 0, zt::cuda::GetStream()>>>(
-            src,
-            dst,
-            gradient.data_ptr<float>(),
-            rows,
-            active,
-            step.step_size,
-            step.correction2,
-            radii ? radii->data_ptr<int>() : nullptr);
-    } else {
-        const auto blocks =
-            static_cast<unsigned>((parameter.numel() + threads - 1) / threads);
-        update<<<blocks, threads, 0, zt::cuda::GetStream()>>>(
-            src,
-            dst,
+    if (first.scalar_type() == zt::kBFloat16) {
+        ZT_CHECK(!coefficients && active == width &&
+                     second.scalar_type() == zt::kBFloat16 &&
+                     first.sizes() == parameter.sizes() &&
+                     second.sizes() == parameter.sizes() &&
+                     first.device() == parameter.device() &&
+                     second.device() == parameter.device(),
+                 "invalid compact Adam layout");
+        update_bf16<<<(parameter.numel() + threads - 1) / threads,
+                      threads,
+                      0,
+                      zt::cuda::GetStream()>>>(
+            parameter.data_ptr<float>(),
+            static_cast<const uint16_t*>(first.data_ptr()),
+            static_cast<const uint16_t*>(second.data_ptr()),
+            p.data_ptr<float>(),
+            static_cast<uint16_t*>(m.data_ptr()),
+            static_cast<uint16_t*>(v.data_ptr()),
             gradient.data_ptr<float>(),
             parameter.numel(),
             width,
-            active,
-            step.step_size,
-            step.correction2,
+            step,
+            iteration,
             radii ? radii->data_ptr<int>() : nullptr);
+    } else {
+        const Buffers src{parameter.data_ptr<float>(),
+                          first.data_ptr<float>(),
+                          second.data_ptr<float>()};
+        const Buffers dst{
+            p.data_ptr<float>(), m.data_ptr<float>(), v.data_ptr<float>()};
+        if (coefficients) {
+            const auto tiles =
+                static_cast<unsigned>((rows + kRows - 1) / kRows);
+            update_sh<<<tiles, threads, 0, zt::cuda::GetStream()>>>(
+                src,
+                dst,
+                gradient.data_ptr<float>(),
+                rows,
+                active,
+                step.step_size,
+                step.correction2,
+                radii ? radii->data_ptr<int>() : nullptr);
+        } else {
+            const auto blocks = static_cast<unsigned>(
+                (parameter.numel() + threads - 1) / threads);
+            update<<<blocks, threads, 0, zt::cuda::GetStream()>>>(
+                src,
+                dst,
+                gradient.data_ptr<float>(),
+                parameter.numel(),
+                width,
+                active,
+                step.step_size,
+                step.correction2,
+                radii ? radii->data_ptr<int>() : nullptr);
+        }
     }
     ZT_CUDA_GET_LAST_ERROR("training Adam");
     if (stage) {

@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "DensityPlan.h"
+#include "training/TrainingInternal.h"
 
 namespace zsplat {
 namespace {
@@ -17,7 +18,7 @@ RefineBudget refine_budget(const TrainingOptions& options,
     const auto window =
         uses_maps(options.density_policy) ? options.window_width() : 0;
     memory.row_bytes = 4 * (3 * (14 + 3 * sh_rest_count(degree)) + 3 + window);
-    if (options.compact_sh) memory.row_bytes -= 18 * sh_rest_count(degree);
+    memory.row_bytes -= detail::moment_savings(options, sh_rest_count(degree));
     // Leave driver headroom. Current storage and any detached Adam
     // outputs are already charged against cudaMemGetInfo.
     memory.available_bytes = std::max<int64_t>(0, free_bytes - (64LL << 20));

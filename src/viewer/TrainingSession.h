@@ -28,7 +28,7 @@ struct TrainingProgress {
     int degree = 0;
     std::array<float, 6> rates{};
     float mip_variance = 0;
-    bool compact_sh = false, sparse_sh = false;
+    bool compact_sh = false, sparse_sh = false, compact_adam = false;
     bool smooth_3d = false;
     std::string density_policy = "legacy";
     bool abs_gradient = false;

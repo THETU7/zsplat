@@ -175,7 +175,9 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 
 新训练窗口的 **Higher SH** 默认使用 FP32。选择 FP16 + BF16 Adam 对应
 `training.start` 的 `compact_sh=true`，选择稀疏模式同时设置 `sparse_sh=true`。
-两项默认均为 false。单独开启稀疏模式会报错。续训时省略这两项，加载后通过
+选择 **FP16 + compact Adam** 对应 `compact_sh=true` 和 `compact_adam=true`，带 sparse 的选项另设 `sparse_sh=true`。
+[紧凑 Adam](training-p6/README.md)降低高阶 SH 与几何动量的精度。三项默认均为 false。
+开启稀疏模式或紧凑 Adam 均需要 `compact_sh`。续训时省略这三项，加载后通过
 `training.get_status` 查询断点恢复的值。[压缩模式说明](compact-sh/README.md)列出了适用条件。
 
 新训练可在训练对话框中选择二维方差和三维平滑，或给 `training.start` 传入

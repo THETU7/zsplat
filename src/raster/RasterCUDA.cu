@@ -898,6 +898,7 @@ __global__ void composite(int width,
 }
 
 struct CompositeGradients {
+    const int* index;
     const float* maps;
     float* scores;
     float* stats;
@@ -999,7 +1000,7 @@ __global__ void composite_backward(int width,
         __syncwarp();
         if (bits & (1u << slot)) {
             const int id = points[range.x + start + slot];
-            ids[lane] = id;
+            ids[lane] = grads.index ? grads.index[id] : id;
             batch[lane] = load_splat(id, centers, conic_opacity, rgb);
         }
         __syncwarp();
@@ -1298,7 +1299,10 @@ __global__ void preprocess_backward(int count,
         return;
     }
     const float4 conic = conic_opacity[idx];
-    const float4 conic_grad = screen_grads.conic_opacity[idx];
+    const int64_t row = screen_grads.index ? screen_grads.index[idx] : idx;
+    // Tight culling may reject every tile even with a positive radius.
+    const float4 conic_grad =
+        row < 0 ? make_float4(0, 0, 0, 0) : screen_grads.conic_opacity[row];
     const float4 mip =
         mip_state ? mip_state[idx] : make_float4(0, 0, 0, conic.w);
     grads.opacity_logits[idx] = conic_grad.w * conic.w * (1.0F - mip.w);
@@ -1317,7 +1321,8 @@ __global__ void preprocess_backward(int count,
                               grads.rotations + 4 * idx);
 
     // Projected centers use the unclamped pinhole projection in pixel units.
-    const float2 d_center = screen_grads.means2d[idx];
+    const float2 d_center =
+        row < 0 ? make_float2(0, 0) : screen_grads.means2d[row];
     const float dx = jacobian.x * d_center.x;
     const float dy = jacobian.y * d_center.y;
     dt.x += dx;
@@ -1327,7 +1332,14 @@ __global__ void preprocess_backward(int count,
     // Keep the full derivative in registers on the ordinary path.
     // Deferred SH adds its derivative to this rounded geometry later.
     float3 sh_mean_grad{};
-    if constexpr (!Deferred) {
+    float rgb[3]{};
+    if (row >= 0) {
+        for (int k = 0; k < 3; ++k) rgb[k] = screen_grads.rgb[3 * row + k];
+    }
+    if constexpr (Deferred) {
+        if (screen_grads.index)
+            for (int k = 0; k < 3; ++k) grads.sh_dc[3 * idx + k] = rgb[k];
+    } else {
         float3 direction;
         const float length =
             view_direction(cam, mean[0], mean[1], mean[2], direction);
@@ -1338,7 +1350,7 @@ __global__ void preprocess_backward(int count,
                         direction,
                         length,
                         clamped + 3 * idx,
-                        screen_grads.rgb + 3 * idx,
+                        rgb,
                         rest_width == 0 ? nullptr : sh_rest + idx * rest_stride,
                         grads.sh_dc + 3 * idx,
                         grads.sh_rest ? grads.sh_rest + grad_offset : nullptr,
@@ -1644,14 +1656,22 @@ void sort_tile_instances(RenderContext& context,
                          int count,
                          int instances,
                          int end_bit,
-                         cudaStream_t stream) {
+                         cudaStream_t stream,
+                         RasterWorkspace* work = nullptr) {
     const auto options = zt::TensorOptions().device(context.depths.device());
     constexpr auto key_type = sizeof(Key) == sizeof(uint64_t)   ? zt::kLong
                               : sizeof(Key) == sizeof(uint32_t) ? zt::kInt
                                                                 : zt::kShort;
     auto keys = zt::empty({instances}, options.dtype(key_type));
     auto sorted_keys = zt::empty({instances}, options.dtype(key_type));
-    auto points = zt::empty({instances}, options.dtype(zt::kInt));
+    zt::Tensor points;
+    int* point_data;
+    if (work && work->scratch.numel() >= instances)
+        point_data = static_cast<int*>(work->scratch.data_ptr());
+    else {
+        points = zt::empty({instances}, options.dtype(zt::kInt));
+        point_data = points.data_ptr<int>();
+    }
     auto* keys_ptr = static_cast<Key*>(keys.data_ptr());
     auto* sorted_keys_ptr = static_cast<Key*>(sorted_keys.data_ptr());
     auto kernel = context.options.stop_the_pop_binning &&
@@ -1670,13 +1690,13 @@ void sort_tile_instances(RenderContext& context,
         depth_order,
         offsets.data_ptr<int64_t>(),
         keys_ptr,
-        points.data_ptr<int>());
+        point_data);
     ZT_CUDA_GET_LAST_ERROR("zsplat emit_instances kernel launch");
 
     stable_radix_sort(options,
                       keys_ptr,
                       sorted_keys_ptr,
-                      points.data_ptr<int>(),
+                      point_data,
                       context.point_list.data_ptr<int>(),
                       instances,
                       end_bit,
@@ -1688,7 +1708,13 @@ void sort_tile_instances(RenderContext& context,
     ZT_CUDA_GET_LAST_ERROR("zsplat identify_tile_ranges kernel launch");
 }
 
-void bin_and_sort(RenderContext& context) {
+__global__ void invert_visible(int n, const int* ids, int* index) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) index[ids[i]] = i;
+}
+
+void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
+    if (work) *work = {};
     const int count = static_cast<int>(context.size);
     const int64_t tile_count = context.tile_grid_x * context.tile_grid_y;
     const auto options = zt::TensorOptions().device(context.depths.device());
@@ -1788,6 +1814,22 @@ void bin_and_sort(RenderContext& context) {
                           31,  // Positive finite depths share a zero sign bit.
                           stream);
     }
+    if (work) {
+        work->visible = visible_count;
+        work->index = zt::empty({count}, index_options);
+        auto* index = work->index.data_ptr<int>();
+        ZT_CUDA_CHECK(
+            cudaMemsetAsync(index, 0xff, sizeof(int) * count, stream));
+        invert_visible<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
+            visible_count, visible_ids.data_ptr<int>(), index);
+        ZT_CUDA_GET_LAST_ERROR("invert visible rows");
+        const int64_t pixels =
+            int64_t(context.camera.width) * context.camera.height;
+        work->scratch =
+            zt::empty({std::max<int64_t>(
+                          9 * pixels, RasterWorkspace::width * work->visible)},
+                      options.dtype(zt::kFloat));
+    }
     visible_ids = {};
     const auto* order = ordered_ids.data_ptr<int>();
     gather_tile_counts<<<blocks_for(visible_count), kBlockSize, 0, stream>>>(
@@ -1808,7 +1850,8 @@ void bin_and_sort(RenderContext& context) {
                                       visible_count,
                                       num_instances,
                                       end_bit,
-                                      stream);
+                                      stream,
+                                      work);
     } else {
         sort_tile_instances<uint32_t>(context,
                                       offsets,
@@ -1816,7 +1859,8 @@ void bin_and_sort(RenderContext& context) {
                                       visible_count,
                                       num_instances,
                                       end_bit,
-                                      stream);
+                                      stream,
+                                      work);
     }
 }
 
@@ -1859,13 +1903,18 @@ void launch_backward(const RenderContext& context,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
                      Density density,
-                     bool deferred) {
+                     bool deferred,
+                     RasterWorkspace* work) {
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
-    zt::Tensor conic_grad = zt::zeros({context.size, 4}, options);
+    zt::Tensor conic_grad = work ? work->scratch.narrow(0, 0, 4 * work->visible)
+                                 : zt::zeros({context.size, 4}, options);
     zt::Tensor rgb_grad =
-        deferred ? grads.sh_dc : zt::zeros({context.size, 3}, options);
+        work ? work->scratch.narrow(0, 6 * work->visible, 3 * work->visible)
+        : deferred ? grads.sh_dc
+                   : zt::zeros({context.size, 3}, options);
     const CompositeGradients screen_grads{
+        work ? work->index.data_ptr<int>() : nullptr,
         maps.defined() ? maps.data_ptr<float>() : nullptr,
         maps.defined() ? grads.density_scores.data_ptr<float>() : nullptr,
         grads.density_stats.defined() ? grads.density_stats.data_ptr<float>()
@@ -1929,7 +1978,7 @@ void launch_backward(const RenderContext& context,
         grads.log_scales.data_ptr<float>(),
         grads.rotations.data_ptr<float>(),
         grads.opacity_logits.data_ptr<float>(),
-        deferred ? nullptr : grads.sh_dc.data_ptr<float>(),
+        deferred && !work ? nullptr : grads.sh_dc.data_ptr<float>(),
         rest_width == 0 || sh_factors || deferred
             ? nullptr
             : grads.sh_rest.data_ptr<float>(),

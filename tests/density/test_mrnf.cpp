@@ -151,27 +151,33 @@ TEST_F(TrainingTest, MrnfWindowIsolatedOnCopyFailureAndResume) {
         std::ifstream file(path_, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(file), {});
     };
-    zsplat::Trainer a(cloud, o);
-    a.step(camera, target);
-    const auto before = bytes(a);
-    auto invalid =
-        zt::full_like(target, std::numeric_limits<float>::quiet_NaN());
-    EXPECT_ANY_THROW(a.step(camera, invalid));
-    EXPECT_TRUE(bytes(a) == before);
-    auto b = a;
-    const auto snapshot = b.cloud();
-    a.step(camera, target);
-    EXPECT_TRUE(bytes(b) == before);
-    EXPECT_EQ((b.cloud().means() - snapshot.means()).abs().max().item<float>(),
-              0);
-    b.step(camera, target);
-    EXPECT_TRUE(bytes(a) == bytes(b));
-    for (int i = 3; i <= 8; ++i) {
-        b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    for (bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        o.compact_adam = packed;
+        o.training_views = 12;
+        zsplat::Trainer a(cloud, o);
         a.step(camera, target);
+        const auto before = bytes(a);
+        auto invalid =
+            zt::full_like(target, std::numeric_limits<float>::quiet_NaN());
+        EXPECT_ANY_THROW(a.step(camera, invalid));
+        EXPECT_TRUE(bytes(a) == before);
+        auto b = a;
+        const auto snapshot = b.cloud();
+        a.step(camera, target);
+        EXPECT_TRUE(bytes(b) == before);
+        EXPECT_EQ(
+            (b.cloud().means() - snapshot.means()).abs().max().item<float>(),
+            0);
         b.step(camera, target);
-        const auto expected = bytes(a);
-        EXPECT_TRUE(expected == bytes(b)) << i;
+        EXPECT_TRUE(bytes(a) == bytes(b));
+        for (int i = 3; i <= 8; ++i) {
+            b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+            a.step(camera, target);
+            b.step(camera, target);
+            const auto expected = bytes(a);
+            EXPECT_TRUE(expected == bytes(b)) << i;
+        }
     }
 }
 

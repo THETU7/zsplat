@@ -31,7 +31,7 @@ void flush_sh(CompactSH& compact);
 void compact_color(CompactSH& compact,
                    const GaussianCloud& cloud,
                    RenderContext& context);
-void bin_and_sort(RenderContext& context);
+void bin_and_sort(RenderContext& context, RasterWorkspace* work);
 void launch_composite(RenderContext& context,
                       zt::Tensor& image,
                       zt::Tensor& coverage);
@@ -46,7 +46,8 @@ void launch_backward(const RenderContext& context,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
                      RasterBackward::Density density,
-                     bool deferred);
+                     bool deferred,
+                     RasterWorkspace* work);
 // Finish DeferredSH before any other parameter changes. This consumes
 // the RGB scratch in grads.sh_dc and updates packed SH and moments in place.
 void backward_sh_adam(const RenderContext& context,

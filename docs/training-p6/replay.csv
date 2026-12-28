@@ -1,0 +1,9 @@
+scene,binary,order,steps_s,median_mib,peak_mib,refines
+garden,p5,1,120.699,740,740,6
+garden,p6,2,125.802,708.0,740,6
+garden,p6,3,125.772,708.0,740,6
+garden,p5,4,123.314,740,740,6
+room,p5,1,219.263,582,646,6
+room,p6,2,238.252,646.0,678,6
+room,p6,3,248.489,646,678,6
+room,p5,4,220.827,582.0,646,6

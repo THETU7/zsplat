@@ -1,0 +1,9 @@
+scene,mode,peak_mib,peak_samples,following_eval_step,other_interval_peak_mib
+garden,p5,782,6108,438,782
+garden,work,782,3512,601,782
+garden,base,814,1,0,814
+garden,p6,686,32,5,686
+room,p5,696,45,7,696
+room,work,760,28,4,760
+room,base,760,39,5,760
+room,p6,696,41,1,696

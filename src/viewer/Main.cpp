@@ -78,6 +78,7 @@ QJsonObject training_status(const TrainingTask& task) {
         {"held_out", iteration_value(progress.held_out)},
         {"mip_variance", progress.mip_variance},
         {"compact_sh", progress.compact_sh},
+        {"compact_adam", progress.compact_adam},
         {"sparse_sh", progress.sparse_sh},
         {"smooth_3d", progress.smooth_3d},
         {"preset", QString::fromStdString(progress.preset)},
@@ -699,6 +700,11 @@ void ViewerWindow::register_tools(McpServer& server) {
           "boolean",
           "New training only. FP16 SH and BF16 moments (default false)",
           false},
+         {"compact_adam",
+          "boolean",
+          "Use byte-pair higher SH moments and BF16 elsewhere. Requires "
+          "compact_sh (default false)",
+          false},
          {"sparse_sh",
           "boolean",
           "Defer culled degree-three SH updates. Requires compact_sh (default "
@@ -746,6 +752,7 @@ void ViewerWindow::register_tools(McpServer& server) {
             if (args.contains("position_noise"))
                 config.position_noise = args.value("position_noise").toBool();
             config.abs_gradient = args.value("abs_gradient").toBool();
+            config.compact_adam = args.value("compact_adam").toBool();
             config.compact_sh = args.value("compact_sh").toBool();
             config.sparse_sh = args.value("sparse_sh").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();

@@ -28,6 +28,7 @@ constexpr std::array<char, 8> kMagicV11{'Z', 'S', 'T', 'R', 'A', 'I', '1', '1'};
 constexpr std::array<char, 8> kMagicV12{'Z', 'S', 'T', 'R', 'A', 'I', '1', '2'};
 constexpr std::array<char, 8> kMagicV13{'Z', 'S', 'T', 'R', 'A', 'I', '1', '3'};
 constexpr std::array<char, 8> kMagicV14{'Z', 'S', 'T', 'R', 'A', 'I', '1', '4'};
+constexpr std::array<char, 8> kMagicV16{'Z', 'S', 'T', 'R', 'A', 'I', '1', '6'};
 constexpr std::array<char, 8> kMagicV15{'Z', 'S', 'T', 'R', 'A', 'I', '1', '5'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
@@ -168,7 +169,7 @@ void Trainer::save_checkpoint(const std::string& path) const {
     }
     if (options_.compact_sh) {
         flush_sh();
-        write_value(stream, kMagicV15);
+        write_value(stream, options_.compact_adam ? kMagicV16 : kMagicV15);
         write_value(stream, static_cast<uint8_t>(options_.sparse_sh));
     }
     if (!options_.benchmark_ids.empty()) {
@@ -264,7 +265,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     TrainingOptions options;
     std::map<int64_t, Exposure> exposures;
     uint64_t updates = 0;
-    if (magic == kMagicV15) {
+    if (magic == kMagicV15 || magic == kMagicV16) {
+        options.compact_adam = magic == kMagicV16;
         uint8_t sparse = 0;
         read_value(stream, sparse);
         ZT_CHECK(sparse <= 1, "invalid sparse SH mode");
@@ -434,7 +436,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         (3 * (14 + 3 * higher) + 3 +
          (uses_maps(options.density_policy) ? options.window_width() : 0));
     const auto bytes = scalars * static_cast<int64_t>(sizeof(float)) -
-                       (options.compact_sh ? rows * 18 * higher : 0);
+                       rows * detail::moment_savings(options, higher);
     ZT_CHECK(file_length - stream.tellg() == bytes,
              "invalid training checkpoint payload length");
 
@@ -445,10 +447,10 @@ Trainer Trainer::load_checkpoint(const std::string& path,
          {&restored.parameters, &restored.first, &restored.second}) {
         for (std::size_t i = 0; i < group->size(); ++i) {
             const auto dtype =
-                options.compact_sh && i == kShRest
-                    ? (group == &restored.parameters ? zt::kHalf
-                                                     : zt::kBFloat16)
-                    : zt::kFloat;
+                group == &restored.parameters
+                    ? (options.compact_sh && i == kShRest ? zt::kHalf
+                                                          : zt::kFloat)
+                    : detail::moment_type(options, i);
             (*group)[i] = read_tensor(stream, shapes[i], device, dtype);
         }
     }
