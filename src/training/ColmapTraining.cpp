@@ -282,8 +282,8 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         if (stopped()) return {};
         const auto& view =
             views[held + trainer.sample_view(views.size() - held)];
-        const auto target = decoder.load((config.images / view.name).string(),
-                                         view.camera.intrinsics());
+        auto target = decoder.load((config.images / view.name).string(),
+                                   view.camera.intrinsics());
         // Evaluation uses the same decoder for held-out views. Do not
         // leave a speculative training target pending across that boundary.
         const auto step = trainer.iteration() + 1;
@@ -299,6 +299,9 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
                              upcoming.camera.intrinsics());
         }
         const auto result = trainer.step(view.camera, target, view.id);
+        // Rendering the holdouts and saving snapshots no longer need the
+        // training target. Its RGB block can serve the first evaluation.
+        target = {};
         if (hooks.step) hooks.step(result, view.id, trainer);
         if (config.benchmark) {
             if (result.memory.row_bytes)
@@ -339,13 +342,13 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     if (!evaluate_holdout) return {true, {}, rate};
 
     const auto& holdout = views.front();
-    const auto image =
-        TrainingEvaluation::prepare(trainer).render(holdout.camera);
+    auto image = TrainingEvaluation::prepare(trainer).render(holdout.camera);
     const auto target = decoder.load((config.images / holdout.name).string(),
                                      holdout.camera.intrinsics());
-    auto result = score(
-        image.clamp(zt::Scalar(0.F), zt::Scalar(1.F)), target, holdout.id);
-    result.rgb = image.cpu();
+    auto preview = image.cpu();
+    image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
+    auto result = score(image, target, holdout.id);
+    result.rgb = std::move(preview);
     return {true, result, rate};
 }
 

@@ -34,7 +34,9 @@ void write_density_rows(const DensityPlan&,
                         const zt::Tensor& source,
                         zt::Tensor& destination,
                         bool moment);
-zt::Tensor density_maps(const zt::Tensor& image,
+// Moving the last reference to a contiguous prediction lets the kernel
+// reuse its first two planes. Passing an lvalue preserves the prediction.
+zt::Tensor density_maps(zt::Tensor image,
                         const zt::Tensor& target,
                         const zt::Tensor& contrast = {});
 zt::Tensor accumulate(const zt::Tensor& previous,

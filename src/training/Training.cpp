@@ -339,10 +339,11 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
 #ifdef BUILD_CUDA_MODULE
     if (control.maps) {
         detail::training_phase("maps");
-        maps = density_cuda::density_maps(image, target.contiguous(), contrast);
+        maps = density_cuda::density_maps(
+            std::move(image), target.contiguous(), contrast);
     }
 #endif
-    // The maps are independent outputs. Reuse the image buffers for gradients.
+    // No more RGB readers. The maps may now own the prediction storage.
     image = {};
     contrast = {};
     // L2 regularization consumes and modifies the full gradient.
@@ -372,11 +373,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         factor_sh && !fused_sh ? &sh_factors : nullptr,
                         fused_sh ? Mode::DeferredSH : fallback,
                         work);
+    image_gradient = {};
+    maps = {};
 #ifdef BUILD_CUDA_MODULE
-    const bool mrnf = maps.defined() && options_.adaptive_mrnf();
+    const bool mrnf = control.maps && options_.adaptive_mrnf();
     const float diameter_scale =
         2.F / static_cast<float>(std::min(intrinsics.width, intrinsics.height));
-    if (maps.defined() && !mrnf)
+    if (control.maps && !mrnf)
         next.window = density_cuda::accumulate(next.window,
                                                grads.density_stats,
                                                grads.density_scores,
@@ -520,8 +523,6 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         workspace = {};
         context = {};
         grads = {};
-        image_gradient = {};
-        maps = {};
         sh_factors = {};
     }
 #endif

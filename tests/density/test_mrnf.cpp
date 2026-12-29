@@ -34,6 +34,7 @@ TEST_F(TrainingTest, StagedSHSurvivesGrowthAndResumesFromActiveRows) {
         zsplat::Trainer t(cloud, o);
         for (int i = 0; i < 4; ++i) t.step(camera, target);
         ASSERT_EQ(t.capacity(), 556);
+        EXPECT_EQ(zsplat::TrainingEvaluation::sh_capacity(t), 700);
         const auto buffers = [](const auto& trainer) {
             auto c = zsplat::TrainingEvaluation::prepare(trainer).compact;
             return std::array<const void*, 3>{c.parameter.data_ptr(),
@@ -44,6 +45,8 @@ TEST_F(TrainingTest, StagedSHSurvivesGrowthAndResumesFromActiveRows) {
         t.save_checkpoint(path_.string());
         auto resumed = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
         EXPECT_LT(resumed.capacity(), t.capacity());
+        EXPECT_EQ(zsplat::TrainingEvaluation::sh_capacity(resumed),
+                  resumed.capacity());
         {
             auto copy = t;
             for (int i = 4; i < 8; ++i) copy.step(camera, target);
@@ -279,7 +282,10 @@ TEST_F(TrainingTest, MrnfWindowIsolatedOnCopyFailureAndResume) {
             0);
         b.step(camera, target);
         EXPECT_TRUE(bytes(a) == bytes(b));
-        for (int i = 3; i <= 8; ++i) {
+        // Include the final MRNF window and both steps without density
+        // maps. The same workspace switches from 16 to 9 floats per row.
+        ASSERT_EQ(o.densify_until, 29U);
+        for (int i = 3; i <= 30; ++i) {
             b = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
             a.step(camera, target);
             b.step(camera, target);

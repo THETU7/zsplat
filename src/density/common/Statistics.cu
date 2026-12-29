@@ -55,14 +55,20 @@ __global__ void fold_views(int n,
 
 }  // namespace
 
-zt::Tensor density_maps(const zt::Tensor& image,
+zt::Tensor density_maps(zt::Tensor image,
                         const zt::Tensor& target,
                         const zt::Tensor& contrast) {
     const zt::CUDAScopedDevice guard(image.device());
     ZT_CHECK(image.numel() <= std::numeric_limits<int>::max(),
              "density map exceeds CUDA index range");
     int n = static_cast<int>(image.numel() / 3);
-    auto maps = zt::empty({2, image.size(1), image.size(2)}, image.options());
+    // Each thread reads only its own RGB triplet before writing both
+    // planes. All neighbour reads come from the distinct target storage.
+    const bool reuse =
+        image.is_contiguous() && image.GetBlob().use_count() == 2;
+    auto maps =
+        reuse ? image.narrow(0, 0, 2)
+              : zt::empty({2, image.size(1), image.size(2)}, image.options());
     pixel_maps<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
         n,
         static_cast<int>(image.size(2)),

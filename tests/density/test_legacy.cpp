@@ -7,6 +7,33 @@
 
 namespace zsplat_test {
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, DensityMapsConsumeOnlyUniquePredictions) {
+    const auto opt = zt::TensorOptions().device(zt::Device(zt::kCUDA));
+    const auto target = zt::arange(3 * 39 * 51, opt).view({3, 39, 51}).cos();
+    for (bool with_contrast : {false, true}) {
+        auto image = target.sin();
+        const auto snapshot = image.clone();
+        auto contrast = with_contrast ? image.abs() : zt::Tensor{};
+        const auto reference =
+            zsplat::density_cuda::density_maps(image, target, contrast);
+        ASSERT_NE(reference.GetBlob(), image.GetBlob());
+        EXPECT_EQ((snapshot - image).abs().max().item<float>(), 0.F);
+        auto shared = image.clone();
+        const auto plane = shared.narrow(0, 0, 1);
+        auto separate = zsplat::density_cuda::density_maps(
+            std::move(shared), target, contrast);
+        ASSERT_NE(separate.GetBlob(), plane.GetBlob());
+        EXPECT_EQ((plane - snapshot.narrow(0, 0, 1)).abs().max().item<float>(),
+                  0.F);
+        EXPECT_EQ((separate - reference).abs().max().item<float>(), 0.F);
+        const auto* address = image.data_ptr<float>();
+        auto actual = zsplat::density_cuda::density_maps(
+            std::move(image), target, contrast);
+        EXPECT_EQ(actual.data_ptr<float>(), address);
+        EXPECT_EQ((actual - reference).abs().max().item<float>(), 0.F);
+    }
+}
+
 TEST_F(TrainingTest, MapScoresAndExchangeProtectNewAndCoveredRows) {
     const zt::Device device(zt::kCUDA);
     auto opt = zt::TensorOptions().device(device);
