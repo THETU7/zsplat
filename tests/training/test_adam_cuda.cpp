@@ -8,6 +8,7 @@
 
 #include "raster/RasterInternal.h"
 #include "training/AdamCUDA.h"
+#include "training/TrainingEvaluation.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
@@ -119,6 +120,44 @@ void check_adam_views(const std::array<zt::Tensor, 4>& inputs,
                 expect_same(storage[i], saved[i]);
             }
         }
+    }
+}
+
+TEST_F(TrainingTest, CompactColorReplacesDcClampFlagsAndMatchesImageOnly) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const auto cloud = test_cloud(cuda, 3);
+    // Invert both clamp decisions from the preceding DC-only pass.
+    cloud.sh_dc().slice(1, 1, 2).fill_(-4.F);
+    cloud.sh_rest().slice(1, 1, 2).slice(2, 0, 1).fill_(-2.F);
+    cloud.sh_rest().slice(1, 1, 2).slice(2, 1, 2).fill_(2.F);
+    zsplat::RenderContext reference;
+    zt::Tensor expected;
+    render(cloud, camera, {}, reference, expected);
+    ASSERT_TRUE(reference.clamped[0][0].item<bool>());
+    ASSERT_FALSE(reference.clamped[0][1].item<bool>());
+
+    for (bool packed : {false, true}) {
+        SCOPED_TRACE(packed);
+        zsplat::TrainingOptions options;
+        options.sh_interval = 0;
+        options.compact_sh = options.sparse_sh = true;
+        options.compact_adam = packed;
+        zsplat::Trainer trainer(cloud, options);
+        auto view = zsplat::TrainingEvaluation::prepare(trainer);
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        zsplat::RasterForward::run(view.cloud,
+                                   camera,
+                                   options.render,
+                                   context,
+                                   image,
+                                   zsplat::RasterForward::Storage::Borrow,
+                                   &view.compact);
+        expect_same(context.clamped.to(zt::kFloat),
+                    reference.clamped.to(zt::kFloat));
+        expect_same(image, expected);
+        expect_same(view.render(camera), expected);
     }
 }
 

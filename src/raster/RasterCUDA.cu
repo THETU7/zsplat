@@ -1401,7 +1401,10 @@ Replay history(CompactSH& compact) {
 
 // Replay before evaluating color. An explicit flush also includes hidden
 // rows, so a topology change never reassigns pending work to a child.
-template<bool Flush>
+// Keep optional clamp writes out of the training kernel's control flow.
+// Image-only rendering always receives a fully flushed model.
+enum class ColorPass { Train, ImageOnly, Flush };
+template<ColorPass Pass>
 __global__ void color_kernel(int count,
                              CameraArgs cam,
                              const float* means,
@@ -1411,6 +1414,8 @@ __global__ void color_kernel(int count,
                              bool* clamped,
                              cuda_detail::CompactBuffers buffers,
                              Replay replay) {
+    constexpr bool flush = Pass == ColorPass::Flush;
+    constexpr bool image_only = Pass == ColorPass::ImageOnly;
     __shared__ float values[kRows * 45];
     __shared__ int ages[kRows];
     const int lane = threadIdx.x;
@@ -1418,28 +1423,28 @@ __global__ void color_kernel(int count,
     const int rows = min(kRows, count - int(start));
     if (lane < rows) {
         const auto idx = start + lane;
-        const int age = replay.pending ? replay.pending[idx] : 0;
+        const int age = !image_only && replay.pending ? replay.pending[idx] : 0;
         const bool skip =
-            !Flush && !radii[idx] && !(replay.flush_hidden && age);
+            !flush && !radii[idx] && !(replay.flush_hidden && age);
         ages[lane] = skip ? -1 : age;
     }
     __syncthreads();
     for (int j = lane; j < rows * 45; j += blockDim.x) {
         const int age = ages[j / 45];
-        if (age < 0 || (Flush && !age)) continue;
+        if (age < 0 || (flush && !age)) continue;
         const auto i = start * 45 + j;
         float value = __half2float(buffers.sh[i]);
-        if (age)
+        if (!image_only && age)
             value = buffers.update(
                 i, value, 0.F, replay.previous, replay.iteration, age - 1);
-        if constexpr (!Flush) values[j] = value;
+        if constexpr (!flush) values[j] = value;
     }
     __syncthreads();
     if (lane >= rows || ages[lane] < 0) return;
     const int64_t idx = start + lane;
-    if (ages[lane]) replay.pending[idx] = 0;
-    if constexpr (!Flush) {
-        if (replay.flush_hidden && !radii[idx]) return;
+    if (!image_only && ages[lane]) replay.pending[idx] = 0;
+    if constexpr (!flush) {
+        if (!image_only && replay.flush_hidden && !radii[idx]) return;
         auto p = means + idx * 3;
         float3 dir;
         view_direction(cam, p[0], p[1], p[2], dir);
@@ -1450,7 +1455,7 @@ __global__ void color_kernel(int count,
             for (int k = 1; k < 16; ++k)
                 color += basis[k] * values[lane * 45 + 3 * (k - 1) + c];
             color += .5F;
-            if (clamped) clamped[idx * 3 + c] = color < 0;
+            if constexpr (!image_only) clamped[idx * 3 + c] = color < 0;
             rgb[idx * 3 + c] = color < 0 ? 0 : color;
         }
     }
@@ -2070,7 +2075,7 @@ void flush_sh(CompactSH& compact) {
     const int count = int(compact.parameter.size(0));
     if (!count || !compact.pending.defined()) return;
     const zt::CUDAScopedDevice guard(compact.parameter.device());
-    color_kernel<true>
+    color_kernel<ColorPass::Flush>
         <<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
             count,
             CameraArgs{},
@@ -2094,19 +2099,21 @@ void compact_color(CompactSH& compact,
     ZT_CHECK(compact.parameter.numel() == context.size * 45 &&
                  cloud.means().is_contiguous() && cloud.sh_dc().is_contiguous(),
              "invalid compact color layout");
-    color_kernel<false>
-        <<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
-            count,
-            camera_args(context),
-            cloud.means().data_ptr<float>(),
-            cloud.sh_dc().data_ptr<float>(),
-            context.radii.data_ptr<int>(),
-            context.rgb.data_ptr<float>(),
-            context.clamped.defined() ? context.clamped.data_ptr<bool>()
-                                      : nullptr,
-            cuda_detail::compact_buffers(
-                compact.parameter, compact.first, compact.second),
-            history(compact));
+    auto* clamped =
+        context.clamped.defined() ? context.clamped.data_ptr<bool>() : nullptr;
+    auto kernel = clamped ? color_kernel<ColorPass::Train>
+                          : color_kernel<ColorPass::ImageOnly>;
+    kernel<<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+        count,
+        camera_args(context),
+        cloud.means().data_ptr<float>(),
+        cloud.sh_dc().data_ptr<float>(),
+        context.radii.data_ptr<int>(),
+        context.rgb.data_ptr<float>(),
+        clamped,
+        cuda_detail::compact_buffers(
+            compact.parameter, compact.first, compact.second),
+        history(compact));
     ZT_CUDA_GET_LAST_ERROR("compact SH color");
 }
 
