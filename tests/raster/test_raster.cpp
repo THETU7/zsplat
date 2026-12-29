@@ -545,7 +545,8 @@ TEST(RasterWorkspace, BoundsCameraDependentStorage) {
         for (int64_t n = 1; n <= rows; n *= 2) {
             for (int64_t p : {1, 100000, 500000, 4000000}) {
                 const auto size = Work::capacity(p, rows, n);
-                const auto minimum = std::max(9 * p, Work::width * n);
+                const auto minimum =
+                    std::max(Work::photometric_scratch(p), Work::width * n);
                 ASSERT_GE(size, minimum);
                 ASSERT_LE(size, std::max(minimum, 16 * mib));
             }

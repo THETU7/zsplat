@@ -6,6 +6,7 @@
 #include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
+#include "raster/RasterInternal.h"
 #include "TrainingLoss.h"
 
 namespace zsplat::detail {
@@ -29,13 +30,90 @@ struct Tile {
     }
 };
 
-__device__ Tile tile_for(int w, int h, int columns) {
-    const int tile = blockIdx.x / 3;
-    return {w,
-            h,
-            tile % columns * kSide,
-            tile / columns * kSide,
-            static_cast<int>(blockIdx.x % 3)};
+__host__ __device__ constexpr int tiles(int size) {
+    return (size + kSide - 1) / kSide;
+}
+
+// Keep the original launch geometry for small images and evaluation.
+struct Image {
+    int width, height, columns;
+
+    int blocks() const { return 3 * columns * tiles(height); }
+    __device__ Tile tile() const {
+        const int i = blockIdx.x / 3;
+        return {width,
+                height,
+                i % columns * kSide,
+                i / columns * kSide,
+                static_cast<int>(blockIdx.x % 3)};
+    }
+    __device__ Tile local(Tile t) const { return t; }
+    __device__ int sum_index(Tile) const { return blockIdx.x; }
+};
+
+// One colour plane at a time. Forward sees the original image, while
+// backward reads the adjoints relative to the start of the padded strip.
+struct Strip {
+    Tile origin;
+    int columns, rows;
+    int left, top, width, height;
+
+    int blocks() const { return columns * rows; }
+    __device__ Tile tile() const {
+        auto t = origin;
+        t.left += blockIdx.x % columns * kSide;
+        t.top += blockIdx.x / columns * kSide;
+        return t;
+    }
+    __device__ Tile local(Tile t) const {
+        return {width, height, t.left - left, t.top - top, 0};
+    }
+    __device__ int sum_index(Tile t) const {
+        return 3 * (t.top / kSide * tiles(t.width) + t.left / kSide) +
+               t.channel;
+    }
+};
+
+// Split the long axis to keep the other dimension bounded even for a single
+// row or column. At most INT_MAX/3 pixels means the short side is <= 26754.
+// Backward needs five rows/columns of adjoints on either side. Round each
+// halo up to a whole tile so overlapping forward blocks overwrite identical
+// map values and partial sums in their original slots on the same stream.
+template<class Run>
+void for_each_strip(int w, int h, int64_t elements, Run run) {
+    static_assert(kBlurRadius <= kSide);
+    const bool split_x = w >= h;
+    const int size = std::max(w, h);
+    const int fit = int(elements / (3 * std::min(w, h)));
+    const int step = fit >= size ? size : (fit / kSide - 2) * kSide;
+    ZT_CHECK(step > 0, "photometric scratch cannot hold one strip");
+    for (int c = 0; c < 3; ++c) {
+        for (int start = 0; start < size; start += step) {
+            const int end = std::min(size, start + step);
+            const int first = std::max(0, start - kSide);
+            const int last = std::min(size, end + kSide);
+            const int left = split_x ? first : 0;
+            const int top = split_x ? 0 : first;
+            const int width = split_x ? last - first : w;
+            const int height = split_x ? h : last - first;
+            const Strip front{{w, h, left, top, c},
+                              tiles(width),
+                              tiles(height),
+                              left,
+                              top,
+                              width,
+                              height};
+            auto back = front;
+            if (split_x) {
+                back.origin.left = start;
+                back.columns = tiles(end - start);
+            } else {
+                back.origin.top = start;
+                back.rows = tiles(end - start);
+            }
+            run(front, back);
+        }
+    }
 }
 
 template<int N>
@@ -103,16 +181,15 @@ __device__ float2 block_sum(float2 value) {
     return value;
 }
 
-__global__ void forward(int w,
-                        int h,
-                        int columns,
+template<class Layout>
+__global__ void forward(Layout layout,
                         Window window,
                         const float* pred,
                         const float* target,
                         float* adjoints,
                         float* contrast,
                         float2* partial) {
-    const auto tile = tile_for(w, h, columns);
+    const auto tile = layout.tile();
     const auto m = filter<5>(tile, window, [=](int i) {
         float x = pred[i], y = target[i];
         return Channels<5>{{x, y, x * x, y * y, x * y}};
@@ -133,18 +210,19 @@ __global__ void forward(int w,
             const float da = b / (c * d), db = a / (c * d);
             const float dc = ssim / c, dd = ssim / d;
             // Derivatives w.r.t. E[X], E[X^2] and E[XY].
-            adjoints[3LL * p] = 2.F * (y * (da - db) + x * (dd - dc));
-            adjoints[3LL * p + 1] = -dd;
-            adjoints[3LL * p + 2] = 2.F * db;
+            const auto i = layout.local(tile).index(threadIdx.x % kSide,
+                                                    threadIdx.x / kSide);
+            adjoints[3LL * i] = 2.F * (y * (da - db) + x * (dd - dc));
+            adjoints[3LL * i + 1] = -dd;
+            adjoints[3LL * i + 2] = 2.F * db;
         }
     }
     const float2 sum = block_sum(value);
-    if (!threadIdx.x) partial[blockIdx.x] = sum;
+    if (!threadIdx.x) partial[layout.sum_index(tile)] = sum;
 }
 
-__global__ void backward(int w,
-                         int h,
-                         int columns,
+template<class Layout>
+__global__ void backward(Layout layout,
                          Window window,
                          const float* pred,
                          const float* target,
@@ -152,8 +230,8 @@ __global__ void backward(int w,
                          float l1,
                          float dssim,
                          float* grad) {
-    const auto tile = tile_for(w, h, columns);
-    const auto m = filter<3>(tile, window, [=](int i) {
+    const auto tile = layout.tile();
+    const auto m = filter<3>(layout.local(tile), window, [=](int i) {
         const float* v = adjoints + 3LL * i;
         return Channels<3>{{v[0], v[1], v[2]}};
     });
@@ -250,23 +328,25 @@ zt::Tensor photometric_cuda(const zt::Tensor& prediction,
     const auto stream = zt::cuda::GetStream();
     const int h = static_cast<int>(prediction.size(1));
     const int w = static_cast<int>(prediction.size(2));
-    const int columns = (w + kSide - 1) / kSide;
-    const int blocks = 3 * columns * ((h + kSide - 1) / kSide);
+    const Image image{w, h, tiles(w)};
+    const int blocks = image.blocks();
     Window window;
     std::copy_n(weights, 2 * kBlurRadius + 1, window.weights);
     const auto options = prediction.options();
     auto partial = zt::empty({blocks, 2}, options);
     zt::Tensor adjoints;
     if (gradient) {
+        const auto required =
+            RasterWorkspace::photometric_scratch(int64_t(w) * h);
         if (scratch.defined()) {
             ZT_CHECK(scratch.is_contiguous() &&
                          scratch.scalar_type() == zt::kFloat &&
                          scratch.device() == prediction.device() &&
-                         scratch.numel() >= 3 * prediction.numel(),
+                         scratch.numel() >= required,
                      "invalid photometric scratch");
             adjoints = scratch;
         } else
-            adjoints = zt::empty({prediction.numel(), 3}, options);
+            adjoints = zt::empty({required}, options);
     }
     auto loss = zt::empty({}, options);
     auto cs = contrast ? zt::empty_like(prediction) : zt::Tensor{};
@@ -274,32 +354,31 @@ zt::Tensor photometric_cuda(const zt::Tensor& prediction,
     const auto* y = target.data_ptr<float>();
     auto* sums = reinterpret_cast<float2*>(partial.data_ptr<float>());
     const float inv = 1.F / static_cast<float>(prediction.numel());
-    forward<<<blocks, kThreads, 0, stream>>>(
-        w,
-        h,
-        columns,
-        window,
-        x,
-        y,
-        gradient ? adjoints.data_ptr<float>() : nullptr,
-        contrast ? cs.data_ptr<float>() : nullptr,
-        sums);
-    ZT_CUDA_GET_LAST_ERROR("photometric forward");
-    if (gradient) {
-        auto grad = zt::empty_like(prediction);
-        backward<<<blocks, kThreads, 0, stream>>>(w,
-                                                  h,
-                                                  columns,
-                                                  window,
-                                                  x,
-                                                  y,
-                                                  adjoints.data_ptr<float>(),
-                                                  (1.F - weight) * inv,
-                                                  .5F * weight * inv,
-                                                  grad.data_ptr<float>());
+    auto grad = gradient ? zt::empty_like(prediction) : zt::Tensor{};
+    auto* coeff = gradient ? adjoints.data_ptr<float>() : nullptr;
+    auto* error = contrast ? cs.data_ptr<float>() : nullptr;
+    auto run = [&](auto front, auto back) {
+        forward<<<front.blocks(), kThreads, 0, stream>>>(
+            front, window, x, y, coeff, error, sums);
+        ZT_CUDA_GET_LAST_ERROR("photometric forward");
+        if (!gradient) return;
+        backward<<<back.blocks(), kThreads, 0, stream>>>(
+            back,
+            window,
+            x,
+            y,
+            coeff,
+            (1.F - weight) * inv,
+            .5F * weight * inv,
+            grad.data_ptr<float>());
         ZT_CUDA_GET_LAST_ERROR("photometric backward");
-        *gradient = std::move(grad);
+    };
+    if (!gradient || adjoints.numel() >= 3 * prediction.numel()) {
+        run(image, image);
+    } else {
+        for_each_strip(w, h, adjoints.numel(), run);
     }
+    if (gradient) *gradient = std::move(grad);
     finish<<<1, kThreads, 0, stream>>>(
         sums, blocks, inv, weight, loss.data_ptr<float>());
     ZT_CUDA_GET_LAST_ERROR("photometric mean");

@@ -10,6 +10,19 @@
 #include "zsplat/Ply.h"
 
 namespace zsplat_test {
+TEST(RasterWorkspace, LargeImagesBoundAdjointsButNeverTruncateScreenRows) {
+    using Workspace = zsplat::RasterWorkspace;
+    constexpr int64_t limit = 12 * 1024 * 1024;
+    EXPECT_EQ(Workspace::photometric_scratch(limit / 9), limit / 9 * 9);
+    EXPECT_EQ(Workspace::photometric_scratch(limit / 9 + 1), limit);
+    for (int64_t pixels : {2594 * 1681, 5187 * 3361}) {
+        EXPECT_EQ(Workspace::capacity(pixels, 500000, 500000), limit);
+        EXPECT_EQ(Workspace::capacity(pixels, 1000000, limit / 16), limit);
+        EXPECT_EQ(Workspace::capacity(pixels, 1000000, limit / 16 + 1),
+                  limit + 16);
+    }
+}
+
 TEST_F(TrainingTest, CompactSHCheckpointAndPlyKeepFloatPublicContract) {
     const zt::Device cpu(zt::kCPU);
     auto initial = test_cloud(cpu, 3);

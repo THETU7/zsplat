@@ -17,6 +17,13 @@ constexpr uint64_t kReplayInterval = 8;
 // One MRNF step, one stream. The sort input, DSSIM adjoints and screen
 // derivatives have disjoint lifetimes. The inverse map survives all three.
 struct RasterWorkspace {
+    // Full-image DSSIM needs three adjoints per colour. Larger images
+    // run in strips, sharing the same 48 MiB allocation with both sorts.
+    static constexpr int64_t photometric_scratch(int64_t pixels) {
+        constexpr int64_t limit = (48LL << 20) / sizeof(float);
+        return pixels > limit / 9 ? limit : pixels * 9;
+    }
+
     // In ztensor's 1 MiB bucket range, key capacity to the full cloud
     // rather than caching one block for each camera's visible count.
     // The tail can still be used by dense gradients. Beyond 16 MiB the
@@ -25,7 +32,7 @@ struct RasterWorkspace {
                                       int64_t rows,
                                       int64_t visible_rows) {
         constexpr int64_t mib = (1 << 20) / sizeof(float);
-        const auto image = 9 * pixels;
+        const auto image = photometric_scratch(pixels);
         const auto screen = width * visible_rows;
         const auto required = image > screen ? image : screen;
         if (image >= width * rows || required > 16 * mib || width * rows <= mib)

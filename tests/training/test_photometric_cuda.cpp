@@ -1,5 +1,6 @@
 #include <random>
 
+#include "raster/RasterInternal.h"
 #include "training/TrainingLoss.h"
 #include "TrainingTest.h"
 
@@ -111,6 +112,49 @@ TEST_F(TrainingTest, FusedPhotometricFlatRegionsAndStridedViews) {
     y[1][16][16].fill_(1.F);
     check_loss(x, y, 1.F, true);
     check_loss(x.slice(2, 1, 33), y.slice(2, 1, 33), .2F, true);
+    for (int axis : {1, 2})
+        check_loss(x.slice(axis, 0, 1).contiguous(),
+                   y.slice(axis, 0, 1).contiguous(),
+                   1.F,
+                   true);
+}
+
+TEST_F(TrainingTest, PhotometricStripsMatchFullWorkspaceExactly) {
+    // A single plane's adjoints just exceed 48 MiB. Exercise both strip
+    // directions, incomplete tiles and sharp transitions at the seam.
+    const zt::Device cuda(zt::kCUDA);
+    for (bool wide : {true, false}) {
+        const int w = wide ? 2203 : 1911;
+        const int h = wide ? 1911 : 2203;
+        SCOPED_TRACE(::testing::Message() << w << "x" << h);
+        const auto required =
+            zsplat::RasterWorkspace::photometric_scratch(w * h);
+        ASSERT_LT(required, 3 * w * h);
+        const auto sequence = zt::arange(3 * w * h, zt::dtype(zt::kFloat))
+                                  .to(cuda)
+                                  .view({3, h, w});
+        auto x = .5F + .5F * sequence.sin();
+        auto y = .5F + .5F * sequence.cos();
+        zt::Tensor expected_grad, expected_map, grad, map;
+        auto expected = zsplat::detail::training_photometric(
+            x,
+            y,
+            .2F,
+            expected_grad,
+            &expected_map,
+            zt::empty({3 * x.numel()}, x.options()));
+        auto dirty = zt::full({required + 2}, 37.F, x.options());
+        auto scratch = dirty.narrow(0, 1, required);
+        auto actual = zsplat::detail::training_photometric(
+            x, y, .2F, grad, &map, scratch);
+        EXPECT_EQ(actual.item<float>(), expected.item<float>());
+        EXPECT_EQ((grad - expected_grad).abs().max().item<float>(), 0.F);
+        EXPECT_EQ((map - expected_map).abs().max().item<float>(), 0.F);
+        EXPECT_EQ(dirty[0].item<float>(), 37.F);
+        EXPECT_EQ(dirty[required + 1].item<float>(), 37.F);
+        EXPECT_ANY_THROW(zsplat::detail::training_photometric(
+            x, y, .2F, grad, nullptr, scratch.narrow(0, 0, required - 1)));
+    }
 }
 
 TEST_F(TrainingTest, FusedPhotometricMeanIncludesEveryTile) {

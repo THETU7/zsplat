@@ -136,6 +136,12 @@ if(ZSPLAT_BUILD_TRAINING_PROBE)
     target_compile_definitions(zsplat_training_probe PRIVATE ZSPLAT_TRAINING_TRACE)
     target_link_libraries(zsplat_training_probe PRIVATE
         zsplat_colmap_training CUDA::nvjpeg CUDA::cudart zt::warnings)
+    add_executable(zsplat_dssim_probe scripts/training_probe/dssim.cpp)
+    add_executable(zsplat_adam_probe scripts/training_probe/adam.cu)
+    foreach(probe zsplat_dssim_probe zsplat_adam_probe)
+        target_include_directories(${probe} PRIVATE src)
+        target_link_libraries(${probe} PRIVATE zsplat::zsplat CUDA::cudart zt::warnings)
+    endforeach()
     # Observe both sides of the pinned ztensor pool without replacing it.
     foreach(symbol _ZN2zt11CUDA_MallocEmi _ZN2zt9CUDA_FreeEPvi cudaMallocAsync cudaFreeAsync)
         target_link_options(zsplat_training_probe PRIVATE "LINKER:--wrap=${symbol}")
