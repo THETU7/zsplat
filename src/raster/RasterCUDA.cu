@@ -1696,12 +1696,33 @@ void sort_tile_instances(RenderContext& context,
                                                                 : zt::kShort;
     SortScratch storage(work);
     zt::Tensor points, keys, sorted_keys;
-    auto* point_data = static_cast<int*>(
-        storage.take(instances, sizeof(int), options.dtype(zt::kInt), points));
-    auto* keys_ptr = static_cast<Key*>(
-        storage.take(instances, sizeof(Key), options.dtype(key_type), keys));
+    // With strip DSSIM the tile sort can exceed the shared scratch size.
+    // Composite overwrites all pixels on this stream, including empty tiles.
+    // Borrow its two scalar outputs for the inputs, then RGB for sorted keys
+    // and CUB. Larger instance lists still use the normal fallbacks.
+    const int64_t w = context.camera.width, h = context.camera.height;
+    const bool borrow = work && sizeof(Key) <= sizeof(float) &&
+                        instances <= w * h && work->scratch.numel() < 9 * w * h;
+    int* point_data;
+    Key* keys_ptr;
+    if (borrow) {
+        context.n_contrib = zt::empty({h, w}, options.dtype(zt::kInt));
+        context.final_T = zt::empty({h, w}, options.dtype(zt::kFloat));
+        point_data = context.n_contrib.data_ptr<int>();
+        keys_ptr = static_cast<Key*>(context.final_T.data_ptr());
+        work->sort_image = zt::empty({3, h, w}, options.dtype(zt::kFloat));
+        storage.data = static_cast<char*>(work->sort_image.data_ptr());
+        storage.bytes = work->sort_image.nbytes();
+    } else {
+        point_data = static_cast<int*>(storage.take(
+            instances, sizeof(int), options.dtype(zt::kInt), points));
+        keys_ptr = static_cast<Key*>(storage.take(
+            instances, sizeof(Key), options.dtype(key_type), keys));
+    }
     auto* sorted_keys_ptr = static_cast<Key*>(storage.take(
         instances, sizeof(Key), options.dtype(key_type), sorted_keys));
+    if (borrow && storage.bytes < static_cast<size_t>(work->scratch.nbytes()))
+        storage = SortScratch(work);
     auto kernel = context.options.stop_the_pop_binning &&
                           context.options.tight_tile_culling
                       ? emit_instances<Key, true>

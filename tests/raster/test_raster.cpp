@@ -578,12 +578,14 @@ TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
                                actual.data_ptr<int>()));
     };
 
-    // One tile, a 16-bit tile ID grid, and a grid exercising tile IDs
-    // above 65535. The one-pixel-high wide frame keeps memory small.
-    for (const int width : {1, 48, 1048608}) {
+    // The wide frames need 32-bit tile IDs. The square frame exercises
+    // 16-bit keys with room for CUB in the tail of the RGB allocation.
+    for (const int width : {1, 48, 1048608, 1398117, 2049}) {
         SCOPED_TRACE(width);
+        const int height = width == 2049 ? width : 1;
         const float cx = width == 1 ? 0.5F : static_cast<float>(width) - 28.5F;
-        const zsplat::PinholeCamera camera({width, 1, 128, 64, cx, 0.5F}, {});
+        const zsplat::PinholeCamera camera({width, height, 128, 64, cx, 0.5F},
+                                           {});
         zsplat::RenderContext packed;
         zsplat::RenderContext two_stage;
         zt::Tensor packed_image;
@@ -611,9 +613,13 @@ TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
         ASSERT_GT(work.visible, 0);
         EXPECT_EQ(work.scratch.numel(),
                   zsplat::RasterWorkspace::capacity(
-                      width, cloud.size(), work.visible));
+                      width * height, cloud.size(), work.visible));
         EXPECT_FALSE(two_stage.point_offsets.defined());
         EXPECT_FALSE(two_stage.conic.defined());
+        EXPECT_FALSE(work.sort_image.defined());
+        EXPECT_EQ(
+            (packed.final_T - two_stage.final_T).abs().max().item<float>(),
+            0.F);
         compare_indices(packed.point_list, two_stage.point_list);
         compare_indices(packed.tile_ranges, two_stage.tile_ranges);
         compare_indices(packed.n_contrib, two_stage.n_contrib);

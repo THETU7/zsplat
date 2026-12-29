@@ -46,6 +46,9 @@ struct RasterWorkspace {
     }
 
     zt::Tensor scratch, index;
+    // Optional storage borrowed by the tile sort, moved to the caller's
+    // RGB output before compositing. No extra allocation survives forward.
+    zt::Tensor sort_image;
     int64_t visible = 0;
     static constexpr int width = 16;  // conic4, center2, rgb3, scores2, stats5
 };

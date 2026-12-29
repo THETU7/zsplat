@@ -38,6 +38,34 @@ inline void check_jpeg(nvjpegStatus_t status, const std::string& context) {
 // caller stream. The slot can be reused after this kernel completes.
 zt::Tensor jpeg_target(const zt::Tensor& pixels);
 
+// One planar nvJPEG output slot. Alternating camera sizes can use the
+// same prefix. Limit excess retention to four uses of this slot and never
+// retain a larger-than-64 MiB buffer for a smaller request.
+struct JpegPixels {
+    zt::Tensor storage, pixels;
+    int smaller = 0;
+
+    // True when the decode stream must wait for newly allocated storage.
+    bool resize(int64_t height, int64_t width, const zt::Device& device) {
+        const auto bytes = 3 * height * width;
+        const auto capacity = storage.defined() ? storage.numel() : 0;
+        smaller = bytes < capacity ? smaller + 1 : 0;
+        const bool replace = bytes > capacity || smaller >= 4 ||
+                             (smaller && capacity > (64LL << 20));
+        if (replace) {
+            pixels = {};
+            storage = {};
+            storage = zt::empty(
+                {bytes}, zt::TensorOptions().dtype(zt::kByte).device(device));
+            smaller = 0;
+        }
+        if (!pixels.defined() || pixels.size(1) != height ||
+            pixels.size(2) != width)
+            pixels = storage.narrow(0, 0, bytes).view({3, height, width});
+        return replace;
+    }
+};
+
 class JpegDecoder {
 public:
     JpegDecoder(JpegCache& cache, const zt::Device& device, bool prefetch)
@@ -74,7 +102,7 @@ public:
             pending_ = cache_.load(path);
             path_ = path;
             auto& slot = slots_[index_];
-            prepare(path, pending_, d, slot.pixels, slot.free);
+            prepare(path, pending_, d, slot);
             ZT_CUDA_CHECK(cudaStreamWaitEvent(stream_, slot.free, 0));
             decode(path, pending_, slot.pixels, stream_);
         } catch (const std::exception& e) {
@@ -96,27 +124,31 @@ public:
                 pending_.reset();
                 auto target = jpeg_target(slot.pixels);
                 ZT_CUDA_CHECK(cudaEventRecord(slot.free, current));
+                // A later resize may retire the allocation on its home
+                // stream before the next decode waits on this event.
+                if (slot.home != current)
+                    ZT_CUDA_CHECK(cudaStreamWaitEvent(slot.home, slot.free, 0));
                 index_ ^= 1U;
                 return target;
             }
             fallback(cudaGetErrorString(status));
         }
         const auto bytes = cache_.load(path);
-        zt::Tensor pixels;
-        prepare(path, bytes, d, pixels, nullptr);
-        decode(path, bytes, pixels, current);
+        Slot slot;
+        prepare(path, bytes, d, slot);
+        decode(path, bytes, slot.pixels, current);
         const auto status = cudaStreamSynchronize(current);
         ZT_CHECK(status == cudaSuccess,
                  "could not decode {}: {}",
                  path,
                  cudaGetErrorString(status));
-        return jpeg_target(pixels);
+        return jpeg_target(slot.pixels);
     }
 
 private:
-    struct Slot {
-        zt::Tensor pixels;
+    struct Slot : JpegPixels {
         cudaEvent_t free{};
+        cudaStream_t home{};
     };
 
     void drain() noexcept {
@@ -131,7 +163,7 @@ private:
                 cudaEventDestroy(slot.free);
                 slot.free = nullptr;
             }
-            slot.pixels = {};
+            slot = {};
         }
         pending_.reset();
     }
@@ -152,8 +184,7 @@ private:
     void prepare(const std::string& path,
                  const JpegCache::Bytes& bytes,
                  const PinholeIntrinsics& intrinsics,
-                 zt::Tensor& pixels,
-                 cudaEvent_t available) const {
+                 Slot& slot) const {
         int components = 0;
         nvjpegChromaSubsampling_t subsampling{};
         std::array<int, NVJPEG_MAX_COMPONENT> widths{};
@@ -172,15 +203,10 @@ private:
                  "JPEG dimensions do not match the camera for {}",
                  path);
 
-        if (!matches(pixels, intrinsics)) {
-            pixels =
-                zt::empty({3, height, width},
-                          zt::TensorOptions().dtype(zt::kByte).device(device_));
-            // Storage may have been recycled on the training stream.
-            if (available != nullptr) {
-                ZT_CUDA_CHECK(
-                    cudaEventRecord(available, zt::cuda::GetStream()));
-            }
+        // Reused prefixes are already ordered after the previous conversion.
+        if (slot.resize(height, width, device_) && slot.free != nullptr) {
+            slot.home = zt::cuda::GetStream();
+            ZT_CUDA_CHECK(cudaEventRecord(slot.free, slot.home));
         }
     }
 

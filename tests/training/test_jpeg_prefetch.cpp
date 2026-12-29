@@ -10,6 +10,25 @@
 namespace {
 using zsplat::detail::JpegDecoder;
 
+TEST(JpegPrefetch, AlternatingSizesReuseStorageUntilSustainedDownsize) {
+    zsplat::detail::JpegPixels slot;
+    const zt::Device device(zt::kCUDA);
+    ASSERT_TRUE(slot.resize(17, 35, device));
+    const auto* initial = slot.pixels.data_ptr();
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_FALSE(slot.resize(1, 23, device));
+        EXPECT_EQ(slot.pixels.numel(), 3 * 23);
+        EXPECT_FALSE(slot.resize(35, 17, device));
+        EXPECT_EQ(slot.pixels.size(2), 17);
+        EXPECT_EQ(slot.pixels.data_ptr(), initial);
+    }
+    for (int i = 0; i < 3; ++i) EXPECT_FALSE(slot.resize(1, 23, device));
+    EXPECT_TRUE(slot.resize(1, 23, device));
+    EXPECT_EQ(slot.storage.numel(), 3 * 23);
+    EXPECT_TRUE(slot.resize(5000, 5000, device));
+    EXPECT_TRUE(slot.resize(1, 23, device));
+}
+
 TEST(JpegPrefetch, NormalizationMatchesByteConversionExactly) {
     auto bytes = zt::empty({3, 1, 257}, zt::TensorOptions().dtype(zt::kByte));
     for (int i = 0; i < bytes.numel(); ++i)
@@ -118,19 +137,23 @@ TEST_F(JpegPrefetchTest, ReusesAndResizesSlotsOnCallerStream) {
     ZT_CUDA_CHECK(cudaStreamSynchronize(zt::cuda::GetStream()));
     cudaStream_t stream{};
     ZT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const cudaStream_t home = zt::cuda::GetStream();
     {
         zt::cuda::CUDAStreamGuard guard(stream);
         JpegDecoder reader(cache, device, true);
         std::vector<zt::Tensor> targets;
-        for (const auto& path : {a, b, b, a, c, c, a, b}) {
+        for (const auto& path : {a, b, b, a, c, c, a, b, c, c, b, a}) {
             const auto& d = path == c ? large : small;
-            reader.prefetch(path, d);
+            {
+                zt::cuda::CUDAStreamGuard prefetch(home);
+                reader.prefetch(path, d);
+            }
             EXPECT_TRUE(reader.enabled());
             targets.push_back(reader.load(path, d));
         }
         EXPECT_EQ(zt::cuda::GetStream(), stream);
         size_t i = 0;
-        for (const auto& expected : {x, y, y, x, z, z, x, y}) {
+        for (const auto& expected : {x, y, y, x, z, z, x, y, z, z, y, x}) {
             EXPECT_EQ((targets[i++] - expected).abs().max().item<float>(), 0.F);
         }
         reader.prefetch(c, large);  // Cancellation with outstanding work.

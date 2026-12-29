@@ -205,15 +205,20 @@ void RasterForward::run(const GaussianCloud& cloud,
     const auto float_options = device_options.dtype(zt::kFloat);
     const int64_t height = next.camera.height;
     const int64_t width = next.camera.width;
-    zt::Tensor image = zt::empty({3, height, width}, float_options);
+    zt::Tensor image = work && work->sort_image.defined()
+                           ? std::move(work->sort_image)
+                           : zt::empty({3, height, width}, float_options);
     if (storage == Storage::ImageOnly) {
         raster_cuda::launch_composite(next, image, next.warp_coverage_);
         context = {};
         out_image = std::move(image);
         return;
     }
-    next.final_T = zt::empty({height, width}, float_options);
-    next.n_contrib = zt::empty({height, width}, device_options.dtype(zt::kInt));
+    if (!next.final_T.defined()) {
+        next.final_T = zt::empty({height, width}, float_options);
+        next.n_contrib =
+            zt::empty({height, width}, device_options.dtype(zt::kInt));
+    }
     const auto retain = [storage](const zt::Tensor& input) {
         return storage == Storage::Snapshot ? input.clone()
                                             : input.contiguous();
