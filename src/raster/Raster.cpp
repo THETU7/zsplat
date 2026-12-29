@@ -7,6 +7,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "RasterInternal.h"
+#include "training/TrainingTrace.h"
 
 #ifdef BUILD_CUDA_MODULE
 #include "ztensor/zt/cuda/Guard.h"
@@ -173,7 +174,15 @@ void RasterForward::run(const GaussianCloud& cloud,
     ZT_CHECK(
         !work || (storage == Storage::Borrow && options.two_stage_tile_sort),
         "invalid raster workspace mode");
+    if (storage == Storage::Borrow) detail::training_phase("sort");
     raster_cuda::bin_and_sort(next, work);
+#ifdef ZSPLAT_TRAINING_TRACE
+    if (storage == Storage::Borrow)
+        detail::training_phase(
+            "composite",
+            work ? work->visible : 0,
+            work && work->scratch.defined() ? work->scratch.numel() : 0);
+#endif
     if (storage != Storage::Snapshot) {
         // Binning is the last consumer. Backward uses conic_opacity.
         next.conic = {};

@@ -123,6 +123,25 @@ if(ZSPLAT_BUILD_EXAMPLES)
     endif()
 endif()
 
+option(ZSPLAT_BUILD_TRAINING_PROBE "Build the Linux CUDA allocation probe" OFF)
+if(ZSPLAT_BUILD_TRAINING_PROBE)
+    if(NOT TARGET zsplat_colmap_training OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"
+       OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "The probe needs Linux LP64, static libraries, CUDA and nvJPEG examples")
+    endif()
+    target_compile_definitions(zsplat PRIVATE ZSPLAT_TRAINING_TRACE)
+    add_executable(zsplat_training_probe
+        scripts/training_probe/main.cpp scripts/training_probe/Trace.cpp)
+    target_include_directories(zsplat_training_probe PRIVATE src)
+    target_compile_definitions(zsplat_training_probe PRIVATE ZSPLAT_TRAINING_TRACE)
+    target_link_libraries(zsplat_training_probe PRIVATE
+        zsplat_colmap_training CUDA::nvjpeg CUDA::cudart zt::warnings)
+    # Observe both sides of the pinned ztensor pool without replacing it.
+    foreach(symbol _ZN2zt11CUDA_MallocEmi _ZN2zt9CUDA_FreeEPvi cudaMallocAsync cudaFreeAsync)
+        target_link_options(zsplat_training_probe PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     find_package(GTest CONFIG REQUIRED)

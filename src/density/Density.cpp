@@ -4,6 +4,7 @@
 #include <chrono>
 
 #include "training/TrainingInternal.h"
+#include "training/TrainingTrace.h"
 
 namespace zsplat {
 DensityStep density_step(const TrainingOptions& o,
@@ -88,6 +89,7 @@ void Trainer::update_density(State& next,
         sh_reserved = limits.sh_capacity(
             n, reserved, options_.max_gaussians, memory.row_bytes);
 #endif
+    detail::training_phase(reserved > capacity() ? "growth" : "remap");
     commit_rows(next, reserved, detach, &plan, sh_reserved);
 #ifdef BUILD_CUDA_MODULE
     density_cuda::synchronize_refine(device);

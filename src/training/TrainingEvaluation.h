@@ -12,6 +12,9 @@ struct TrainingEvaluation {
     static int64_t size(const Trainer& t) {
         return t.state_.parameters[0].size(0);
     }
+    static int64_t sh_capacity(const Trainer& t) {
+        return t.storage_.parameters.back().size(0);
+    }
     zt::Tensor render(const PinholeCamera& camera);
 
     GaussianCloud cloud;

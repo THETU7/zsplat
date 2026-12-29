@@ -14,6 +14,7 @@
 #include "TrainingEvaluation.h"
 #include "TrainingInternal.h"
 #include "TrainingLoss.h"
+#include "TrainingTrace.h"
 #ifdef BUILD_CUDA_MODULE
 #include "AdamCUDA.h"
 #include "raster/RasterCUDA.h"
@@ -280,6 +281,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                          !options_.abs_gradient && options_.densify_interval
                      ? &workspace
                      : nullptr;
+    detail::training_phase("preprocess");
     RasterForward::run(active,
                        camera,
                        options_.render,
@@ -303,6 +305,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                             next.iteration < options_.densify_until &&
                             context.size > 0;
     const auto control = density_step(options_, next.iteration, collecting);
+    detail::training_phase("loss");
     const auto loss =
         detail::training_photometric(image,
                                      target,
@@ -335,6 +338,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     zt::Tensor maps;
 #ifdef BUILD_CUDA_MODULE
     if (control.maps) {
+        detail::training_phase("maps");
         maps = density_cuda::density_maps(image, target.contiguous(), contrast);
     }
 #endif
@@ -359,6 +363,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         density = Density::Full;
     else if (maps.defined())
         density = options_.adaptive_mrnf() ? Density::Mrnf : Density::Full;
+    detail::training_phase("backward");
     RasterBackward::run(context,
                         image_gradient,
                         grads,
@@ -428,6 +433,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         next.max_radius = next.max_radius.maximum(radius);
     }
 #ifdef BUILD_CUDA_MODULE
+    detail::training_phase("adam");
     // The direction derivative needs both the old means and old SH.
     // Finish it after validating the loss, before any dense update.
     if (fused_sh) {
@@ -520,7 +526,10 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     }
 #endif
 
-    if (refined) update_density(next, result, schedule.grow, detach);
+    if (refined) {
+        detail::training_phase("refine");
+        update_density(next, result, schedule.grow, detach);
+    }
 #ifdef BUILD_CUDA_MODULE
     control.after_refine(next.parameters, schedule.rates[kMeans], seed);
 #endif
