@@ -385,8 +385,9 @@ public:
         stats_ = new QLabel(this);
         stats_->setObjectName("stats");
         stats_->setToolTip(
-            tr("Presented frames per second · Vulkan device-local usage and "
-               "budget"));
+            tr("Vulkan estimates this process’s device-local memory usage and "
+               "its current budget. The budget changes with system load and "
+               "is not the GPU’s physical capacity or free memory."));
         statusBar()->addPermanentWidget(stats_);
         auto* timer = new QTimer(this);
         frame_clock_.start();
@@ -428,7 +429,7 @@ public:
         inspector_->update_model(QFileInfo(path).fileName());
         if (!focused_) inspector_->set_page("rendering");
 #ifdef ZSPLAT_VIEWER_TRAINING
-        training_->show_static_model();
+        training_->show_static_model(model_path_);
 #endif
         statusBar()->showMessage(tr("%1 Gaussians").arg(count));
         setWindowTitle(
@@ -453,6 +454,9 @@ public:
         viewport_->set_cameras(std::move(views));
         set_camera_entries(std::move(entries));
         colmap_path_ = QFileInfo(path).absoluteFilePath();
+#ifdef ZSPLAT_VIEWER_TRAINING
+        training_->show_dataset(colmap_path_);
+#endif
         remember(colmap_path_);
         statusBar()->showMessage(
             tr("%1 registered cameras").arg(camera_entries_.size()));
@@ -508,6 +512,9 @@ private:
         const QFileInfo info(path);
         if (info.isDir()) {
             const auto sparse = QDir(path).filePath("sparse/0");
+            const auto model = QDir(path).filePath("model.ply");
+            if (!QFileInfo(sparse).isDir() && QFileInfo(model).isFile())
+                return load_model(model);
             return load_cameras(QFileInfo(sparse).isDir() ? sparse : path);
         }
         if (info.suffix().compare("ply", Qt::CaseInsensitive) == 0)
@@ -613,7 +620,7 @@ private:
                                : tr("Idle"));
             if (memory_.budget) {
                 constexpr double gib = 1073741824.;
-                parts << tr("VRAM %1 / %2 GiB")
+                parts << tr("Vulkan VRAM  %1 GiB used · %2 GiB budget")
                              .arg(memory_.used / gib, 0, 'f', 2)
                              .arg(memory_.budget / gib, 0, 'f', 1);
             }
@@ -892,7 +899,8 @@ void ViewerWindow::register_tools(McpServer& server) {
             return workspace();
         });
     add("scene.open_path",
-        "Open a local PLY, COLMAP sparse directory or dataset root.",
+        "Open a PLY, training output folder, COLMAP sparse directory or "
+        "dataset root.",
         {{"path", "string", "Local path, including paths in workspace.recent"}},
         [this](const auto& args) {
             return open_path(args.value("path").toString());
@@ -1097,6 +1105,18 @@ void ViewerWindow::register_tools(McpServer& server) {
             });
         });
 #ifdef ZSPLAT_VIEWER_TRAINING
+    add("training.link_dataset",
+        "Remember the source dataset for an existing model.ply output "
+        "directory locally and fill the training panel.",
+        {{"output_path", "string", "Folder containing model.ply"},
+         {"scene_path", "string", "COLMAP dataset root"},
+         {"images_path", "string", "Training images directory"}},
+        [this](const auto& args) {
+            return training_->link_dataset(
+                args.value("output_path").toString(),
+                args.value("scene_path").toString(),
+                args.value("images_path").toString());
+        });
     add("viewer.set_training_panel",
         "Show or hide the training panel, or expand/collapse a section.",
         {{"visible", "boolean", "Panel visibility or section expanded state"},
@@ -1207,13 +1227,20 @@ void ViewerWindow::register_tools(McpServer& server) {
          "New training only. Smooth using training cameras (default false)",
          false},
         {"checkpoint_path", "string", "Checkpoint to resume from", false},
-        {"steps", "integer", "Additional iterations (default 1000)", false},
+        {"steps",
+         "integer",
+         "Additional iterations (default full plan or 30000, resume 1000)",
+         false},
         {"publish_every", "integer", "Preview interval (default 10)", false}};
     std::vector<ToolParameter> tuning;
-    for (const auto& field : start_parameters)
+    for (auto field : start_parameters) {
+        if (field.name == "losses" || field.name == "checkpoint_path")
+            field.minimum = 0;
         if (field.name == "preset" || field.name == "max_gaussians" ||
-            field.name == "total_steps")
+            field.name == "total_steps" || field.name == "steps" ||
+            field.name == "losses" || field.name == "checkpoint_path")
             tuning.push_back(field);
+    }
     for (const auto& field : training_parameters) {
         start_parameters.push_back(
             {field.name,
@@ -1231,7 +1258,8 @@ void ViewerWindow::register_tools(McpServer& server) {
                       "values take priority.",
                       false});
     add("training.set_parameters",
-        "Edit idle new-run panel values without starting training. "
+        "Edit idle new-run settings. Pass checkpoint_path alone to select a "
+        "checkpoint, or an empty string to clear it. "
         "training.start takes its own explicit arguments.",
         std::move(tuning),
         [this](const auto& args) { return training_->set_parameters(args); });
@@ -1249,7 +1277,10 @@ void ViewerWindow::register_tools(McpServer& server) {
                 path("images_path"),
                 path("output_path"),
                 path("checkpoint_path"),
-                static_cast<uint64_t>(args.value("steps").toInteger(1000))};
+                static_cast<uint64_t>(args.value("steps").toInteger(
+                    path("checkpoint_path").empty()
+                        ? args.value("total_steps").toInteger(30000)
+                        : 1000))};
             config.mip_variance =
                 static_cast<float>(args.value("mip_variance").toDouble());
             if (args.contains("stop_the_pop_binning"))
@@ -1341,7 +1372,10 @@ int main(int argc, char** argv) {
     const QCommandLineOption output(
         "output", "Training output directory", "output-dir");
     const QCommandLineOption steps(
-        "steps", "Additional training iterations", "count", "1000");
+        "steps",
+        "Additional training iterations (default 30000, resume 1000)",
+        "count",
+        "30000");
     const QCommandLineOption resume(
         "resume", "Resume training from a checkpoint", "training.ckpt");
     const QCommandLineOption publish(
@@ -1373,7 +1407,8 @@ int main(int argc, char** argv) {
     if (parser.isSet(train)) {
         bool valid_steps = false;
         bool valid_interval = false;
-        const auto count = parser.value(steps).toULongLong(&valid_steps);
+        auto count = parser.value(steps).toULongLong(&valid_steps);
+        if (parser.isSet(resume) && !parser.isSet(steps)) count = 1000;
         publish_every = parser.value(publish).toULongLong(&valid_interval);
         if (!valid_steps || !count || !valid_interval || !publish_every ||
             parser.value(train).isEmpty() || parser.value(images).isEmpty() ||

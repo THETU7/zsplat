@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QDebug>
 #include <QDesktopServices>
+#include <QDir>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -19,6 +20,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
@@ -31,6 +33,26 @@
 namespace zsplat::viewer {
 namespace {
 
+QString dataset_key(const QString& output) {
+    return "datasets/" +
+           QString::fromLatin1(QDir(output).absolutePath().toUtf8().toHex());
+}
+
+QStringList linked_dataset(const QString& output) {
+    return QSettings("zsplat", "viewer")
+        .value(dataset_key(output))
+        .toStringList();
+}
+
+void remember_dataset(const QString& output,
+                      const QString& scene,
+                      const QString& images) {
+    QSettings("zsplat", "viewer")
+        .setValue(dataset_key(output),
+                  QStringList{QDir(scene).absolutePath(),
+                              QDir(images).absolutePath()});
+}
+
 // Show the resolved preset value until the user explicitly overrides it.
 class ParameterEdit final : public QWidget {
 public:
@@ -39,14 +61,15 @@ public:
                   const QString& name,
                   const QString& help,
                   bool integer,
-                  bool cap = false) {
+                  bool cap = false,
+                  int minimum = 0) {
         auto* row = new QHBoxLayout(this);
         row->setSpacing(3);
         row->setContentsMargins(0, 0, 0, 0);
         box_ = new Number(this);
         box_->setObjectName(name);
         box_->setDecimals(integer ? 0 : 12);
-        box_->setRange(cap ? 1 : 0, 2147483647);
+        box_->setRange(cap ? 1 : minimum, 2147483647);
         box_->setKeyboardTracking(false);
         box_->setGroupSeparatorShown(cap);
         box_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -264,12 +287,29 @@ QJsonObject TrainingPanel::set_parameters(const QJsonObject& args) {
     return panel_state();
 }
 
+QJsonObject TrainingPanel::link_dataset(const QString& output,
+                                        const QString& scene,
+                                        const QString& images) {
+    if (active()) throw std::runtime_error("Training is active");
+    if (output.isEmpty() || scene.isEmpty() || images.isEmpty() ||
+        !QFileInfo(QDir(output).filePath("model.ply")).isFile() ||
+        !QFileInfo(QDir(scene).filePath("sparse/0")).isDir() ||
+        !QFileInfo(images).isDir())
+        throw std::invalid_argument(
+            "Select a scene with sparse/0, an images folder and an existing "
+            "output with model.ply");
+    remember_dataset(output, scene, images);
+    fill_dataset_({}, QDir(output).absolutePath());
+    return panel_state();
+}
+
 QJsonObject TrainingPanel::panel_state() const {
     QJsonObject sections;
     for (auto it = sections_.cbegin(); it != sections_.cend(); ++it)
         sections.insert(it.key(), it.value()->isChecked());
     return {{"visible", isVisible()},
             {"sections", sections},
+            {"dataset", dataset_state_()},
             {"parameters", parameter_state_()}};
 }
 
@@ -335,9 +375,32 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     auto* output = path_field(*form, tr("Output"), config_.output);
     auto* checkpoint =
         path_field(*form, tr("Checkpoint"), config_.checkpoint, true);
-    auto* steps = new QSpinBox(settings_);
-    steps->setRange(1, 1000000000);
-    basic->addRow(tr("Run steps"), steps);
+    auto* link = new QPushButton(tr("Link dataset"), settings_);
+    link->setToolTip(
+        tr("Remember Scene and Images on this computer for an existing output "
+           "folder containing model.ply."));
+    form->addRow(link);
+    connect(link, &QPushButton::clicked, this, [=] {
+        try {
+            link_dataset(output->text().trimmed(),
+                         scene->text().trimmed(),
+                         images->text().trimmed());
+            set_status(tr("Dataset linked"));
+        } catch (const std::exception& e) {
+            QMessageBox::warning(
+                this, tr("Dataset"), QString::fromUtf8(e.what()));
+        }
+    });
+    auto* steps = new ParameterEdit(
+        *basic,
+        tr("Run steps"),
+        "steps",
+        tr("Additional iterations. Reset to the full plan for new training, "
+           "or 1,000 additional steps for a checkpoint."),
+        true,
+        false,
+        1);
+    steps->changed = [this] { validate_(); };
     auto* mip = new QDoubleSpinBox(settings_);
     mip->setDecimals(6);
     mip->setRange(0, 1e6);
@@ -372,7 +435,40 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         tr("Optional preset followed by comma-separated name=weight overrides. "
            "Zero disables. Names: exposure, scale, scale_decay (0–1), "
            "gradient, fine, rank, depth, sh, dc, entropy, opacity."));
+    auto* exposure = new QCheckBox(tr("Optimize exposure"), settings_);
+    exposure->setToolTip(
+        tr("Learn a gain per training image. The preview and exported model "
+           "use unit gain."));
+    loss->addRow(exposure);
+    auto* weight = new QDoubleSpinBox(settings_);
+    weight->setDecimals(9);
+    weight->setRange(0, 1e9);
+    weight->setSingleStep(.001);
+    weight->setSpecialValueText(tr("Off"));
+    weight->setKeyboardTracking(false);
+    weight->setToolTip(
+        tr("Regularization of per-image log gain. Zero disables exposure "
+           "optimization."));
+    loss->addRow(tr("Exposure weight"), weight);
     loss->addRow(tr("Loss weights"), losses);
+    auto set_exposure = [=](double value) {
+        auto spec = losses->text().trimmed();
+        auto fields = spec.isEmpty() ? QStringList{} : spec.split(',');
+        fields.removeIf(
+            [](const QString& item) { return item.startsWith("exposure="); });
+        if (value > 0 || fields.contains("preset"))
+            fields << "exposure=" + QString::number(value, 'g', 9);
+        losses->setText(fields.join(','));
+    };
+    connect(exposure, &QCheckBox::clicked, settings_, [=](bool checked) {
+        set_exposure(checked ? .001 : 0.);
+    });
+    connect(weight, &QDoubleSpinBox::valueChanged, settings_, set_exposure);
+    auto display_exposure = [=](double value) {
+        const QSignalBlocker block(weight);
+        weight->setValue(value);
+        exposure->setChecked(value > 0);
+    };
     auto* sampling = new QComboBox(settings_);
     sampling->addItems({"error", "opacity"});
     density->addRow(tr("MCMC sampling"), sampling);
@@ -398,7 +494,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     basic->insertRow(0, tr("Preset"), preset);
     density->insertRow(0, tr("Density policy"), policy);
     benchmark->setToolTip(tr("Hold out every eighth view"));
-    steps->setToolTip(tr("Additional iterations in this run"));
+
     total->setToolTip(tr("Full schedule length across runs"));
     interval->setToolTip(tr("Publish a preview every N iterations"));
     balanced->setToolTip(tr("Pixel-center culling and warp load balancing"));
@@ -423,9 +519,46 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                                   : QString()),
             field.integer());
     }
+    dataset_state_ = [=] {
+        return QJsonObject{{"scene_path", scene->text()},
+                           {"images_path", images->text()},
+                           {"output_path", output->text()},
+                           {"checkpoint_path", checkpoint->text()}};
+    };
+    fill_dataset_ = [=](const QString& root, const QString& model_dir) {
+        if (!model_dir.isEmpty()) {
+            const auto file = QDir(model_dir).filePath("training.ckpt");
+            checkpoint->setText(QFileInfo(file).isFile() ? file : QString());
+            output->setText(model_dir);
+            const auto paths = linked_dataset(model_dir);
+            if (paths.size() == 2) {
+                scene->setText(paths[0]);
+                images->setText(paths[1]);
+            } else {
+                scene->clear();
+                images->clear();
+            }
+            return;
+        }
+        if (root == scene->text() && !images->text().isEmpty()) return;
+        if (!scene->text().isEmpty() && root != scene->text()) {
+            checkpoint->clear();
+            output->clear();
+        }
+        scene->setText(root);
+        const QDir dir(root);
+        auto candidates = dir.entryList({"images", "images_*"}, QDir::Dirs);
+        const auto folder = candidates.contains("images") ? QString("images")
+                            : candidates.size() == 1      ? candidates.first()
+                                                          : QString();
+        images->setText(folder.isEmpty() ? QString() : dir.filePath(folder));
+    };
     parameter_state_ = [=] {
         QJsonObject result{
             {"max_gaussians", cap->displayed()},
+            {"steps", steps->displayed()},
+            {"losses", losses->text().trimmed()},
+            {"exposure", weight->value()},
             {"preset", preset->currentText()},
             {"total_steps",
              preset->currentText() == "legacy" ? 0 : total->value()}};
@@ -435,6 +568,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     };
     restored_ = [=](const TrainingProgress& progress) {
         cap->refresh(progress.max_gaussians, false, true);
+        display_exposure(progress.weights.exposure);
         for (size_t i = 0; i < edits.size(); ++i)
             edits[i]->refresh(progress.parameters[i], false, true);
         const QSignalBlocker preset_block(preset), total_block(total);
@@ -453,6 +587,26 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         auto kind = parse_preset(preset->currentText().toStdString());
         total->setEnabled(mip->isEnabled() && kind != TrainingPreset::Legacy);
         const bool resume = !checkpoint->text().trimmed().isEmpty();
+        steps->refresh(resume                           ? 1000
+                       : kind == TrainingPreset::Legacy ? 30000
+                                                        : total->value(),
+                       true);
+        exposure->setEnabled(!resume);
+        weight->setEnabled(!resume);
+        if (!resume || !restored_shown_) {
+            TrainingOptions options;
+            options.preset = kind;
+            options.total_steps =
+                kind == TrainingPreset::Legacy ? 0 : total->value();
+            try {
+                configure_losses(options,
+                                 losses->text().trimmed().toStdString());
+                display_exposure(options.exposure);
+            } catch (const std::invalid_argument&) {
+                exposure->setEnabled(false);
+                weight->setEnabled(false);
+            }
+        }
         const auto defaults =
             training_preset(kind,
                             1,
@@ -481,6 +635,9 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         seed->setEnabled(mip->isEnabled());
         benchmark->setEnabled(total->isEnabled());
 
+        link->setVisible(
+            !output->text().isEmpty() &&
+            QFileInfo(QDir(output->text()).filePath("model.ply")).isFile());
         start_->setText(resume ? tr("▶   Resume training")
                                : tr("▶   Start training"));
         start_->setEnabled(!active() && !scene->text().trimmed().isEmpty() &&
@@ -493,15 +650,39 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     };
     cap->changed = validate_;
     for (auto* edit : edits) edit->changed = validate_;
+    connect(losses, &QLineEdit::textChanged, settings_, validate_);
     connect(total, &QSpinBox::valueChanged, settings_, validate_);
-    connect(checkpoint, &QLineEdit::textChanged, this, [this] {
-        restored_shown_ = false;
-    });
+    connect(
+        checkpoint,
+        &QLineEdit::textChanged,
+        this,
+        [this, steps, scene, images, output](const QString& file) {
+            steps->load(std::nullopt);
+            if (!active() && QFileInfo(file).fileName() == "training.ckpt") {
+                const auto dir = QFileInfo(file).absolutePath();
+                const auto paths = linked_dataset(dir);
+                if (paths.size() == 2) {
+                    scene->setText(paths[0]);
+                    images->setText(paths[1]);
+                    if (output->text().isEmpty()) output->setText(dir);
+                }
+            }
+            restored_shown_ = false;
+        });
     for (auto* edit : {scene, images, output, checkpoint})
         connect(edit, &QLineEdit::textChanged, settings_, validate_);
     connect(preset, &QComboBox::currentIndexChanged, settings_, validate_);
     connect(policy, &QComboBox::currentIndexChanged, settings_, validate_);
     edit_parameters_ = [=](const QJsonObject& args) {
+        if (args.contains("checkpoint_path")) {
+            if (args.size() != 1)
+                throw std::invalid_argument(
+                    "Set checkpoint_path separately from new training "
+                    "parameters");
+            checkpoint->setText(
+                args.value("checkpoint_path").toString().trimmed());
+            return;
+        }
         if (!checkpoint->text().trimmed().isEmpty())
             throw std::invalid_argument(
                 "Resume restores parameters from the checkpoint");
@@ -512,8 +693,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
             (kind == TrainingPreset::Legacy && args.contains("total_steps")))
             throw std::invalid_argument("Invalid plan length for preset");
         const auto reset = args.value("reset").toString();
-        bool known =
-            reset.isEmpty() || reset == "all" || reset == "max_gaussians";
+        bool known = reset.isEmpty() || reset == "steps" || reset == "all" ||
+                     reset == "max_gaussians";
         const auto next = [&](const QString& key,
                               ParameterEdit* edit) -> std::optional<double> {
             if (args.contains(key)) return args.value(key).toDouble();
@@ -539,7 +720,16 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                 values[field.name] = *value;
         }
         if (!known) throw std::invalid_argument("Unknown parameter to reset");
+        const auto run = next("steps", steps);
+        if (run && (*run < 1 || *run > 2147483647 ||
+                    (options.total_steps && *run > options.total_steps)))
+            throw std::invalid_argument("Invalid run length");
+        const auto spec =
+            args.value("losses").toString(losses->text()).trimmed();
+        configure_losses(options, spec.toStdString());
         apply_training_parameters(options, values);
+        steps->load(run);
+        losses->setText(spec);
         const QSignalBlocker preset_block(preset), total_block(total);
         preset->setCurrentText(name);
         total->setValue(static_cast<int>(length));
@@ -554,8 +744,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         output->setText(QString::fromStdString(config_.output.string()));
         checkpoint->setText(
             QString::fromStdString(config_.checkpoint.string()));
-        steps->setValue(static_cast<int>(std::min<uint64_t>(
-            config_.steps ? config_.steps : 1000, 1000000000)));
+        steps->load(config_.steps ? std::optional<double>(config_.steps)
+                                  : std::nullopt);
         total->setValue(static_cast<int>(
             config_.total_steps ? config_.total_steps : 30000));
         preset->setCurrentText(QString::fromStdString(config_.preset));
@@ -605,7 +795,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                 images->text().trimmed().toStdString(),
                 output->text().trimmed().toStdString(),
                 checkpoint->text().trimmed().toStdString(),
-                static_cast<uint64_t>(steps->value())};
+                static_cast<uint64_t>(steps->displayed())};
             config.refine_mib = memory->value();
             if (config.checkpoint.empty()) {
                 config.seed = seed->value();
@@ -750,7 +940,18 @@ TrainingTask TrainingPanel::stop(const QString& id) {
     return task(id);
 }
 
-void TrainingPanel::show_static_model() { model_iteration_->setText(tr("—")); }
+void TrainingPanel::show_static_model(const QString& path) {
+    model_iteration_->setText(tr("—"));
+    const QFileInfo model(path);
+    if (model.fileName() == "model.ply")
+        fill_dataset_({}, model.absolutePath());
+}
+void TrainingPanel::show_dataset(const QString& sparse) {
+    QDir dir(sparse);
+    if (dir.dirName() == "0" && dir.cdUp() && dir.dirName() == "sparse" &&
+        dir.cdUp())
+        fill_dataset_(dir.absolutePath(), {});
+}
 
 void TrainingPanel::shutdown() {
     timer_->stop();
@@ -899,6 +1100,10 @@ void TrainingPanel::fail(const QString& error) {
 
 void TrainingPanel::finish(TrainingTask task) {
     timer_->stop();
+    if (task.progress.phase == TrainingPhase::Complete)
+        remember_dataset(QFileInfo(task.model_path).absolutePath(),
+                         QString::fromStdString(config_.scene.string()),
+                         QString::fromStdString(config_.images.string()));
     task_ = std::move(task);
     finished_[task_.id] = task_;
     session_.reset();

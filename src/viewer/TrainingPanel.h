@@ -40,6 +40,9 @@ public:
     void populate_menu(QMenu* menu);
     QJsonObject open_output(const QString& id = {});
     std::function<void(const QString&)> status_changed;
+    QJsonObject link_dataset(const QString& output,
+                             const QString& scene,
+                             const QString& images);
     QJsonObject panel_state() const;
     QJsonObject set_parameters(const QJsonObject& args);
     QJsonObject set_panel(const QString& section, bool visible);
@@ -48,7 +51,8 @@ public:
     TrainingTask task(const QString& id = {});
     TrainingTask stop(const QString& id = {});
     void shutdown();
-    void show_static_model();
+    void show_static_model(const QString& path);
+    void show_dataset(const QString& sparse);
     bool active() const { return session_ != nullptr; }
     const std::filesystem::path& scene_path() const { return config_.scene; }
 
@@ -78,6 +82,8 @@ private:
     QMap<QString, QPushButton*> sections_;
     QList<QWidget*> forms_;
     std::function<void()> sync_form_;
+    std::function<void(const QString&, const QString&)> fill_dataset_;
+    std::function<QJsonObject()> dataset_state_;
     std::function<void()> validate_;
     std::function<QJsonObject()> parameter_state_;
     std::function<void(const QJsonObject&)> edit_parameters_;

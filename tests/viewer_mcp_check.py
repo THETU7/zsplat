@@ -99,10 +99,23 @@ def check_training(client, scene, images, output):
         assert state["sections"]["advanced"] == expanded
 
     edit = "training.set_parameters"
+    client.call(edit, checkpoint_path="")
+    client.call("scene.open_path", path=str(scene))
+    dataset = client.call("viewer.get_state")["training_panel"]["dataset"]
+    assert dataset["scene_path"] == str(scene)
+    if (scene / "images").is_dir() and not dataset["output_path"]:
+        assert dataset["images_path"] == str(scene / "images")
     defaults = client.call(edit, preset="mrnf", total_steps=30000, reset="all")["parameters"]
+    assert defaults["steps"] == 30000
+    exp = client.call(edit, steps=400, losses="preset,dc=0")["parameters"]
+    assert exp["steps"] == 400 and abs(exp["exposure"] - 0.001) < 1e-8
+    exp = client.call(edit, losses="preset,exposure=0", reset="steps")["parameters"]
+    assert exp["exposure"] == 0 and exp["steps"] == 30000
+    client.call(edit, losses="")
     assert defaults["max_gaussians"] == 5000000
     custom = client.call(edit, max_gaussians=600000, total_steps=3000,
                          means_lr=0.00012, densify_interval=40)["parameters"]
+    assert custom["steps"] == 3000
     assert custom["max_gaussians"] == 600000 and custom["grow_until"] == 2750
     assert custom["sh_dc_lr"] != defaults["sh_dc_lr"]
     client.call(edit, min_opacity=0.2, max_gaussians=100, error="invalid_argument")
@@ -136,6 +149,14 @@ def check_training(client, scene, images, output):
     frame, _ = client.capture()
     assert frame["model_iteration"] == 40
 
+    client.call("scene.open_path", path=str(output / "train"))
+    restored = client.call("viewer.get_state")["training_panel"]
+    assert restored["dataset"] == dict(scene_path=str(scene), images_path=str(images),
+        output_path=str(output / "train"), checkpoint_path=complete["artifacts"]["training_checkpoint"])
+    assert restored["parameters"]["steps"] == 1000
+    linked = client.call("training.link_dataset", output_path=str(output / "train"),
+                         scene_path=str(scene), images_path=str(images))
+    assert linked["dataset"] == restored["dataset"]
     resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
     complete = wait_for_task(client, resumed, "complete")
     history = client.call("training.get_loss_history")
@@ -217,6 +238,11 @@ def check_training(client, scene, images, output):
     assert final["training_views"] == state["training_views"] > 1
     assert final["learning_rates"]["means"] < state["learning_rates"]["means"]
     assert abs(final["learning_rates"]["opacity"] - 0.0075) < 1e-6
+    automatic = client.call("training.start", **args, output_path=str(output / "auto"),
+                            preset="vanilla", total_steps=4, losses="exposure=.002")
+    result = wait_for_task(client, automatic["task_id"], "complete")
+    assert result["training_iteration"] == 4
+    assert abs(result["loss_weights"]["exposure"] - .002) < 1e-8
     disabled = start("disabled", 1, stop_the_pop_binning=False)
     assert not wait_for_task(client, disabled, "complete")["stop_the_pop_binning"]
 

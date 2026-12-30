@@ -82,7 +82,7 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | 场景 | `scene.open_ply`、`scene.open_colmap` |
 | 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.set_guides`、`viewport.capture` |
 | 训练与续训 | `training.start`、`training.stop`、`training.get_status`、`training.get_loss_history`、`training.open_output` |
-| 训练面板 | `training.set_parameters`、`viewer.set_training_panel`、`viewer.get_state` |
+| 训练面板 | `training.link_dataset`、`training.set_parameters`、`viewer.set_training_panel`、`viewer.get_state` |
 
 CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显隐。
 指定 `section` 后只改变分组展开状态，支持 `training`、`dataset`、`schedule`、
@@ -106,7 +106,9 @@ CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显
   `camera.frame_model`。浮动控件与指示器会出现在 `viewport.capture` 的呈现帧中。
   如需纯模型画面，开启专注模式并通过 `viewport.set_guides` 隐藏辅助线。
 - `viewer.get_state.performance` 返回 `fps`、`device_local_bytes` 和
-  `budget_bytes`。预算为零表示未取得 Vulkan 内存预算。训练任务状态还包含
+  `budget_bytes`。底栏的 **Vulkan VRAM** 显示驱动估算的当前进程设备本地显存用量
+  （used）和动态预算（budget）。预算随系统负载变化，不能当作显卡物理容量、
+  空闲显存或 CUDA 训练用量。预算为零表示未取得 Vulkan 内存预算。训练任务状态还包含
   `steps_per_second` 和 `eta_seconds`，没有运行中的有效速度时 ETA 为空。
 
 ### 场景树与预览设置
@@ -233,13 +235,29 @@ MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选�
 `training.get_status` 查询同名字段。续训从断点恢复，不能覆盖。
 该选项只影响 CUDA 训练的分箱工作，Vulkan 预览保留原有路径。
 
+## 恢复 Dataset
+
+打开 COLMAP 根目录或其 `sparse/0` 时会填写 **Scene**，优先选择 **Images**
+下的 `images` 目录。仅有一个 `images_*` 候选时也可自动填写。请核对实际训练分辨率。
+通过查看器训练成功后，查看器在本机按输出目录记住数据集路径。
+重新打开该目录或其中的 `model.ply` 时会填回路径，并选中同目录下已有的 `training.ckpt`。
+
+旧模型没有记录图片目录时，打开 `model.ply`，在 **Dataset** 中指定 **Scene** 和
+**Images**，确认 **Output** 对应这个模型，点击 **Link dataset**。该关联保存在本机，
+移动输出目录或换电脑后需要重新关联。Agent 使用 `training.link_dataset`，
+传入 `scene_path`、`images_path`、`output_path`。用 `viewer.get_state` 的
+`training_panel.dataset` 查看四个路径。要从续训切换回新训练，清空 **Checkpoint**，
+或单独调用 `training.set_parameters` 并传入 `{"checkpoint_path":""}`。
+
 ## 训练预设与调度
 
 **Training seed** 和 **Benchmark** 分别对应 `training.start` 的 `seed`（0 至 2147483647）和 `benchmark`（默认 false）。多视角评测要求新建非 legacy 预设。用任务 ID 调用 `training.get_status` 查看 `seed`、`benchmark`、`held_out` 和训练进度，可用 `training.stop` 取消。完成后 `artifacts` 另含 `split`、`views`、`curve`、`refine` 四个路径。[评测断点](2g/README.md) 用 V14 前缀保存按文件名排序的图像 ID。续训自动恢复划分和种子，拒绝 ID 序列变化。续训不重启评测和行追踪，正式比较使用连续完整训练。
 
 训练面板的 **Preset** 对应 `training.start` 的 `preset`，可选
 `legacy`（默认）、`vanilla`、`mrnf`、`mcmc`、`igs+`。后四项支持 **Plan steps**
-（`total_steps`，默认 30000）。**Run steps**（`steps`）只控制本次执行量。
+（`total_steps`，默认 30000）。**Run steps**（`steps`）控制本次执行量。
+新训练默认跟随计划步数，legacy 默认 30000。可手动缩短本次训练，点击 ↶ 恢复跟随。
+续训默认追加 1000 步，剩余计划不足时请手动缩短。查看器命令行和 MCP 使用相同默认值。
 例如新任务传入 `{"preset":"mrnf","total_steps":30000,"steps":7000}` 和场景、图像及输出路径。
 续训传 `checkpoint_path` 并设置 `steps`，省略预设、总步数和增密参数。
 
@@ -279,6 +297,12 @@ MRNF 默认 5,000,000，IGS+ 默认 4,000,000，其他预设默认 1,000,000。
 续训从检查点恢复这些参数，不能覆盖。
 
 ### 曝光与损失
+
+在 **Loss & regularization** 勾选 **Optimize exposure**，按图像学习曝光增益。
+**Exposure weight** 是对数增益的正则化权重，开启时默认 0.001，设为 0 关闭。
+开关与 **Loss weights** 同步，保留其他损失项。Agent 可通过 `training.set_parameters`
+或 `training.start` 传入 `{"losses":"exposure=.001"}`。使用预设损失时，
+`preset,exposure=0` 可单独关闭曝光优化。
 
 新建训练时，**Loss weights** 与 `training.start` 的可选字符串 `losses`
 共用[权重解析和预设](../README.md#曝光和可选损失)。例如
