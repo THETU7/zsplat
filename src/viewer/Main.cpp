@@ -385,9 +385,9 @@ public:
         stats_ = new QLabel(this);
         stats_->setObjectName("stats");
         stats_->setToolTip(
-            tr("Vulkan estimates this process’s device-local memory usage and "
-               "its current budget. The budget changes with system load and "
-               "is not the GPU’s physical capacity or free memory."));
+            tr("GPU-wide VRAM used and total on the active device, including "
+               "CUDA training, rendering and other processes. Updated every "
+               "second."));
         statusBar()->addPermanentWidget(stats_);
         auto* timer = new QTimer(this);
         frame_clock_.start();
@@ -618,11 +618,13 @@ private:
         if (pages_->currentIndex() == 0) {
             parts << (fps_ > 0 ? tr("%1 FPS").arg(fps_, 0, 'f', 1)
                                : tr("Idle"));
-            if (memory_.budget) {
+            if (memory_.vram_total && memory_.vram_used) {
                 constexpr double gib = 1073741824.;
-                parts << tr("Vulkan VRAM  %1 GiB used · %2 GiB budget")
-                             .arg(memory_.used / gib, 0, 'f', 2)
-                             .arg(memory_.budget / gib, 0, 'f', 1);
+                parts << tr("VRAM %1 / %2 GiB")
+                             .arg(*memory_.vram_used / gib, 0, 'f', 2)
+                             .arg(*memory_.vram_total / gib, 0, 'f', 2);
+            } else {
+                parts << tr("VRAM unavailable");
             }
         }
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -809,6 +811,8 @@ QJsonObject ViewerWindow::state() const {
         {"workspace", workspace()},
         {"performance",
          QJsonObject{{"fps", fps_},
+                     {"vram_used_bytes", iteration_value(memory_.vram_used)},
+                     {"vram_total_bytes", iteration_value(memory_.vram_total)},
                      {"device_local_bytes", iteration_value(memory_.used)},
                      {"budget_bytes", iteration_value(memory_.budget)}}},
         {"rendering", rendering()},

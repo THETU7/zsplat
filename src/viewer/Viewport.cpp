@@ -12,6 +12,13 @@
 #include <QToolTip>
 #include <stdexcept>
 
+#ifdef ZSPLAT_VIEWER_NVML
+#include <nvml.h>
+
+#include <QLibrary>
+#include <QUuid>
+#endif
+
 #include "GaussianRaster.h"
 #include "VulkanContext.h"
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -213,6 +220,62 @@ uint32_t vulkan_version(const QWindow& window) {
     return VK_API_VERSION_1_0;
 }
 
+#if defined(ZSPLAT_VIEWER_NVML) && defined(nvmlMemory_v2)
+// Bind to the presenter, so switching to a CUDA interop device also
+// switches the counters. NVML indices need not match CUDA ordinals.
+class GpuMemory {
+public:
+    GpuMemory(VkPhysicalDevice physical, uint32_t version) {
+        if (version < VK_API_VERSION_1_1) return;
+        VkPhysicalDeviceIDProperties id{};
+        id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+        VkPhysicalDeviceProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props.pNext = &id;
+        vkGetPhysicalDeviceProperties2(physical, &props);
+        if (props.properties.vendorID != 0x10de) return;
+        const auto uuid = QUuid::fromRfc4122(QByteArray(
+            reinterpret_cast<const char*>(id.deviceUUID), VK_UUID_SIZE));
+        if (uuid.isNull()) return;
+        auto init = reinterpret_cast<decltype(&nvmlInit_v2)>(
+            library_.resolve("nvmlInit_v2"));
+        auto lookup = reinterpret_cast<decltype(&nvmlDeviceGetHandleByUUID)>(
+            library_.resolve("nvmlDeviceGetHandleByUUID"));
+        auto shutdown = reinterpret_cast<decltype(&nvmlShutdown)>(
+            library_.resolve("nvmlShutdown"));
+        query_ = reinterpret_cast<decltype(query_)>(
+            library_.resolve("nvmlDeviceGetMemoryInfo_v2"));
+        if (!init || !lookup || !shutdown || !query_ || init() != NVML_SUCCESS)
+            return;
+        shutdown_ = shutdown;
+        const auto name = "GPU-" + uuid.toByteArray(QUuid::WithoutBraces);
+        if (lookup(name.constData(), &device_) != NVML_SUCCESS)
+            device_ = nullptr;
+    }
+
+    ~GpuMemory() {
+        if (shutdown_) shutdown_();
+    }
+
+    void sample(Viewport::Performance& result) const {
+        if (!device_) return;
+        nvmlMemory_v2_t info{};
+        info.version = nvmlMemory_v2;
+        if (query_(device_, &info) == NVML_SUCCESS && info.total &&
+            info.used <= info.total) {
+            result.vram_used = info.used;
+            result.vram_total = info.total;
+        }
+    }
+
+private:
+    QLibrary library_{"libnvidia-ml.so.1"};
+    nvmlDevice_t device_ = nullptr;
+    decltype(&nvmlShutdown) shutdown_ = nullptr;
+    decltype(&nvmlDeviceGetMemoryInfo_v2) query_ = nullptr;
+};
+#endif
+
 VkSurfaceKHR window_surface(QWindow& window) {
     const auto surface = QVulkanInstance::surfaceForWindow(&window);
     if (!surface)
@@ -237,8 +300,15 @@ public:
 
     ~FramePresenter() { vkDeviceWaitIdle(context_.device()); }
 
-    VulkanContext::MemoryBudget memory() const {
-        return context_.memory_budget();
+    Viewport::Performance memory() const {
+        const auto budget = context_.memory_budget();
+        Viewport::Performance result;
+        result.used = budget.used;
+        result.budget = budget.budget;
+#if defined(ZSPLAT_VIEWER_NVML) && defined(nvmlMemory_v2)
+        gpu_memory_.sample(result);
+#endif
+        return result;
     }
     GaussianRaster& raster() { return raster_; }
     const std::optional<DeviceUuid>& interop_device() const {
@@ -435,6 +505,9 @@ private:
     QWindow& window_;
     VkSurfaceKHR surface_;
     VulkanContext context_;
+#if defined(ZSPLAT_VIEWER_NVML) && defined(nvmlMemory_v2)
+    GpuMemory gpu_memory_{context_.physical(), vulkan_version(window_)};
+#endif
     DeviceObject<VkSwapchainKHR, vkDestroySwapchainKHR> swapchain_;
     DeviceObject<VkRenderPass, vkDestroyRenderPass> pass_;
     std::vector<SwapImage> images_;
@@ -454,9 +527,7 @@ Viewport::Viewport(QVulkanInstance& instance) {
 Viewport::~Viewport() = default;
 
 Viewport::Performance Viewport::memory() const {
-    if (!presenter_) return {};
-    const auto budget = presenter_->memory();
-    return {budget.used, budget.budget};
+    return presenter_ ? presenter_->memory() : Performance{};
 }
 
 void Viewport::set_navigation(const QString& tool, bool compass, bool visible) {

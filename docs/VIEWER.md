@@ -105,10 +105,13 @@ CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显
   直接操作相机仍使用 `camera.orbit`、`camera.pan`、`camera.zoom` 和
   `camera.frame_model`。浮动控件与指示器会出现在 `viewport.capture` 的呈现帧中。
   如需纯模型画面，开启专注模式并通过 `viewport.set_guides` 隐藏辅助线。
-- `viewer.get_state.performance` 返回 `fps`、`device_local_bytes` 和
-  `budget_bytes`。底栏的 **Vulkan VRAM** 显示驱动估算的当前进程设备本地显存用量
-  （used）和动态预算（budget）。预算随系统负载变化，不能当作显卡物理容量、
-  空闲显存或 CUDA 训练用量。预算为零表示未取得 Vulkan 内存预算。训练任务状态还包含
+- `viewer.get_state.performance` 返回 `fps` 和底栏 **VRAM** 对应的
+  `vram_used_bytes`、`vram_total_bytes`。每秒刷新一次，按当前视口 GPU 的 UUID
+  查询 NVML，显示整张卡的已用显存与总显存，包含 CUDA 训练、渲染和其他进程。
+  Linux 构建时需要提供支持 `nvmlMemory_v2` 的 `nvml.h`，运行时动态加载
+  `libnvidia-ml.so.1`。无法取得读数时两项均为 `null`，底栏显示 **VRAM unavailable**。
+  原有 `device_local_bytes`、`budget_bytes` 仍表示 Vulkan 的进程用量估算与动态预算。
+  训练任务状态还包含
   `steps_per_second` 和 `eta_seconds`，没有运行中的有效速度时 ETA 为空。
 
 ### 场景树与预览设置

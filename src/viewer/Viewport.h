@@ -46,6 +46,7 @@ public:
     std::function<void()> toggle_focus;
     struct Performance {
         uint64_t used = 0, budget = 0;
+        std::optional<uint64_t> vram_used, vram_total;
     };
     Performance memory() const;
     void set_fov(double degrees);

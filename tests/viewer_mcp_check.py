@@ -295,7 +295,13 @@ def main():
     state = client.call("viewer.get_state")
     assert not state["workspace"]["welcome"] and state["mip_variance"] == 0
     assert state["workspace"]["recent"][0] == str(args.ply.resolve())
-    assert state["performance"]["fps"] >= 0
+    performance = state["performance"]
+    assert performance["fps"] >= 0
+    used, total = performance["vram_used_bytes"], performance["vram_total_bytes"]
+    if total is None:
+        assert used is None
+    else:
+        assert total > 0 and 0 <= used <= total
     workspace = "viewer.set_workspace"
     client.call(workspace, tool="unknown", error="invalid_argument")
     assert client.call(workspace, tool="pan", compass=False)["tool"] == "pan"

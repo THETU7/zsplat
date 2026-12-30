@@ -35,6 +35,16 @@ qt_add_resources(zsplat_viewer viewer_icons PREFIX "/" FILES
     icons/down.svg icons/up.svg)
 target_link_libraries(zsplat_viewer PRIVATE zsplat_viewer_vulkan Qt6::Widgets Qt6::Network zt::warnings)
 
+# Keep Vulkan-only builds independent of the NVIDIA driver at link time.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_path(ZSPLAT_NVML_INCLUDE_DIR nvml.h
+              HINTS ${CUDAToolkit_INCLUDE_DIRS} /usr/local/cuda/include)
+    if(ZSPLAT_NVML_INCLUDE_DIR)
+        target_include_directories(zsplat_viewer SYSTEM PRIVATE ${ZSPLAT_NVML_INCLUDE_DIR})
+        target_compile_definitions(zsplat_viewer PRIVATE ZSPLAT_VIEWER_NVML)
+    endif()
+endif()
+
 add_executable(zsplat_viewer_check Check.cpp)
 target_link_libraries(zsplat_viewer_check PRIVATE zsplat_viewer_vulkan zt::warnings)
 set_target_properties(zsplat_viewer zsplat_viewer_check PROPERTIES
