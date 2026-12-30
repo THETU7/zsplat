@@ -102,7 +102,8 @@ CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新
 Adam 动量，新行从零动量开始。断点包含训练设置、采样种子、迭代、当前球谐
 阶数、全部模型参数、Adam 动量和增密统计。
 
-连续 CUDA 图像默认使用[融合 D-SSIM 实现](docs/FUSED_DSSIM.md)。CPU 和非连续
+连续 CUDA 图像默认使用[融合 D-SSIM 实现](docs/FUSED_DSSIM.md)。大图自动分条，
+将反向系数的空间需求限制在 48 MiB，保留原图边界和归约顺序。CPU 和非连续
 视图沿用张量实现。两条路径使用相同的窗口、边界和梯度定义，浮点归约顺序不同，
 标量损失可能有舍入差异。
 
@@ -115,7 +116,7 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 还可在 `--compact-sh` 基础上使用 `--compact-adam`，将高阶 SH 的两组动量压成每系数共 2 字节，其他参数的两组动量改为 BF16。此选项有损，独立于 `--sparse-sh`，默认关闭。续训从断点恢复这三项设置。
 详见[高阶 SH 对照](docs/compact-sh/README.md)、[工作区复用、可见行反向与 Adam 压缩](docs/training-p6/README.md)、[小图工作区分档和增密显存对照](docs/training-p7/README.md)及[分阶段扩容与在线评估显存对照](docs/training-p8/README.md)。
 
-新建训练默认使用 `legacy` 和 FP32。P8 报告中的“常规组”显式启用了 `--preset mrnf --compact-sh --sparse-sh`，压缩组另加 `--compact-adam`。各阶段的启用条件、大图显存短测和剩余工作见 [P9 计划](docs/training-p9/README.md)。
+新建训练默认使用 `legacy` 和 FP32。训练报告中的“常规组”显式启用了 `--preset mrnf --compact-sh --sparse-sh`，压缩组另加 `--compact-adam`。各阶段的启用条件、原图训练和混合分辨率显存对照见 [P9 报告](docs/training-p9/README.md)。
 
 ### 多视角评测
 
