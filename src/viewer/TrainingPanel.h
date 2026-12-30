@@ -2,10 +2,14 @@
 
 #include <memory>
 #include <QDockWidget>
+#include <QJsonObject>
 #include <QMap>
 
 #include "TrainingSession.h"
 
+class QMenu;
+class QProgressBar;
+class QVBoxLayout;
 class QLabel;
 class QPushButton;
 class QTimer;
@@ -13,6 +17,7 @@ class QTimer;
 namespace zsplat::viewer {
 
 class Viewport;
+class LossChart;
 
 struct TrainingTask {
     QString id;
@@ -30,7 +35,12 @@ public:
     TrainingPanel(Viewport& viewport, int cuda_ordinal, QWidget* parent);
     ~TrainingPanel() override;
 
-    void configure();
+    void populate_menu(QMenu* menu);
+    QJsonObject open_output(const QString& id = {});
+    std::function<void(const QString&)> status_changed;
+    QJsonObject panel_state() const;
+    QJsonObject set_panel(const QString& section, bool visible);
+    QJsonObject loss_history() const;
     QString launch(ColmapTrainingConfig config, uint64_t publish_every = 10);
     TrainingTask task(const QString& id = {});
     TrainingTask stop(const QString& id = {});
@@ -43,6 +53,7 @@ public:
     std::function<void(bool)> busy_changed;
 
 private:
+    void build_form(QVBoxLayout* layout);
     TrainingTask snapshot() const;
     void tick();
     void finish(TrainingTask task);
@@ -60,7 +71,15 @@ private:
     QLabel* loss_;
     QLabel* gaussians_;
     QLabel* density_;
-    QLabel* artifacts_;
+    QPushButton* artifacts_;
+    QMap<QString, QPushButton*> sections_;
+    QList<QWidget*> forms_;
+    std::function<void()> sync_form_;
+    std::function<void()> validate_;
+    QWidget* settings_;
+    QProgressBar* progress_;
+    LossChart* chart_;
+    QPushButton* start_;
     QPushButton* stop_;
     QTimer* timer_;
     TrainingTask task_;

@@ -15,6 +15,7 @@
 #include <QKeySequence>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMenuBar>
 #include <QMessageBox>
 #include <QStatusBar>
 #include <QTimer>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include "McpServer.h"
+#include "Theme.h"
 #include "Viewport.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Ply.h"
@@ -174,7 +176,7 @@ public:
     explicit ViewerWindow(QVulkanInstance& instance, int cuda_ordinal)
         : viewport_(new Viewport(instance)), cameras_(new QComboBox(this)) {
         setWindowTitle("zsplat Viewer");
-        resize(1100, 760);
+        resize(1380, 880);
         setCentralWidget(QWidget::createWindowContainer(viewport_));
         viewport_->report_error = [this](const QString& error) {
             show_error(error);
@@ -184,9 +186,11 @@ public:
             cameras_->setCurrentIndex(index ? static_cast<int>(*index) : -1);
         };
 
+        auto* file = menuBar()->addMenu(tr("&File"));
+        auto* view = menuBar()->addMenu(tr("&View"));
         auto* toolbar = addToolBar(tr("Viewer"));
         toolbar->setMovable(false);
-        auto* open = toolbar->addAction(tr("Open PLY…"), this, [this] {
+        auto* open = file->addAction(tr("Open PLY…"), this, [this] {
             const auto path =
                 QFileDialog::getOpenFileName(this,
                                              tr("Open Gaussian model"),
@@ -195,19 +199,23 @@ public:
             if (!path.isEmpty()) run([&] { load_model(path); });
         });
         open->setShortcut(QKeySequence::Open);
-        auto* open_cameras =
-            toolbar->addAction(tr("Open COLMAP…"), this, [this] {
-                const auto path = QFileDialog::getExistingDirectory(
-                    this, tr("Open COLMAP sparse directory"));
-                if (!path.isEmpty()) run([&] { load_cameras(path); });
-            });
+        auto* open_cameras = file->addAction(tr("Open COLMAP…"), this, [this] {
+            const auto path = QFileDialog::getExistingDirectory(
+                this, tr("Open COLMAP sparse directory"));
+            if (!path.isEmpty()) run([&] { load_cameras(path); });
+        });
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_ =
             std::make_unique<TrainingPanel>(*viewport_, cuda_ordinal, this);
         addDockWidget(Qt::RightDockWidgetArea, training_.get());
-        training_->hide();
-        toolbar->addAction(
-            tr("Train…"), this, [this] { training_->configure(); });
+        auto* train = menuBar()->addMenu(tr("&Training"));
+        auto* toggle = training_->toggleViewAction();
+        toggle->setText(tr("Training panel"));
+        view->addAction(toggle);
+        training_->populate_menu(train);
+        training_->status_changed = [this](const QString& text) {
+            statusBar()->showMessage(text);
+        };
         training_->busy_changed = [open, open_cameras](bool busy) {
             open->setEnabled(!busy);
             open_cameras->setEnabled(!busy);
@@ -232,14 +240,21 @@ public:
         };
 #else
         (void)cuda_ordinal;
-        (void)open_cameras;
 #endif
+        toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        toolbar->setIconSize(QSize(17, 17));
+        open->setIcon(QIcon(":/icons/folder.svg"));
+        open_cameras->setIcon(QIcon(":/icons/camera.svg"));
+        toolbar->addAction(open);
+        toolbar->addAction(open_cameras);
         toolbar->addSeparator();
         auto* frame = toolbar->addAction(tr("Frame model"), this, [this] {
             run([this] { viewport_->frame_model(); });
         });
+        frame->setIcon(QIcon(":/icons/frame.svg"));
         frame->setShortcut(Qt::Key_F);
         guides_ = toolbar->addAction(tr("Guides"));
+        guides_->setIcon(QIcon(":/icons/guides.svg"));
         guides_->setCheckable(true);
         guides_->setChecked(true);
         connect(guides_, &QAction::triggered, this, [this](bool on) {
@@ -253,7 +268,9 @@ public:
         cameras_->setPlaceholderText(tr("Select COLMAP camera"));
         cameras_->setEnabled(false);
         toolbar->addWidget(cameras_);
-        toolbar->addAction(tr("Mip…"), this, [this] {
+        view->addAction(frame);
+        view->addAction(guides_);
+        view->addAction(tr("Mip filter…"), this, [this] {
             bool ok = false;
             const double value =
                 QInputDialog::getDouble(this,
@@ -272,10 +289,21 @@ public:
             });
         });
 
+        auto* size = new QLabel(this);
+        const auto dimensions = [this, size] {
+            const auto pixels =
+                viewport_->size() * viewport_->devicePixelRatio();
+            size->setText(
+                tr("%1 × %2").arg(pixels.width()).arg(pixels.height()));
+        };
+        connect(viewport_, &QWindow::widthChanged, this, dimensions);
+        connect(viewport_, &QWindow::heightChanged, this, dimensions);
+        connect(viewport_, &QWindow::screenChanged, this, dimensions);
         auto* help = new QLabel(
             tr("Left drag to orbit · Right drag to pan · Scroll to zoom"),
             this);
         statusBar()->addPermanentWidget(help);
+        statusBar()->addPermanentWidget(size);
         statusBar()->showMessage(tr("Open a Graphdeco PLY to begin"));
     }
 
@@ -460,6 +488,7 @@ QJsonObject ViewerWindow::state() const {
         {"closing", closing_}};
 #ifdef ZSPLAT_VIEWER_TRAINING
     result["training_available"] = true;
+    result["training_panel"] = training_->panel_state();
     result["training"] = training_status(training_->task());
 #else
     result["training_available"] = false;
@@ -628,6 +657,30 @@ void ViewerWindow::register_tools(McpServer& server) {
             });
         });
 #ifdef ZSPLAT_VIEWER_TRAINING
+    add("viewer.set_training_panel",
+        "Show or hide the training panel, or expand/collapse a section.",
+        {{"visible", "boolean", "Panel visibility or section expanded state"},
+         {"section",
+          "string",
+          "Optional: dataset, training, density, loss, rendering, advanced",
+          false}},
+        [this](const auto& args) {
+            return training_->set_panel(args.value("section").toString(),
+                                        args.value("visible").toBool());
+        });
+    add(
+        "training.get_loss_history",
+        "Read sampled iteration and loss pairs for the latest run.",
+        {},
+        [this](const auto&) { return training_->loss_history(); },
+        false);
+    add("training.open_output",
+        "Ask the desktop to open the saved output folder for a completed "
+        "training task.",
+        {{"task_id", "string", "Task ID (defaults to the latest task)", false}},
+        [this](const auto& args) {
+            return training_->open_output(args.value("task_id").toString());
+        });
     add("training.start",
         "Start or resume COLMAP training in this viewer. "
         "Returns the new task ID. Requires CUDA/Vulkan interop and an idle "
@@ -794,6 +847,7 @@ void ViewerWindow::register_tools(McpServer& server) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    zsplat::viewer::apply_theme(app);
     QCoreApplication::setApplicationName("zsplat_viewer");
     QCommandLineParser parser;
     parser.setApplicationDescription("Graphdeco Gaussian model viewer");

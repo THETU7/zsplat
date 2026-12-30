@@ -81,7 +81,16 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | --- | --- |
 | 场景 | `scene.open_ply`、`scene.open_colmap` |
 | 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.set_guides`、`viewport.capture` |
-| 训练与续训 | `training.start`、`training.stop`、`training.get_status` |
+| 训练与续训 | `training.start`、`training.stop`、`training.get_status`、`training.get_loss_history`、`training.open_output` |
+| 训练面板 | `viewer.set_training_panel`、`viewer.get_state` |
+
+CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显隐。
+指定 `section` 后只改变分组展开状态，支持 `dataset`、`training`、`density`、
+`loss`、`rendering`、`advanced`。从 `viewer.get_state.training_panel` 读取结果。
+`training.get_loss_history` 返回最近任务 ID 和曲线使用的 `[迭代, loss]` 采样点。
+按界面刷新采样，最多保留 1024 点，达到上限时对已有点隔点抽样。
+`training.open_output` 只接受已完成任务的 ID（默认最近任务），由桌面打开
+保存目录。返回值表示系统接受了打开请求，产物路径以任务状态为准。
 
 使用 MCP 客户端连接运行中的查看器，发现工具，在同一窗口打开 PLY、加载 COLMAP、
 跳转相机并抓取新帧，核对相机 ID、画面和帧标识。通过 MCP 启动训练后，在 GUI 中

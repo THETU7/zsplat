@@ -30,6 +30,9 @@ target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
                       PRIVATE zt::warnings)
 
 add_executable(zsplat_viewer Main.cpp Viewport.cpp McpServer.cpp)
+qt_add_resources(zsplat_viewer viewer_icons PREFIX "/" FILES
+    icons/folder.svg icons/camera.svg icons/frame.svg icons/guides.svg
+    icons/down.svg icons/up.svg)
 target_link_libraries(zsplat_viewer PRIVATE zsplat_viewer_vulkan Qt6::Widgets Qt6::Network zt::warnings)
 
 add_executable(zsplat_viewer_check Check.cpp)

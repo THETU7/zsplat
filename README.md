@@ -305,7 +305,7 @@ export ZSPLAT_DATA_ROOT=/path/to/360_v2
 ## 静态模型查看器
 
 查看器默认关闭。构建需要 Qt 6 Widgets、Qt 6 Network、Vulkan 开发库和 `glslc`，
-运行需要支持 Vulkan 的图形设备。可以打开 Graphdeco 二进制 PLY，选择
+运行需要支持 Vulkan 的图形设备和 Qt SVG 图标插件。可以打开 Graphdeco 二进制 PLY，选择
 COLMAP 稀疏目录后可显示相机视锥，并从工具栏跳转到数据集相机。
 
 ```sh
@@ -345,9 +345,13 @@ cmake --build build-cuda-viewer --parallel 4
 
 ### 窗口内训练
 
-同一 Linux 构建提供训练面板，需要 CUDA 工具包中的 nvJPEG。点击
-`Train…`，填写含 `sparse/0` 的 COLMAP 场景目录、JPEG 目录和输出目录。
-可选择 `training.ckpt` 续训，迭代数表示本次新增的步数。也可以从命令行启动。
+同一 Linux 构建提供训练面板，需要 CUDA 工具包中的 nvJPEG。在右侧
+`Dataset` 填写含 `sparse/0` 的场景目录、JPEG 目录和输出目录。在
+`Training settings` 选择预设和本次新增步数（`Run steps`），点击
+`Start training`。选择 `training.ckpt` 后可续训，训练计划从检查点恢复。
+`View → Training panel` 可隐藏或显示面板。训练时参数锁定，仍可折叠分组、
+查看实时 Loss 曲线或停止任务。保存完成后可点击 `Open output folder`。
+也可以从命令行启动。
 
 ```sh
 SCENE=/path/to/360_v2/bonsai

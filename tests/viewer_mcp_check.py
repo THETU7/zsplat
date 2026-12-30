@@ -89,10 +89,22 @@ def check_training(client, scene, images, output):
             "training.start", output_path=str(output / name), steps=steps, **args, **extra
         )["task_id"]
 
+    panel = "viewer.set_training_panel"
+    assert not client.call(panel, visible=False)["visible"]
+    assert client.call(panel, visible=True)["visible"]
+    client.call(panel, section="missing", visible=True, error="invalid_argument")
+    for expanded in (True, False):
+        client.call(panel, section="advanced", visible=expanded)
+        state = client.call("viewer.get_state")["training_panel"]
+        assert state["sections"]["advanced"] == expanded
+
     first = start("train", 40, mip_variance=0.1, smooth_3d=True,
                   compact_sh=True, sparse_sh=True, compact_adam=True,
                   density_policy="topk", abs_gradient=True)
     complete = wait_for_task(client, first, "complete")
+    history = client.call("training.get_loss_history")
+    assert history["task_id"] == first
+    assert history["samples"][-1] == [40, complete["loss"]]
     assert complete["stop_the_pop_binning"]
     assert complete["density_policy"] == "topk" and complete["abs_gradient"]
     assert complete["compact_sh"] and complete["sparse_sh"] and complete["compact_adam"]
@@ -105,6 +117,9 @@ def check_training(client, scene, images, output):
 
     resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
     complete = wait_for_task(client, resumed, "complete")
+    history = client.call("training.get_loss_history")
+    assert history["task_id"] == resumed
+    assert history["samples"][-1] == [50, complete["loss"]]
     assert complete["stop_the_pop_binning"]
     assert complete["density_policy"] == "topk" and complete["abs_gradient"]
     assert complete["compact_sh"] and complete["sparse_sh"] and complete["compact_adam"]
@@ -196,6 +211,8 @@ def check_training(client, scene, images, output):
         images_path=str(images), output_path=str(output / "failed"), steps=1,
     )["task_id"]
     failed = wait_for_task(client, invalid, "failed")
+    client.call("training.open_output", task_id=invalid, error="invalid_argument")
+    assert client.call("training.get_loss_history") == {"task_id": invalid, "samples": []}
     assert failed["failure_reason"] and "artifacts" not in failed
 
 
