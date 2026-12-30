@@ -3,7 +3,7 @@
 #include <fstream>
 #include <vector>
 
-#include "training/JpegDecoder.h"
+#include "training/cuda/JpegDecoder.h"
 
 #include <gtest/gtest.h>
 

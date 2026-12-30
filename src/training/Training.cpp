@@ -10,53 +10,17 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "density/Density.h"
+#include "kernel/Adam.h"
+#include "kernel/Density.h"
+#include "kernel/Photometric.h"
+#include "kernel/Raster.h"
 #include "raster/RasterInternal.h"
 #include "TrainingEvaluation.h"
 #include "TrainingInternal.h"
 #include "TrainingLoss.h"
 #include "TrainingTrace.h"
-#ifdef BUILD_CUDA_MODULE
-#include "AdamCUDA.h"
-#include "raster/RasterCUDA.h"
-#endif
 
 namespace zsplat {
-namespace {
-
-// Compute the smallest world-space pixel size across training views.
-// The view selection and sampling scale are detached from the loss.
-zt::Tensor smoothing_variance(const zt::Tensor& means,
-                              const std::vector<PinholeCamera>& views) {
-#ifdef BUILD_CUDA_MODULE
-    if (means.device().is_cuda()) {
-        return raster_cuda::smoothing_variance(means, views);
-    }
-#endif
-    auto best = zt::full({means.size(0), 1},
-                         std::numeric_limits<float>::infinity(),
-                         means.options());
-    for (const auto& camera : views) {
-        const auto& k = camera.intrinsics();
-        const auto xyz = camera.world_to_camera(means);
-        const auto z = xyz.narrow(1, 2, 1);
-        const auto u = xyz.narrow(1, 0, 1) * k.fx + z * k.cx;
-        const auto v = xyz.narrow(1, 1, 1) * k.fy + z * k.cy;
-        const auto visible =
-            (z > 0.2F)
-                .logical_and(u >= 0.0F)
-                .logical_and(v >= 0.0F)
-                .logical_and(u < z * static_cast<float>(k.width))
-                .logical_and(v < z * static_cast<float>(k.height));
-        best = zt::Tensor::where(
-            visible, best.minimum(z / std::max(k.fx, k.fy)), best);
-    }
-    return zt::Tensor::where(best < std::numeric_limits<float>::infinity(),
-                             best * best * 0.2F,
-                             zt::zeros_like(best));
-}
-
-}  // namespace
-
 Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
     : options_(options), max_sh_degree_(initial.sh_degree()) {
     detail::validate_options(options_);
@@ -106,7 +70,7 @@ GaussianCloud Trainer::cloud_for(const State& state, int degree) const {
     auto logits = p[kOpacity];
     if (!options_.smoothing_views.empty() && p[kMeans].size(0) > 0) {
         const auto variance =
-            smoothing_variance(p[kMeans], options_.smoothing_views);
+            kernel::smoothing_variance(p[kMeans], options_.smoothing_views);
         const auto filtered =
             ((scales * 2.0F).exp() + variance).maximum(1e-30F).log() * 0.5F;
         const auto log_ratio = (scales - filtered).sum({1}, true).minimum(0.0F);
@@ -126,7 +90,6 @@ GaussianCloud Trainer::cloud_for(const State& state, int degree) const {
 }
 
 void Trainer::flush_sh() const {
-#ifdef BUILD_CUDA_MODULE
     if (pending_sh_.defined()) {
         CompactSH compact{state_.parameters[kShRest],
                           state_.first[kShRest],
@@ -134,9 +97,8 @@ void Trainer::flush_sh() const {
                           pending_sh_,
                           &options_,
                           state_.iteration};
-        raster_cuda::flush_sh(compact);
+        kernel::flush_sh(compact);
     }
-#endif
 }
 
 GaussianCloud Trainer::cloud() const {
@@ -215,7 +177,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
              "exposure requires a training image ID");
     const auto& intrinsics = camera.intrinsics();
     const auto device = state_.parameters[kMeans].device();
-    ZT_CHECK(device.is_cuda(), "training steps require a CUDA cloud");
+    ZT_CHECK(kernel::supports_raster(device),
+             "training requires raster support on {}",
+             device.string());
     ZT_CHECK(target.defined() && target.device() == device &&
                  target.scalar_type() == zt::kFloat && target.dim() == 3 &&
                  target.size(0) == 3 && target.size(1) == intrinsics.height &&
@@ -307,7 +271,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const auto control = density_step(options_, next.iteration, collecting);
     detail::training_phase("loss");
     const auto loss =
-        detail::training_photometric(image,
+        kernel::training_photometric(image,
                                      target,
                                      options_.dssim_weight,
                                      image_gradient,
@@ -336,13 +300,11 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     }
     RenderGradients grads;
     zt::Tensor maps;
-#ifdef BUILD_CUDA_MODULE
     if (control.maps) {
         detail::training_phase("maps");
-        maps = density_cuda::density_maps(
+        maps = kernel::density_maps(
             std::move(image), target.contiguous(), contrast);
     }
-#endif
     // No more RGB readers. The maps may now own the prediction storage.
     image = {};
     contrast = {};
@@ -375,17 +337,15 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         work);
     image_gradient = {};
     maps = {};
-#ifdef BUILD_CUDA_MODULE
     const bool mrnf = control.maps && options_.adaptive_mrnf();
     const float diameter_scale =
         2.F / static_cast<float>(std::min(intrinsics.width, intrinsics.height));
     if (control.maps && !mrnf)
-        next.window = density_cuda::accumulate(next.window,
-                                               grads.density_stats,
-                                               grads.density_scores,
-                                               context.radii,
-                                               diameter_scale);
-#endif
+        next.window = kernel::accumulate(next.window,
+                                         grads.density_stats,
+                                         grads.density_scores,
+                                         context.radii,
+                                         diameter_scale);
 
     detail::depth_loss(active,
                        camera,
@@ -435,20 +395,19 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         }
         next.max_radius = next.max_radius.maximum(radius);
     }
-#ifdef BUILD_CUDA_MODULE
     detail::training_phase("adam");
     // The direction derivative needs both the old means and old SH.
     // Finish it after validating the loss, before any dense update.
     if (fused_sh) {
-        raster_cuda::backward_sh_adam(context,
-                                      active.means(),
-                                      grads,
-                                      next.parameters[kShRest],
-                                      next.first[kShRest],
-                                      next.second[kShRest],
-                                      schedule.rates[kShRest],
-                                      next.iteration,
-                                      sparse ? &pending_sh_ : nullptr);
+        kernel::backward_sh_adam(context,
+                                 active.means(),
+                                 grads,
+                                 next.parameters[kShRest],
+                                 next.first[kShRest],
+                                 next.second[kShRest],
+                                 schedule.rates[kShRest],
+                                 next.iteration,
+                                 sparse ? &pending_sh_ : nullptr);
     }
     const std::array gradients = {&grads.means,
                                   &grads.log_scales,
@@ -463,39 +422,38 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
             // Empty bins bypass DeferredSH. Finish old debt before applying
             // the current dense zero gradient.
             if (sparse) flush_sh();
-            detail::compact_adam_cuda(
-                next.parameters[i],
-                next.first[i],
-                next.second[i],
-                factor_sh ? sh_factors : grads.sh_rest,
-                int(sh_rest_count(next.active_sh_degree) * 3),
-                factor_sh,
-                schedule.rates[i],
-                next.iteration,
-                detach,
-                radii);
-            continue;
-        }
-        if (i == kShRest && factor_sh) {
-            detail::adam_sh_cuda(next.parameters[i],
+            kernel::compact_adam(next.parameters[i],
                                  next.first[i],
                                  next.second[i],
-                                 sh_factors,
-                                 static_cast<int>(active.sh_rest().size(1)),
+                                 factor_sh ? sh_factors : grads.sh_rest,
+                                 int(sh_rest_count(next.active_sh_degree) * 3),
+                                 factor_sh,
                                  schedule.rates[i],
                                  next.iteration,
                                  detach,
                                  radii);
             continue;
         }
-        detail::adam_cuda(next.parameters[i],
-                          next.first[i],
-                          next.second[i],
-                          *gradients[i],
-                          schedule.rates[i],
-                          next.iteration,
-                          detach,
-                          radii);
+        if (i == kShRest && factor_sh) {
+            kernel::adam_sh(next.parameters[i],
+                            next.first[i],
+                            next.second[i],
+                            sh_factors,
+                            static_cast<int>(active.sh_rest().size(1)),
+                            schedule.rates[i],
+                            next.iteration,
+                            detach,
+                            radii);
+            continue;
+        }
+        kernel::adam(next.parameters[i],
+                     next.first[i],
+                     next.second[i],
+                     *gradients[i],
+                     schedule.rates[i],
+                     next.iteration,
+                     detach,
+                     radii);
     }
     const auto seed = options_.seed + next.iteration;
     if (mrnf) {
@@ -506,7 +464,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
             next.window = next.window.clone();
             next.max_radius = next.max_radius.clone();
         }
-        density_cuda::update_mrnf(
+        kernel::update_mrnf(
             next.window,
             next.max_radius,
             next.parameters,
@@ -525,15 +483,12 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         grads = {};
         sh_factors = {};
     }
-#endif
 
     if (refined) {
         detail::training_phase("refine");
         update_density(next, result, schedule.grow, detach);
     }
-#ifdef BUILD_CUDA_MODULE
     control.after_refine(next.parameters, schedule.rates[kMeans], seed);
-#endif
     if (schedule.reset) {
         const float ceiling =
             std::log(options_.reset_opacity / (1.0F - options_.reset_opacity));

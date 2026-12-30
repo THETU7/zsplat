@@ -1,7 +1,7 @@
 # 光栅化前向性能分析
 
 基线 `4352ace` 已包含[反向覆盖掩码](BLEND_REPLAY.md)。本轮保留前向排序结果，
-在[混合内核](../src/raster/RasterCUDA.cu)加载实例时增加一次空间筛选。
+在[混合内核](../src/kernel/cuda/RasterCUDA.cu)加载实例时增加一次空间筛选。
 实测收益主要来自减少逐像素权重求值。所有数据均来自 Garden，硬件为 RTX 5060 Ti，
 Release、SM 120、ztensor `e321e1f`，开启 JPEG 预取及 512 MiB 压缩缓存。
 

@@ -3,6 +3,7 @@
 #include <fstream>
 
 #include "density/Density.h"
+#include "kernel/Density.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
@@ -40,11 +41,11 @@ TEST_F(TrainingTest, IgsViewMediansAndFallbackTiers) {
     scores[1][1].fill_(2);
     scores[2][1].fill_(6);
     auto stats = zt::ones({8, 5}, opt);
-    w = zsplat::density_cuda::accumulate(w, stats, scores);
+    w = zsplat::kernel::accumulate(w, stats, scores);
     scores[0][0].fill_(1);
     scores[1][1].fill_(30);
     scores[2][1].fill_(0);
-    w = zsplat::density_cuda::accumulate(w, stats, scores);
+    w = zsplat::kernel::accumulate(w, stats, scores);
     EXPECT_EQ(w[0][0].item<float>(), 5);
     EXPECT_NEAR(w[1][1].item<float>(), 4.F / 3, 1e-6);
     EXPECT_EQ(w[2][1].item<float>(), 1);
@@ -52,7 +53,7 @@ TEST_F(TrainingTest, IgsViewMediansAndFallbackTiers) {
     auto run = [&] {
         step = {};
         step.iteration = 14500;
-        auto plan = zsplat::density_cuda::refine(
+        auto plan = zsplat::kernel::refine(
             o, w, logits, scales, rot, zt::zeros({8}, opt), step);
         auto index = plan.index.cpu();
         std::array<bool, 8> seen{};
@@ -109,14 +110,14 @@ TEST_F(TrainingTest, IgsRecoveryProtectsOnlyFirstRefineAfterReset) {
     auto run = [&](uint64_t iteration, bool grow) {
         zsplat::TrainingStep step{};
         step.iteration = iteration;
-        auto plan = zsplat::density_cuda::refine(o,
-                                                 zt::zeros({3, 2}, opt),
-                                                 cloud.opacity_logits(),
-                                                 cloud.log_scales(),
-                                                 cloud.rotations(),
-                                                 zt::zeros({3}, opt),
-                                                 step,
-                                                 grow);
+        auto plan = zsplat::kernel::refine(o,
+                                           zt::zeros({3, 2}, opt),
+                                           cloud.opacity_logits(),
+                                           cloud.log_scales(),
+                                           cloud.rotations(),
+                                           zt::zeros({3}, opt),
+                                           step,
+                                           grow);
         EXPECT_EQ(plan.index.numel(), 3 - step.pruned + step.split);
         EXPECT_EQ(step.igs_recovery, iteration == 3500);
         return step;

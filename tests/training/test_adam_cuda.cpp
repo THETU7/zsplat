@@ -6,8 +6,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include "kernel/Adam.h"
 #include "raster/RasterInternal.h"
-#include "training/AdamCUDA.h"
 #include "training/TrainingEvaluation.h"
 #include "TrainingTest.h"
 
@@ -60,7 +60,7 @@ TEST_F(TrainingTest, AdamMatchesTensorOperationsAndPreservesInactiveSH) {
                         .copy_(p.slice(1, 0, active) -
                                (rate / c1) * a / ((b / c2).sqrt() + 1e-8F));
                 }
-                zsplat::detail::adam_cuda(p, m, v, grad, rate, step, stage);
+                zsplat::kernel::adam(p, m, v, grad, rate, step, stage);
                 EXPECT_EQ(p.GetBlob() == old_p.GetBlob(), !stage || !active);
                 EXPECT_EQ(m.GetBlob() == old_m.GetBlob(), !stage || !active);
                 EXPECT_EQ(v.GetBlob() == old_v.GetBlob(), !stage || !active);
@@ -72,7 +72,7 @@ TEST_F(TrainingTest, AdamMatchesTensorOperationsAndPreservesInactiveSH) {
                     expect_same(old_m, initial * .07F);
                     expect_same(old_v, initial.abs() * .003F);
                 }
-                zsplat::detail::adam_cuda(p, m, v, grad, 0.F, step, stage);
+                zsplat::kernel::adam(p, m, v, grad, 0.F, step, stage);
                 expect_same(p, ref_p);
                 expect_same(m, ref_m);
                 expect_same(v, ref_v);
@@ -169,7 +169,7 @@ TEST_F(TrainingTest, CompactSHMomentsEncodeSignZeroAndInactiveBands) {
     auto g = zt::ones({257, 3, 3}, options);
     g.slice(1, 1, 2).fill_(-1.F);
     g.slice(1, 2, 3).zero_();
-    zsplat::detail::compact_adam_cuda(
+    zsplat::kernel::compact_adam(
         p, first, second, g, 9, false, .001F, 1, false, nullptr);
     const auto a = first.cpu(), b = second.cpu();
     for (int i = 0; i < 257 * 45; ++i) {
@@ -194,13 +194,13 @@ TEST_F(TrainingTest, CompactAdamMatchesFirstStepAndDecaysMaskedHistory) {
     auto u = zt::zeros({257, 3}, opts.dtype(zt::kBFloat16)), w = u.clone();
     const auto mask = zt::ones({257}, opts.dtype(zt::kInt));
     auto g = zt::full_like(a, .03F);
-    zsplat::detail::adam_cuda(a, m, v, g, .01F, 1, false);
-    zsplat::detail::adam_cuda(b, u, w, g, .01F, 1, false);
+    zsplat::kernel::adam(a, m, v, g, .01F, 1, false);
+    zsplat::kernel::adam(b, u, w, g, .01F, 1, false);
     EXPECT_EQ((a - b).abs().max().item<float>(), 0);
     auto old = b;
     const auto hidden = zt::zeros_like(mask);
-    zsplat::detail::adam_cuda(b, u, w, g, .01F, 2, true, &hidden);
-    zsplat::detail::adam_cuda(a, m, v, zt::zeros_like(g), .01F, 2, false);
+    zsplat::kernel::adam(b, u, w, g, .01F, 2, true, &hidden);
+    zsplat::kernel::adam(a, m, v, zt::zeros_like(g), .01F, 2, false);
     EXPECT_GT((old - b).abs().min().item<float>(), .005F);
     EXPECT_LT((a - b).abs().max().item<float>(), .0001F);
 }
@@ -237,14 +237,14 @@ TEST_F(TrainingTest, MaskedAdamMatchesZeroFilledDenseRows) {
             radii.slice(0, 256, 512).fill_(0);
             gradient.slice(0, 256, 512).fill_(42.F);
             const auto update = [&radii](auto& views, bool stage) {
-                zsplat::detail::adam_cuda(views[0],
-                                          views[1],
-                                          views[2],
-                                          views[3],
-                                          rate,
-                                          step,
-                                          stage,
-                                          &radii);
+                zsplat::kernel::adam(views[0],
+                                     views[1],
+                                     views[2],
+                                     views[3],
+                                     rate,
+                                     step,
+                                     stage,
+                                     &radii);
             };
             check_adam_views(
                 {p, m, v, gradient}, {next, a, b, gradient}, update);
@@ -285,7 +285,7 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesDenseWithOffsetViews) {
         auto p = inputs[0].clone();
         auto m = inputs[1].clone();
         auto v = inputs[2].clone();
-        zsplat::detail::adam_cuda(p, m, v, dense, rate, step, false);
+        zsplat::kernel::adam(p, m, v, dense, rate, step, false);
         const std::array<zt::Tensor, 4> expected = {p, m, v, factors};
         SCOPED_TRACE(active);
         auto radii =
@@ -297,25 +297,25 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesDenseWithOffsetViews) {
         check_adam_views(masked,
                          {p, m, v, masked[3]},
                          [active, &radii](auto& views, bool stage) {
-                             zsplat::detail::adam_sh_cuda(views[0],
-                                                          views[1],
-                                                          views[2],
-                                                          views[3],
-                                                          active,
-                                                          rate,
-                                                          step,
-                                                          stage,
-                                                          &radii);
+                             zsplat::kernel::adam_sh(views[0],
+                                                     views[1],
+                                                     views[2],
+                                                     views[3],
+                                                     active,
+                                                     rate,
+                                                     step,
+                                                     stage,
+                                                     &radii);
                          });
         check_adam_views(inputs, expected, [active](auto& views, bool stage) {
-            zsplat::detail::adam_sh_cuda(views[0],
-                                         views[1],
-                                         views[2],
-                                         views[3],
-                                         active,
-                                         rate,
-                                         step,
-                                         stage);
+            zsplat::kernel::adam_sh(views[0],
+                                    views[1],
+                                    views[2],
+                                    views[3],
+                                    active,
+                                    rate,
+                                    step,
+                                    stage);
         });
     }
 }
@@ -384,9 +384,9 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesPublicRasterBackward) {
             auto ref_v = v.clone();
             constexpr float rate = .000125F;
             constexpr uint64_t step = 15401;
-            zsplat::detail::adam_cuda(
+            zsplat::kernel::adam(
                 ref_p, ref_m, ref_v, dense.sh_rest, rate, step, false);
-            zsplat::detail::adam_sh_cuda(
+            zsplat::kernel::adam_sh(
                 p, m, v, factors, active, rate, step, false);
             {
                 SCOPED_TRACE("p");
@@ -485,7 +485,7 @@ TEST_F(TrainingTest, SHUpdatesMatchDenseBackwardThroughVisibilityChanges) {
         const auto b = parameters(staged.cloud());
         for (std::size_t i = 0; i < p.size(); ++i) {
             SCOPED_TRACE(i);
-            zsplat::detail::adam_cuda(
+            zsplat::kernel::adam(
                 p[i], m[i], v[i], gradients[i], schedule.rates[i], step, false);
             expect_same(a[i], p[i]);
             expect_same(b[i], p[i]);
@@ -519,8 +519,7 @@ TEST_F(TrainingTest, MaskedAdamPreservesHiddenRowsAndRespectsDCLoss) {
         auto m = zt::zeros_like(p);
         auto v = zt::zeros_like(p);
         const auto gradient = p * ((2.F * weight) / 9.F);
-        zsplat::detail::adam_cuda(
-            p, m, v, gradient, options.sh_dc_lr, 1, false);
+        zsplat::kernel::adam(p, m, v, gradient, options.sh_dc_lr, 1, false);
         expect_same(updated.sh_dc()[1], p[0]);
         expect_same(updated.means()[1], held.means()[1]);
         expect_same(updated.sh_rest()[1], held.sh_rest()[1]);
@@ -550,7 +549,7 @@ TEST_F(TrainingTest, SHRegularizationUsesDenseGradientOnHiddenRows) {
     auto v = zt::zeros_like(p);
     const auto gradient =
         p * (2.F * options.sh / static_cast<float>(p.numel()));
-    zsplat::detail::adam_cuda(p, m, v, gradient, options.sh_rest_lr, 1, false);
+    zsplat::kernel::adam(p, m, v, gradient, options.sh_rest_lr, 1, false);
     expect_same(trainer.cloud().sh_rest(), p);
     expect_same(held.sh_rest(), initial.sh_rest());
 }

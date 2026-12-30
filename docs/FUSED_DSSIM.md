@@ -1,7 +1,7 @@
 # 融合 D-SSIM
 
 [训练性能分析](TRAINING_PROFILE.md) 中的两段高斯滤波占主要 GPU 时间。
-[CUDA 实现](../src/training/PhotometricCUDA.cu) 参考 LichtFeld-Studio
+[CUDA 实现](../src/kernel/cuda/PhotometricCUDA.cu) 参考 LichtFeld-Studio
 `405ef3e4b` 中 `src/training/kernels/ssim.cu` 和 `ssim_reduction.cu`
 的分块滤波、反向系数和分层归约方案，按 zsplat 原有公式独立编写。
 
@@ -10,7 +10,7 @@
 `photometric_loss` 先做原有的形状、设备、类型和权重检查。连续的 CUDA
 Float32 RGB 张量在需要 D-SSIM 或对比度图、且元素数量可用 32 位有符号
 整数索引时走融合路径。CPU、非连续视图、超出索引范围及不需要对比度图的
-纯 L1 计算沿用[张量实现](../src/training/TrainingLoss.cpp)。
+纯 L1 计算沿用[张量实现](../src/kernel/Photometric.cpp)。
 
 1. 前向每个线程块处理一个通道的 16 × 16 像素，协作读取带五像素边缘的
    26 × 26 区域。通过共享内存沿水平、垂直方向分别滤波，一次得到五个局部矩。

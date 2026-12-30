@@ -6,7 +6,7 @@
 
 | 路径 | 投影、分箱与合成 | 代码 |
 | --- | --- | --- |
-| zsplat CUDA 训练 | 针孔相机，EWA 雅可比投影，二维协方差加 `0.3I`。用最大特征值导出的 3σ 方框分配 16×16 tile，再默认使用两段稳定排序，可选 `(tile ID, 中心深度)` 打包键排序。默认紧致分箱在原版方框内裁掉低于混合阈值的 tile。每像素做前向 alpha 合成，反向逆序重放，默认启用 warp 内梯度规约和 8×8 子块调度。 | [实现约定](RASTER.md) · [CUDA 内核](../src/raster/RasterCUDA.cu) |
+| zsplat CUDA 训练 | 针孔相机，EWA 雅可比投影，二维协方差加 `0.3I`。用最大特征值导出的 3σ 方框分配 16×16 tile，再默认使用两段稳定排序，可选 `(tile ID, 中心深度)` 打包键排序。默认紧致分箱在原版方框内裁掉低于混合阈值的 tile。每像素做前向 alpha 合成，反向逆序重放，默认启用 warp 内梯度规约和 8×8 子块调度。 | [实现约定](RASTER.md) · [CUDA 内核](../src/kernel/cuda/RasterCUDA.cu) |
 | zsplat Vulkan 查看器 | 保留原版深度顺序，用 opacity 椭圆收紧 CUDA 半径方框内的 tile，再排序、合成。CUDA 紧致分箱沿用相同的椭圆裁剪思路。 | [投影和分箱 shader](../src/viewer/shaders/project.comp) · [Vulkan 调度](../src/viewer/GaussianRaster.cpp) |
 | LichtFeld-Studio CUDA FastGS | 常规训练路径。支持 opacity 椭圆分箱、按规模选择打包排序或两段稳定排序、可选屏幕空间 Mip filter。反向有子 tile 和 warp 级梯度规约等内核变体。 | [训练分派](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/trainer.cpp#L9436) · [FastGS 实现及出处](https://github.com/MrNeRF/LichtFeld-Studio/tree/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization) |
 | LichtFeld-Studio CUDA gsplat/GUT | 开启 GUT 的训练路径。用无迹变换投影并按像素射线求值 3D 高斯，可处理鱼眼等非线性相机。论文还讨论滚动快门和二次射线，本地训练调用的第二组相机位姿传空。 | [GUT 调用](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/gsplat_rasterizer.cpp#L536) · [3DGUT 论文与演示](https://research.nvidia.com/labs/toronto-ai/3DGUT/) |

@@ -31,14 +31,18 @@ add_library(zsplat
     src/Init.cpp
     src/PinholeCamera.cpp
     src/Ply.cpp
+    src/kernel/Adam.cpp
+    src/kernel/Density.cpp
+    src/kernel/Photometric.cpp
+    src/kernel/Raster.cpp
     src/raster/Raster.cpp
     src/density/Density.cpp
     src/density/DensityBudget.cpp
     src/density/DensityStorage.cpp
-    src/density/vanilla/Vanilla.cpp
-    src/density/igs/Igs.cpp
-    src/density/mcmc/Mcmc.cpp
-    src/density/mrnf/Mrnf.cpp
+    src/density/Vanilla.cpp
+    src/density/Igs.cpp
+    src/density/Mcmc.cpp
+    src/density/Mrnf.cpp
     src/training/TrainingSchedule.cpp
     src/training/Training.cpp
     src/training/TrainingCheckpoint.cpp
@@ -66,20 +70,20 @@ if(BUILD_CUDA_MODULE)
     endif()
     find_package(CUDAToolkit REQUIRED)
     target_sources(zsplat PRIVATE
-        src/training/AdamCUDA.cu
-        src/training/PhotometricCUDA.cu
-        src/raster/RasterCUDA.cu
-        src/density/common/Map.cpp
-        src/density/common/Statistics.cu
-        src/density/common/Topology.cu
-        src/density/vanilla/VanillaCUDA.cu
-        src/density/legacy/LegacyCUDA.cu
-        src/density/igs/IgsCUDA.cu
-        src/density/mcmc/McmcCUDA.cu
-        src/density/mrnf/MrnfCUDA.cu)
+        src/kernel/cuda/AdamCUDA.cu
+        src/kernel/cuda/PhotometricCUDA.cu
+        src/kernel/cuda/RasterCUDA.cu
+        src/kernel/cuda/MapCUDA.cpp
+        src/kernel/cuda/StatisticsCUDA.cu
+        src/kernel/cuda/TopologyCUDA.cu
+        src/kernel/cuda/VanillaCUDA.cu
+        src/kernel/cuda/LegacyCUDA.cu
+        src/kernel/cuda/IgsCUDA.cu
+        src/kernel/cuda/McmcCUDA.cu
+        src/kernel/cuda/MrnfCUDA.cu)
     # Preserve the tensor path's separate multiply/add rounding.
-    set_source_files_properties(src/training/AdamCUDA.cu
-                                src/training/PhotometricCUDA.cu PROPERTIES
+    set_source_files_properties(src/kernel/cuda/AdamCUDA.cu
+                                src/kernel/cuda/PhotometricCUDA.cu PROPERTIES
         COMPILE_OPTIONS "$<$<CUDA_COMPILER_ID:NVIDIA>:--fmad=false>;$<$<CUDA_COMPILER_ID:Clang>:-ffp-contract=off>")
     target_link_libraries(zsplat PRIVATE CUDA::cudart)
 endif()
@@ -88,7 +92,7 @@ option(ZSPLAT_BUILD_EXAMPLES "Build zsplat examples" ON)
 option(ZSPLAT_BUILD_VIEWER "Build the Qt/Vulkan Gaussian viewer" OFF)
 if(TARGET CUDA::nvjpeg AND (ZSPLAT_BUILD_EXAMPLES OR ZSPLAT_BUILD_VIEWER))
     add_library(zsplat_colmap_training STATIC src/training/ColmapTraining.cpp
-                src/training/JpegCUDA.cu)
+                src/training/cuda/JpegCUDA.cu)
     target_include_directories(zsplat_colmap_training
         PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/training"
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -154,6 +158,7 @@ if(BUILD_TESTING)
     add_executable(zsplat_tests
         tests/test_colmap.cpp
         tests/test_gaussian_cloud.cpp
+        tests/test_kernel.cpp
         tests/test_init.cpp
         tests/test_pinhole_camera.cpp
         tests/test_ply.cpp

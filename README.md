@@ -10,10 +10,20 @@ zsplat 是用 C++17 和 ztensor 实现的 3D Gaussian Splatting（3DGS）
 
 | 模块 | 职责 | 测试 |
 | --- | --- | --- |
-| [density](src/density) | 致密化评分、选点、拓扑计划、行存储与显存预算 | [致密化测试](tests/density) |
+| [kernel](src/kernel) | 光栅化、致密化、Adam 和光度损失的设备分派与实现 | [算子测试](tests/test_kernel.cpp) |
+| [density](src/density) | 致密化策略、拓扑计划、行存储与显存预算 | [致密化测试](tests/density) |
 | [training](src/training) | 训练预设与调度、优化循环、损失、断点和 COLMAP 任务 | [训练测试](tests/training/test_training.cpp) |
 | [raster](src/raster) | 投影、分桶排序、合成和反向传播 | [光栅化测试](tests/raster/test_raster.cpp) |
 | [viewer](src/viewer) | Qt 界面、Vulkan 预览、训练任务与 MCP 服务 | [MCP 集成检查](tests/viewer_mcp_check.py) |
+
+算子按 ztensor 的目录约定组织。业务代码调用 `zsplat::kernel`，在
+`src/kernel/<Op>.h` 声明接口，在同名 `.cpp` 按输入设备分派。
+[共享数学函数](src/kernel/common)使用普通 C++ 头文件，包含四元数、采样、Adam 单步更新和球谐基函数。
+主机与设备共用的函数用 `ZSPLAT_HOST_DEVICE` 标注，显式舍入由 [Platform.h](src/kernel/common/Platform.h) 处理。
+[CUDA 实现](src/kernel/cuda)使用 `*CUDA.cu`，线程块配置、CUB 排序和 warp 归约留在该目录的
+`.cuh` 中。新增后端时，在对应子目录（如 `cpu/` 或 `hip/`）实现算子，
+补充分派分支和 CMake 源文件列表。光度损失和视图平滑保留通用张量路径，
+完整渲染和训练目前仍需 CUDA。nvJPEG 解码和查看器互操作由各自目标单独构建。
 
 ## 构建与测试
 
@@ -238,17 +248,17 @@ C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别�
 
 #### 策略实现
 
-[训练预设与调度](src/training/TrainingSchedule.cpp)解析完整计划。[每步控制](src/density/Density.cpp)决定要收集的统计、是否生成结构误差图以及位置扰动的时机。梯度路径直接生成计划，其余路径由 [Map.cpp](src/density/common/Map.cpp) 分派。
+[训练预设与调度](src/training/TrainingSchedule.cpp)解析完整计划。[每步控制](src/density/Density.cpp)决定要收集的统计、是否生成结构误差图以及位置扰动的时机。梯度路径直接生成计划，其余路径由 [MapCUDA.cpp](src/kernel/cuda/MapCUDA.cpp) 分派。
 
 | 模块 | 负责的行为 |
 | --- | --- |
-| [vanilla](src/density/vanilla) | 屏幕梯度统计，Legacy、Top-K 和 Weighted 选点，确定性或 Vanilla 随机分裂 |
-| [mrnf](src/density/mrnf) | 贡献历史、遮挡保护、淘汰、交换与调整前扰动，兼容六列旧策略 |
-| [mcmc](src/density/mcmc) | 多副本重定位、联合校正与调整后持续噪声 |
-| [igs](src/density/igs) | 中位数归一化、分级采样、增长曲线与恢复期保护 |
-| [legacy](src/density/legacy) | Error、Edge、旧版 IGS+ 和单副本 MCMC 的六列图像评分路径 |
+| [vanilla](src/kernel/cuda/VanillaCUDA.cu) | 屏幕梯度统计，Legacy、Top-K 和 Weighted 选点，确定性或 Vanilla 随机分裂 |
+| [mrnf](src/kernel/cuda/MrnfCUDA.cu) | 贡献历史、遮挡保护、淘汰、交换与调整前扰动，兼容六列旧策略 |
+| [mcmc](src/kernel/cuda/McmcCUDA.cu) | 多副本重定位、联合校正与调整后持续噪声 |
+| [igs](src/kernel/cuda/IgsCUDA.cu) | 中位数归一化、分级采样、增长曲线与恢复期保护 |
+| [legacy](src/kernel/cuda/LegacyCUDA.cu) | Error、Edge、旧版 IGS+ 和单副本 MCMC 的六列图像评分路径 |
 
-各模块共享 [采样、统计和行映射](src/density/common)，通过 [DensityPlan](src/density/DensityPlan.h) 交给[存储层](src/density/DensityStorage.cpp)执行。[显存预算](src/density/DensityBudget.cpp)只约束追加量。单独指定策略和恢复旧断点时，仍按保存的预设、策略及版本字段选择路径。
+各模块共享 [采样](src/kernel/common/Sampling.h)、[统计](src/kernel/cuda/StatisticsCUDA.cu)和[行映射](src/kernel/cuda/TopologyCUDA.cu)，通过 [DensityPlan](src/density/DensityPlan.h) 交给[存储层](src/density/DensityStorage.cpp)执行。[显存预算](src/density/DensityBudget.cpp)只约束追加量。单独指定策略和恢复旧断点时，仍按保存的预设、策略及版本字段选择路径。
 
 ### Refine 显存预算
 

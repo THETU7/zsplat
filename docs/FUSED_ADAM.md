@@ -13,7 +13,7 @@ Adam 和行写回占已记录 GPU 活动的 68%–76%。本次参考 LichtFeld-S
 
 - [Trainer::step](../src/training/Training.cpp) 保留原有损失、梯度、绝对步数、
   学习率调度和冻结规则。在更新前完成不依赖新参数的密度统计。
-- [AdamCUDA.cu](../src/training/AdamCUDA.cu) 对每个有梯度且学习率非零的
+- [AdamCUDA.cu](../src/kernel/cuda/AdamCUDA.cu) 对每个有梯度且学习率非零的
   参数组启动一次 kernel。每个线程读取一个梯度、一个参数和两组动量，在寄存器
   中计算并直接写回。保留先平方梯度再加权、先修正学习率再乘一阶动量的顺序。
   关闭该编译单元的乘加收缩以匹配原来分开的 Float32 算子。

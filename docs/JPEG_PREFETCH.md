@@ -24,7 +24,7 @@ ZSPLAT_JPEG_PREFETCH=1 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_
   下一步开始时的已完成迭代数计算下一视角。预取不推进训练状态，不消耗额外
   的随机数序列。每次消费仍由 Trainer 选择视角并检查文件路径和尺寸。
   最后一步不再提交下一张，留出图继续同步读取。
-- [JpegDecoder](../src/training/JpegDecoder.h) 在主机按原顺序查缓存、读文件、
+- [JpegDecoder](../src/training/cuda/JpegDecoder.h) 在主机按原顺序查缓存、读文件、
   校验 JPEG 头和相机尺寸。仅将下一张的 nvJPEG 解码提交到独立非阻塞 CUDA 流，
   与当前步训练重叠。压缩字节由在途任务持有至解码结束，缓存淘汰不会提前释放。
   没有后台读盘线程。任务期间源图像应保持不变。

@@ -5,6 +5,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "Density.h"
+#include "kernel/Density.h"
 #include "training/TrainingInternal.h"
 
 namespace zsplat {
@@ -62,7 +63,6 @@ void Trainer::commit_rows(State& next,
     if (replace) replacement = storage_;
     auto& buffers = replace ? replacement : storage_;
     constexpr int stats = -1, history = -2;
-#ifdef BUILD_CUDA_MODULE
     // In-place Adam leaves sources in the destination storage. A plan can
     // permute rows or read a parent repeatedly. Save one active tensor at
     // a time, reusing the same scratch on the trainer stream. Growth and
@@ -86,7 +86,6 @@ void Trainer::commit_rows(State& next,
         copy.copy_(source);
         return copy;
     };
-#endif
     auto store =
         [&](zt::Tensor& full, zt::Tensor& value, int group, bool moment) {
             if (!full.defined()) return;
@@ -117,19 +116,15 @@ void Trainer::commit_rows(State& next,
                 if (reset)
                     prefix.zero_();
                 else if (gather) {
-#ifdef BUILD_CUDA_MODULE
                     const bool inplace_sh =
                         group == kShRest &&
                         plan->mapping != DensityPlan::Mapping::General;
-                    density_cuda::write_density_rows(
+                    kernel::write_density_rows(
                         *plan,
                         static_cast<size_t>(group),
                         alias && !inplace_sh ? snapshot(value) : value,
                         prefix,
                         moment);
-#else
-                    (void)moment;
-#endif
                 } else
                     prefix.copy_(value);
             }

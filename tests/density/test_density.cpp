@@ -2,6 +2,7 @@
 #include <cmath>
 
 #include "density/Density.h"
+#include "kernel/Density.h"
 #include "TrainingTest.h"
 #include "zsplat/Ply.h"
 
@@ -121,14 +122,13 @@ TEST_F(TrainingTest, ReservedRowsMatchGatherForEveryAdamBuffer) {
                          const zt::Tensor& expected,
                          bool moment) {
             auto dest = zt::empty_like(expected);
-            zsplat::density_cuda::write_density_rows(
-                plan, i, src, dest, moment);
+            zsplat::kernel::write_density_rows(plan, i, src, dest, moment);
             EXPECT_EQ((dest - expected).abs().max().item<float>(), 0);
             if (i == 5) {
                 const auto type = moment ? zt::kBFloat16 : zt::kHalf;
                 auto packed =
                     zt::empty(expected.sizes(), expected.options().dtype(type));
-                zsplat::density_cuda::write_density_rows(
+                zsplat::kernel::write_density_rows(
                     plan, i, src.to(type), packed, moment);
                 EXPECT_EQ(
                     (packed.to(zt::kFloat) - expected.to(type).to(zt::kFloat))

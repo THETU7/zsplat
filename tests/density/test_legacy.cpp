@@ -3,6 +3,7 @@
 #include <fstream>
 
 #include "density/Density.h"
+#include "kernel/Density.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
@@ -15,20 +16,20 @@ TEST_F(TrainingTest, DensityMapsConsumeOnlyUniquePredictions) {
         const auto snapshot = image.clone();
         auto contrast = with_contrast ? image.abs() : zt::Tensor{};
         const auto reference =
-            zsplat::density_cuda::density_maps(image, target, contrast);
+            zsplat::kernel::density_maps(image, target, contrast);
         ASSERT_NE(reference.GetBlob(), image.GetBlob());
         EXPECT_EQ((snapshot - image).abs().max().item<float>(), 0.F);
         auto shared = image.clone();
         const auto plane = shared.narrow(0, 0, 1);
-        auto separate = zsplat::density_cuda::density_maps(
-            std::move(shared), target, contrast);
+        auto separate =
+            zsplat::kernel::density_maps(std::move(shared), target, contrast);
         ASSERT_NE(separate.GetBlob(), plane.GetBlob());
         EXPECT_EQ((plane - snapshot.narrow(0, 0, 1)).abs().max().item<float>(),
                   0.F);
         EXPECT_EQ((separate - reference).abs().max().item<float>(), 0.F);
         const auto* address = image.data_ptr<float>();
-        auto actual = zsplat::density_cuda::density_maps(
-            std::move(image), target, contrast);
+        auto actual =
+            zsplat::kernel::density_maps(std::move(image), target, contrast);
         EXPECT_EQ(actual.data_ptr<float>(), address);
         EXPECT_EQ((actual - reference).abs().max().item<float>(), 0.F);
     }
@@ -41,11 +42,11 @@ TEST_F(TrainingTest, MapScoresAndExchangeProtectNewAndCoveredRows) {
     auto zeros = zt::zeros({3}, opt);
     auto logits = zt::zeros({3, 1}, opt);
     auto flat = zt::zeros({3, 2, 2}, opt);
-    auto maps = zsplat::density_cuda::density_maps(flat, flat);
+    auto maps = zsplat::kernel::density_maps(flat, flat);
     EXPECT_EQ(maps.abs().max().item<float>(), 0);
     auto target = flat.clone();
     target.slice(2, 1, 2).fill_(1);
-    auto response = zsplat::density_cuda::density_maps(flat, target).cpu();
+    auto response = zsplat::kernel::density_maps(flat, target).cpu();
     EXPECT_EQ(response.data_ptr<float>()[1], 1);
     EXPECT_EQ(response.data_ptr<float>()[5], .5F);
     // Equal-depth sources. Only row 0 carries error, row 1 is a large
@@ -59,7 +60,7 @@ TEST_F(TrainingTest, MapScoresAndExchangeProtectNewAndCoveredRows) {
     zsplat::TrainingStep step{};
     auto run = [&] {
         step = {};
-        return zsplat::density_cuda::refine(
+        return zsplat::kernel::refine(
             config,
             zt::from_blob(values.data(), {3, 6}).to(device),
             logits,
@@ -125,12 +126,12 @@ TEST_F(TrainingTest, PersistentResidualSelectsOnlyItsOwnSide) {
     auto target = image.clone();
     // Change only the far left of the image, outside the right splat.
     target.slice(2, 15, 19).fill_(1);
-    auto maps = zsplat::density_cuda::density_maps(image, target);
+    auto maps = zsplat::kernel::density_maps(image, target);
     zsplat::RenderGradients grads;
     zsplat::raster_backward(ctx, zt::zeros_like(image), grads, true, maps);
     auto window = zt::zeros({3, 6}, image.options());
     for (int i = 0; i < 3; ++i)
-        window = zsplat::density_cuda::accumulate(
+        window = zsplat::kernel::accumulate(
             window, grads.density_stats, grads.density_scores);
     auto stats = window.cpu();
     EXPECT_GT(stats.data_ptr<float>()[0], 0);
@@ -141,13 +142,13 @@ TEST_F(TrainingTest, PersistentResidualSelectsOnlyItsOwnSide) {
     options.max_gaussians = 3;
     options.density_policy = zsplat::DensityPolicy::Error;
     zsplat::TrainingStep step{};
-    auto plan = zsplat::density_cuda::refine(options,
-                                             window,
-                                             cloud.opacity_logits(),
-                                             cloud.log_scales(),
-                                             cloud.rotations(),
-                                             ctx.radii.to(zt::kFloat),
-                                             step);
+    auto plan = zsplat::kernel::refine(options,
+                                       window,
+                                       cloud.opacity_logits(),
+                                       cloud.log_scales(),
+                                       cloud.rotations(),
+                                       ctx.radii.to(zt::kFloat),
+                                       step);
     ASSERT_EQ(step.refilled, 1);
     EXPECT_EQ(plan.index.cpu().data_ptr<int64_t>()[2], 0);
 }

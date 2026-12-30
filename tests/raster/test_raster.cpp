@@ -7,8 +7,8 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "kernel/Photometric.h"
 #include "raster/RasterInternal.h"
-#include "training/TrainingLoss.h"
 #include "zsplat/GaussianCloud.h"
 #include "zsplat/PinholeCamera.h"
 #include "zsplat/Raster.h"
@@ -1134,11 +1134,11 @@ TEST(RasterBackward, ReuseSortAndLossStorageForVisibleRows) {
         EXPECT_EQ(rows.data_ptr<int>()[i], i % 2 ? i / 2 : -1);
     const auto target = zt::ones_like(image);
     auto expected = zsplat::photometric_loss(image, target, .2F, reference);
-    auto loss = zsplat::detail::training_photometric(
+    auto loss = zsplat::kernel::training_photometric(
         image, target, .2F, gradient, nullptr, work.scratch);
     EXPECT_EQ(loss.item<float>(), expected.item<float>());
     EXPECT_EQ((reference - gradient).abs().max().item<float>(), 0);
-    EXPECT_ANY_THROW(zsplat::detail::training_photometric(
+    EXPECT_ANY_THROW(zsplat::kernel::training_photometric(
         image, target, .2F, gradient, nullptr, work.scratch.narrow(0, 0, 10)));
     auto maps = zt::ones({2, 9, 13}, image.options());
     zsplat::RenderGradients full, packed;

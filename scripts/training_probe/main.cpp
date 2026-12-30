@@ -8,12 +8,12 @@
 
 #include "ztensor/zt/cuda/Guard.h"
 
+#include "kernel/Photometric.h"
 #include "Trace.h"
 #include "training/ColmapTraining.h"
-#include "training/JpegDecoder.h"
+#include "training/cuda/JpegDecoder.h"
 #include "training/TrainingEvaluation.h"
 #include "training/TrainingInternal.h"
-#include "training/TrainingLoss.h"
 #include "zsplat/Colmap.h"
 
 namespace {
@@ -105,8 +105,8 @@ void run(const fs::path& scene,
             image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
             probe::begin(step, "eval_score");
             auto target = decode();
-            result.loss = detail::evaluation_dssim(image, target).item<float>();
-            detail::evaluation_mse(image, target);
+            result.loss = kernel::evaluation_dssim(image, target).item<float>();
+            kernel::evaluation_mse(image, target);
         } else {
             probe::begin(step, "decode");
             auto target = decode();

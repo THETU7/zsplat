@@ -4,7 +4,7 @@
 #include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
-#include "raster/WarpGradients.cuh"
+#include "kernel/cuda/WarpGradients.cuh"
 
 #include <gtest/gtest.h>
 
@@ -58,7 +58,7 @@ __global__ void compare_reductions(float* expected, float* actual) {
     for (int c = 0; c < 9; ++c) original[c] = values[c];
     auto scores = actual + 9 * warps;
     auto stats = actual + 11 * warps;
-    zsplat::raster_cuda::accumulate_warp_gradients<true>(
+    zsplat::kernel::cuda::accumulate_warp_gradients<true>(
         lane,
         values,
         {lane, actual, actual + 3 * warps, actual + 5 * warps, scores, stats},
@@ -68,7 +68,7 @@ __global__ void compare_reductions(float* expected, float* actual) {
         edge,
         stats);
     auto* row = actual + 16 * warps + 9 * warp;
-    zsplat::raster_cuda::accumulate_warp_gradients(
+    zsplat::kernel::cuda::accumulate_warp_gradients(
         lane, original, {lane, row, row + 3, row + 5}, 0);
 }
 

@@ -110,7 +110,7 @@ correlationId 关联 kernel、显存复制和清零，取预热后 100 步活动
 
 ## 为什么逆序合成昂贵
 
-[composite_backward](../src/raster/RasterCUDA.cu#L860) 已使用 16×16 tile、
+[composite_backward](../src/kernel/cuda/RasterCUDA.cu#L916) 已使用 16×16 tile、
 8×8 线程块和 8×4 像素 warp。每个子块读取同一 tile 的高斯列表，按像素
 最后一次贡献的位置截断。warp 内先取最大位置，再对每个候选重新计算
 高斯权重和透明度，然后用 `__any_sync` 排除整组无贡献的情况。只要一个像素
@@ -183,11 +183,11 @@ correlationId 关联 kernel、显存复制和清零，取预热后 100 步活动
 回放，单独测端到端吞吐。随后独立测试贡献掩码，再看二者叠加收益。
 
 3. **减少为反向保留的冗余数据。**
-   [render](../src/raster/Raster.cpp#L139) 每步快照中心、对数尺度、旋转和
+   [render](../src/raster/Raster.cpp#L130) 每步快照中心、对数尺度、旋转和
    已激活高阶 SH。三阶、100 万高斯时共 220 MB，其中高阶 SH 占 180 MB。
    这笔复制记在前向。可为 Trainer 增加只借用到反向结束的内部路径，
    公共 RenderContext 仍保留快照，部分激活 SH 仍要正确处理行跨度和连续性。
-   [参数反传](../src/raster/RasterCUDA.cu#L1181) 对不可见行提前返回，因此
+   [参数反传](../src/kernel/cuda/RasterCUDA.cu#L1281) 对不可见行提前返回，因此
    不能直接把梯度的 zeros 改成 empty。可评估让该内核覆盖所有输出行，
    对不可见行显式写零，屏幕空间原子累加目标仍须清零。避免直接跳过不可见行
    的 Adam 更新，零梯度下已有动量仍会衰减并更新参数。

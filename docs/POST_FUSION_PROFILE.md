@@ -74,7 +74,7 @@ nvJPEG 可见的拷贝和格式转换来推算预取收益。
 
 ### 为什么 Adam 成为主要开销
 
-[Training.cpp](../src/training/Training.cpp#L285) 将一阶矩、二阶矩和参数
+[Training.cpp](../src/training/Training.cpp#L449) 将一阶矩、二阶矩和参数
 更新展开为多个张量操作。100 万高斯、三阶球谐时每步记录到 120 个 Adam
 阶段的 GPU 活动。与 4,500 万个非 DC 球谐参数相符的 87,891 个线程块的
 逐元素启动（每块 512 个元素）合计约 22.27 / 20.75 ms，占 Adam 时间约八成。

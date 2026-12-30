@@ -1,7 +1,7 @@
 #include <random>
 
+#include "kernel/Photometric.h"
 #include "raster/RasterInternal.h"
-#include "training/TrainingLoss.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
@@ -17,12 +17,12 @@ void check_loss(const zt::Tensor& x,
     zt::Tensor grad;
     zt::Tensor reference_map;
     zt::Tensor map;
-    auto expected = zsplat::detail::photometric_tensor(
+    auto expected = zsplat::kernel::photometric_tensor(
         x, y, weight, reference, with_contrast ? &reference_map : nullptr);
     auto actual = zsplat::photometric_loss(
         x, y, weight, grad, with_contrast ? &map : nullptr);
     if (weight == 1.F)
-        EXPECT_EQ(zsplat::detail::evaluation_dssim(x, y).item<float>(),
+        EXPECT_EQ(zsplat::kernel::evaluation_dssim(x, y).item<float>(),
                   actual.item<float>());
     EXPECT_TRUE(actual.sizes() == expected.sizes());
     EXPECT_TRUE(actual.device() == x.device());
@@ -46,7 +46,7 @@ TEST_F(TrainingTest, HoldoutMseMatchesTargetOnlyEdgeMask) {
             target = target.slice(2, 0, w);
             auto image = zt::full({3, h, w}, .25F, opt);
             image[1][0][0].fill_(1.F);
-            const auto errors = zsplat::detail::evaluation_mse(image, target);
+            const auto errors = zsplat::kernel::evaluation_mse(image, target);
             const auto diff = image - target;
             const auto squared = diff * diff;
             auto mask = zt::zeros({h, w}, opt);
@@ -67,17 +67,17 @@ TEST_F(TrainingTest, HoldoutMseMatchesTargetOnlyEdgeMask) {
                 ((squared * mask).sum() / (3.F * mask.sum().maximum(1.F)))
                     .item<float>(),
                 1e-6F);
-            const auto exact = zsplat::detail::evaluation_mse(target, target);
+            const auto exact = zsplat::kernel::evaluation_mse(target, target);
             EXPECT_EQ(exact[0], 0.F);
             EXPECT_EQ(exact[1], 0.F);
         }
     }
     auto flat = zt::zeros({3, 1, 2}, opt);
     flat.slice(2, 1, 2).fill_(.1F);
-    EXPECT_EQ(zsplat::detail::evaluation_mse(zt::ones_like(flat), flat)[1],
+    EXPECT_EQ(zsplat::kernel::evaluation_mse(zt::ones_like(flat), flat)[1],
               0.F);
-    EXPECT_ANY_THROW(zsplat::detail::evaluation_mse(flat, flat[0]));
-    EXPECT_ANY_THROW(zsplat::detail::evaluation_mse(flat, flat.cpu()));
+    EXPECT_ANY_THROW(zsplat::kernel::evaluation_mse(flat, flat[0]));
+    EXPECT_ANY_THROW(zsplat::kernel::evaluation_mse(flat, flat.cpu()));
 }
 
 TEST_F(TrainingTest, FusedPhotometricMatchesTensorPath) {
@@ -136,7 +136,7 @@ TEST_F(TrainingTest, PhotometricStripsMatchFullWorkspaceExactly) {
         auto x = .5F + .5F * sequence.sin();
         auto y = .5F + .5F * sequence.cos();
         zt::Tensor expected_grad, expected_map, grad, map;
-        auto expected = zsplat::detail::training_photometric(
+        auto expected = zsplat::kernel::training_photometric(
             x,
             y,
             .2F,
@@ -145,14 +145,14 @@ TEST_F(TrainingTest, PhotometricStripsMatchFullWorkspaceExactly) {
             zt::empty({3 * x.numel()}, x.options()));
         auto dirty = zt::full({required + 2}, 37.F, x.options());
         auto scratch = dirty.narrow(0, 1, required);
-        auto actual = zsplat::detail::training_photometric(
+        auto actual = zsplat::kernel::training_photometric(
             x, y, .2F, grad, &map, scratch);
         EXPECT_EQ(actual.item<float>(), expected.item<float>());
         EXPECT_EQ((grad - expected_grad).abs().max().item<float>(), 0.F);
         EXPECT_EQ((map - expected_map).abs().max().item<float>(), 0.F);
         EXPECT_EQ(dirty[0].item<float>(), 37.F);
         EXPECT_EQ(dirty[required + 1].item<float>(), 37.F);
-        EXPECT_ANY_THROW(zsplat::detail::training_photometric(
+        EXPECT_ANY_THROW(zsplat::kernel::training_photometric(
             x, y, .2F, grad, nullptr, scratch.narrow(0, 0, required - 1)));
     }
 }
@@ -169,7 +169,7 @@ TEST_F(TrainingTest, FusedPhotometricMeanIncludesEveryTile) {
     x[2][8][8].fill_(.2F);
     y[2][8][8].fill_(.3F);
     zt::Tensor grad;
-    auto expected = zsplat::detail::photometric_tensor(
+    auto expected = zsplat::kernel::photometric_tensor(
         x.to(cuda), y.to(cuda), .2F, grad, nullptr);
     auto a = x.repeat({1, 48, 80}).to(cuda);
     auto b = y.repeat({1, 48, 80}).to(cuda);

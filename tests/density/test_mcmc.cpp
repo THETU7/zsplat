@@ -3,6 +3,7 @@
 #include <fstream>
 
 #include "density/Density.h"
+#include "kernel/Density.h"
 #include "training/ColmapTraining.h"
 #include "TrainingTest.h"
 
@@ -50,20 +51,20 @@ TEST_F(TrainingTest, McmcJointCopiesMatchCpuAndResetBothMoments) {
     auto stats = zt::ones({3, 5}, opt);
     auto scores = zt::zeros({3, 2}, opt);
     scores[0].fill_(2);
-    window = zsplat::density_cuda::accumulate(window, stats, scores);
+    window = zsplat::kernel::accumulate(window, stats, scores);
     scores[0].fill_(1);
-    window = zsplat::density_cuda::accumulate(window, stats, scores);
+    window = zsplat::kernel::accumulate(window, stats, scores);
     EXPECT_EQ(window[0][0].item<float>(), 2);
     zsplat::TrainingStep step{};
     auto run = [&] {
         step = {};
-        return zsplat::density_cuda::refine(o,
-                                            window,
-                                            logits,
-                                            cloud.log_scales(),
-                                            cloud.rotations(),
-                                            zt::zeros({3}, opt),
-                                            step);
+        return zsplat::kernel::refine(o,
+                                      window,
+                                      logits,
+                                      cloud.log_scales(),
+                                      cloud.rotations(),
+                                      zt::zeros({3}, opt),
+                                      step);
     };
     auto plan = run();
     EXPECT_EQ(step.candidates, 1);
@@ -132,7 +133,7 @@ TEST_F(TrainingTest, McmcNoiseRotatesWithCovarianceAndTracksRate) {
     auto scales = zt::full({128, 3}, -5.F, opt);
     scales.slice(1, 0, 1).fill_(-2.F);
     auto draw = [&](float lr) {
-        return zsplat::density_cuda::mcmc_noise(
+        return zsplat::kernel::mcmc_noise(
             means, zt::full({128, 1}, -6.F, opt), scales, rotations, lr, 123);
     };
     auto x = draw(.0001F);

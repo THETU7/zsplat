@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "density/Density.h"
+#include "kernel/Density.h"
 #include "training/TrainingEvaluation.h"
 #include "training/TrainingInternal.h"
 #include "TrainingTest.h"
@@ -108,9 +109,8 @@ TEST_F(TrainingTest, InPlaceSHRefillAndOrderedCompactionMatchSnapshot) {
             auto src = storage.slice(0, 0, before);
             auto dst = storage.slice(0, 0, n);
             auto expected = zt::empty_like(dst);
-            zsplat::density_cuda::write_density_rows(
-                plan, 5, src, expected, moment);
-            zsplat::density_cuda::write_density_rows(plan, 5, src, dst, moment);
+            zsplat::kernel::write_density_rows(plan, 5, src, expected, moment);
+            zsplat::kernel::write_density_rows(plan, 5, src, dst, moment);
             const auto a = dst.cpu(), b = expected.cpu();
             const auto* first = static_cast<const unsigned char*>(a.data_ptr());
             EXPECT_TRUE(
@@ -146,7 +146,7 @@ TEST_F(TrainingTest, MrnfViewScoresAndNoise) {
     scores[0][0].fill_(32);
     auto w = zt::zeros({2, 11}, opt);
     auto fold = [&] {
-        w = zsplat::density_cuda::accumulate(
+        w = zsplat::kernel::accumulate(
             w, stats, scores, zt::ones({2}, opt.dtype(zt::kInt)), .1F);
     };
     fold();
@@ -173,14 +173,14 @@ TEST_F(TrainingTest, MrnfViewScoresAndNoise) {
         zsplat::RenderGradients g;
         g.density_stats = zt::zeros_like(stats);
         g.density_scores = scores;
-        zsplat::density_cuda::update_mrnf(history,
-                                          maximum,
-                                          params,
-                                          g,
-                                          zt::zeros({2}, opt.dtype(zt::kInt)),
-                                          .1F,
-                                          .001F,
-                                          42);
+        zsplat::kernel::update_mrnf(history,
+                                    maximum,
+                                    params,
+                                    g,
+                                    zt::zeros({2}, opt.dtype(zt::kInt)),
+                                    .1F,
+                                    .001F,
+                                    42);
         return params[zsplat::kMeans];
     };
     auto a = noise();
@@ -214,12 +214,12 @@ TEST_F(TrainingTest, MrnfFusedWindowAndNoisePreserveSourceRowKeys) {
     auto radius = zt::full({n}, 7, opt.dtype(zt::kInt));
     auto max_radius = zt::zeros({n}, opt);
     max_radius[0].fill_(12.F);
-    auto expected = zsplat::density_cuda::accumulate(
+    auto expected = zsplat::kernel::accumulate(
         initial, g.density_stats, g.density_scores, radius, .25F);
     auto run = [&](float lr, uint64_t seed) {
         auto window = initial.clone();
         means.zero_();
-        zsplat::density_cuda::update_mrnf(
+        zsplat::kernel::update_mrnf(
             window, max_radius, p, g, radius, .25F, lr, seed);
         EXPECT_EQ((window - expected).abs().max().item<float>(), 0);
         EXPECT_EQ(max_radius[0].item<float>(), 12);
@@ -325,7 +325,7 @@ TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {
         o.max_gaussians = cap;
         step = {};
         step.iteration = iter;
-        return zsplat::density_cuda::refine(
+        return zsplat::kernel::refine(
             o,
             zt::from_blob(data.data(), {n, 11}).to(device),
             l,

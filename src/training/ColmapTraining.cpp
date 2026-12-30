@@ -13,10 +13,10 @@
 #include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
-#include "JpegDecoder.h"
+#include "cuda/JpegDecoder.h"
+#include "kernel/Photometric.h"
 #include "TrainingEvaluation.h"
 #include "TrainingInternal.h"
-#include "TrainingLoss.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Init.h"
 #include "zsplat/Ply.h"
@@ -37,7 +37,7 @@ GaussianCloud upload(const GaussianCloud& cloud, const zt::Device& device) {
 HoldoutResult score(const zt::Tensor& image,
                     const zt::Tensor& target,
                     int64_t id) {
-    const auto [mse, edge_mse] = detail::evaluation_mse(image, target);
+    const auto [mse, edge_mse] = kernel::evaluation_mse(image, target);
     const float psnr = -10.F * std::log10(mse);
     return {id, psnr, edge_mse, {}};
 }
@@ -132,7 +132,7 @@ struct Benchmark {
                                        v.camera.intrinsics());
             float ssim =
                 1.F -
-                2.F * detail::evaluation_dssim(image, target).item<float>();
+                2.F * kernel::evaluation_dssim(image, target).item<float>();
             auto scores = score(image, target, v.id);
             metrics << step << ',' << v.id << ',' << scores.psnr << ',' << ssim
                     << ',' << scores.edge_mse << '\n';

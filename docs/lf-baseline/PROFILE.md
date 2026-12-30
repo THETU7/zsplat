@@ -28,9 +28,9 @@
 
 ### 1. 同输入验证反向合成
 
-[zsplat 合成](../../src/raster/RasterCUDA.cu#L1037)已用[warp 归约](../../src/raster/WarpGradients.cuh)合并 9 个参数梯度，但每个有效像素与高斯的交点仍向同一高斯写 **6 次 atomicAdd 和 1 次 atomicMax**。两项为误差图和边缘图得分，五项为绝对梯度 x/y、计数、权重和、最大权重。一个 warp 内同一轮的 id 相同，像素重叠越多，竞争越重。
+[zsplat 合成](../../src/kernel/cuda/RasterCUDA.cu#L916)已用[warp 归约](../../src/kernel/cuda/WarpGradients.cuh)合并 9 个参数梯度，但每个有效像素与高斯的交点仍向同一高斯写 **6 次 atomicAdd 和 1 次 atomicMax**。两项为误差图和边缘图得分，五项为绝对梯度 x/y、计数、权重和、最大权重。一个 warp 内同一轮的 id 相同，像素重叠越多，竞争越重。
 
-[MRNF fold](../../src/density/mrnf/MrnfCUDA.cu#L125)只读取两个得分和后两项统计。使用 maps 时不执行[普通梯度累计](../../src/training/Training.cpp#L309)，默认熵正则为零。LF 实际调用的是 [FastGS 64 线程内核](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L3495-L3566)，把 MRNF 权重和得分纳入分层归约，最大值用 warp max。两者已有覆盖掩码，重复实现掩码不能解决这里的逐像素写入。
+[MRNF fold](../../src/kernel/cuda/MrnfCUDA.cu#L145)只读取两个得分和后两项统计。使用 maps 时不执行[普通梯度累计](../../src/training/Training.cpp#L389)，默认熵正则为零。LF 实际调用的是 [FastGS 64 线程内核](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L3495-L3566)，把 MRNF 权重和得分纳入分层归约，最大值用 warp max。两者已有覆盖掩码，重复实现掩码不能解决这里的逐像素写入。
 
 在独立构建中，对每个 zsplat 输入顺次重放四种内核，逐步轮换次序。用同流 CUDA Event 夹住单次 launch，清零输出和最终供训练使用的原版调用不计时。每个场景 100 次，详见[逐次回放](replay.csv)。序号按反向调用计数。
 
@@ -41,7 +41,7 @@
 | 四项按 warp 归约，单 lane 写回 | 2.093 | 0.671 | 原型 |
 | 全关密度统计 | 1.067 | 0.394 | 只估算余量，无法正常增密 |
 
-原型对三个和、一个最大值分别做 16、8、4、2、1 距离的 shuffle，非贡献像素填零。每个 warp 每次重放最多四次统计原子写。原型仍按原尺寸分配统计缓冲，不预期明显降低显存。两场景各 100/100 次快于原版。正式实现应由 [Trainer::step](../../src/training/Training.cpp#L252) 显式传递统计需求。若熵正则要读计数、其他策略需要完整统计、公共调用要求五列输出或没有覆盖掩码，保留现有路径。保持逐像素反向顺序，测试部分覆盖、空 tile、边界、极低透明度、峰值和不同规模下的数值误差。
+原型对三个和、一个最大值分别做 16、8、4、2、1 距离的 shuffle，非贡献像素填零。每个 warp 每次重放最多四次统计原子写。原型仍按原尺寸分配统计缓冲，不预期明显降低显存。两场景各 100/100 次快于原版。正式实现应由 [Trainer::step](../../src/training/Training.cpp#L173) 显式传递统计需求。若熵正则要读计数、其他策略需要完整统计、公共调用要求五列输出或没有覆盖掩码，保留现有路径。保持逐像素反向顺序，测试部分覆盖、空 tile、边界、极低透明度、峰值和不同规模下的数值误差。
 
 ### 从头训练 3000 步验证
 
@@ -69,16 +69,16 @@
 | 第 2599 步结束时，默认池使用 / 保留 | 493.25 / 800 | 368 / 608 |
 
 - [预算代码](../../src/density/DensityBudget.cpp#L19)给出每行 764 B。三阶 59 个 FP32 参数及两份动量共 708 B，加上 3 个统计量和 11 个窗口量。第 2500 步 garden 活跃 412694 行、容量 423477，room 活跃 328670 行、容量 343706。仅容量乘行宽就约 308.5 / 250.4 MiB。满 50 万时约 364.3 MiB。
-- [增密步](../../src/training/Training.cpp#L244)为防止 gather 覆盖仍会被读取的旧行，强制 stage。2445 步更新前 383483 / 305112 行乘 708 B 对应 258.9 / 206.0 MiB，与观察量级一致。[commit_rows](../../src/density/DensityStorage.cpp#L51)还要处理预留容量、快照和同源多次复制。优先让更新后不影响选点的 SH 分组延迟到 plan 已知时分块写入，保留快照分离、旧行多次读取和新增行清零语义。不要把整套暂存直接改成原地覆盖。
+- [增密步](../../src/training/Training.cpp#L197)为防止 gather 覆盖仍会被读取的旧行，强制 stage。2445 步更新前 383483 / 305112 行乘 708 B 对应 258.9 / 206.0 MiB，与观察量级一致。[commit_rows](../../src/density/DensityStorage.cpp#L51)还要处理预留容量、快照和同源多次复制。优先让更新后不影响选点的 SH 分组延迟到 plan 已知时分块写入，保留快照分离、旧行多次读取和新增行清零语义。不要把整套暂存直接改成原地覆盖。
 - [ztensor 池](../../third_party/ztensor/src/core/cuda/CudaMemoryPool.cpp#L349)在窗口外同步并调用一次 trim_cached_memory，存活请求不变，实际保留量只下降 96 / 160 MiB，garden 28 步后已回升 64 MiB。保留量与存活量之差不能当作全部可释放空间。建议按增密代际复用 workspace，记录分配大小及生命周期，再评估分桶或稀有大块缓存预算。
 
 ## 其余优化的依据与风险
 
-**高阶 SH 与 Adam**。zsplat [fused_sh](../../src/raster/RasterCUDA.cu#L1342) 已融合求导和更新，但不可见行也读写 45 个 FP32 系数、两组 FP32 动量。按每项一次读写，光这部分每行就有 1080 B 逻辑流量。LF 的 [Adam 布局](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/optimizer/adam_optimizer.cpp#L710-L739) 对 SH 两个动量合计用 2 B/单元，其他组用 4 B/单元。Nsight 捕获的 [SH 内核](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L1490-L1510) 为 16 基、UPDATE_SHN 和 VALUE_Q16 均开启，用活跃块索引和共享查找表。只算 45 个高阶系数，把值从 4 B 降为 2 B、动量从合计 8 B 降为 2 B，50 万行的理想差额为 171.7 MiB，未扣除对齐、量化边界与元数据。分开做存储精度和稀疏更新实验。不能直接跳过不可见行，须验证延迟动量及参数演进、再可见时误差、增密前状态、断点恢复和 PLY 导出。
+**高阶 SH 与 Adam**。zsplat [fused_sh](../../src/kernel/cuda/RasterCUDA.cu#L1460) 已融合求导和更新，但不可见行也读写 45 个 FP32 系数、两组 FP32 动量。按每项一次读写，光这部分每行就有 1080 B 逻辑流量。LF 的 [Adam 布局](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/optimizer/adam_optimizer.cpp#L710-L739) 对 SH 两个动量合计用 2 B/单元，其他组用 4 B/单元。Nsight 捕获的 [SH 内核](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L1490-L1510) 为 16 基、UPDATE_SHN 和 VALUE_Q16 均开启，用活跃块索引和共享查找表。只算 45 个高阶系数，把值从 4 B 降为 2 B、动量从合计 8 B 降为 2 B，50 万行的理想差额为 171.7 MiB，未扣除对齐、量化边界与元数据。分开做存储精度和稀疏更新实验。不能直接跳过不可见行，须验证延迟动量及参数演进、再可见时误差、增密前状态、断点恢复和 PLY 导出。
 
-**噪声及统计窗口**。[diffuse](../../src/density/mrnf/MrnfCUDA.cu#L106) 用[双精度随机采样](../../src/density/common/Sampling.cuh#L28)，三轴独立调用，包含 exp、log 和 cos。LF [几何更新](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L1337-L1394)先筛掉高不透明度行，单精度成对生成正态数，限幅规则也不同。先测保持随机序列的提前过滤和减少均值复制，再单独评估改变随机数实现。fold_mrnf 每行复制 11 个数再修改，尝试无快照时原地更新。验证更新顺序、种子复现、扰动分布和留出质量。
+**噪声及统计窗口**。[diffuse](../../src/kernel/cuda/MrnfCUDA.cu#L169) 用[双精度随机采样](../../src/kernel/common/Sampling.h#L20)，三轴独立调用，包含 exp、log 和 cos。LF [几何更新](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/kernels_backward.cuh#L1337-L1394)先筛掉高不透明度行，单精度成对生成正态数，限幅规则也不同。先测保持随机序列的提前过滤和减少均值复制，再单独评估改变随机数实现。fold_mrnf 每行复制 11 个数再修改，尝试无快照时原地更新。验证更新顺序、种子复现、扰动分布和留出质量。
 
-**同步**。garden 的 cudaMemcpyAsync 主机累计时间看似每步 22.87 ms，其中前向约 21.61 ms。[分箱计数读回](../../src/raster/RasterCUDA.cu#L1622)与[损失读回](../../src/training/Training.cpp#L204)会等待排队任务。每步 16 B 和 4 B 两次 D2H 设备复制合计仅约 0.0014 ms，GPU 活动并集与窗口跨度接近。不能把 CPU 等待与 GPU 时间相加。延迟读回需要维持非有限损失阻止参数更新的语义。
+**同步**。garden 的 cudaMemcpyAsync 主机累计时间看似每步 22.87 ms，其中前向约 21.61 ms。[分箱计数读回](../../src/kernel/cuda/RasterCUDA.cu#L1787)与[损失读回](../../src/training/Training.cpp#L280)会等待排队任务。每步 16 B 和 4 B 两次 D2H 设备复制合计仅约 0.0014 ms，GPU 活动并集与窗口跨度接近。不能把 CPU 等待与 GPU 时间相加。延迟读回需要维持非有限损失阻止参数更新的语义。
 
 ## 复核方法
 

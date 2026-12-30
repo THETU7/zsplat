@@ -1,7 +1,7 @@
 # 光栅化反向的分摊式 warp 归约
 
 本次将[上次分析](POST_ADAM_PROFILE.md)中的分摊归约接入
-[逆序合成](../src/raster/RasterCUDA.cu)。参考 LichtFeld-Studio FastGS
+[逆序合成](../src/kernel/cuda/RasterCUDA.cu)。参考 LichtFeld-Studio FastGS
 [多通道归约](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/training/rasterization/fastgs/rasterization/include/warp_gradient_reduce.cuh)
 的分工思路，按 zsplat 现有九个分量和求和顺序独立实现。
 沿用 `warp_reduce_gradients`，不改变公开接口、断点格式或默认配置。
@@ -11,7 +11,7 @@
 
 ## 实现与边界
 
-[WarpGradients.cuh](../src/raster/WarpGradients.cuh) 的输入为一个完整 warp
+[WarpGradients.cuh](../src/kernel/cuda/WarpGradients.cuh) 的输入为一个完整 warp
 对同一高斯的梯度。未命中、已截止和图像边界外的线程仍提供零。整组无贡献
 时仍由外层跳过。组内 32 个线程必须一起执行所有 shuffle。
 

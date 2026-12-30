@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "density/Density.h"
+#include "kernel/Density.h"
 #include "TrainingTest.h"
 
 namespace zsplat_test {
@@ -14,14 +15,14 @@ TEST_F(TrainingTest, VanillaSplitUsesSeededLocalSamples) {
     auto sample = [&](uint64_t seed) {
         o.seed = seed;
         zsplat::TrainingStep result{};
-        return zsplat::density_cuda::plan_density(o,
-                                                  ones,
-                                                  cloud.log_scales(),
-                                                  cloud.rotations(),
-                                                  ones,
-                                                  ones,
-                                                  ones,
-                                                  result)
+        return zsplat::kernel::plan_density(o,
+                                            ones,
+                                            cloud.log_scales(),
+                                            cloud.rotations(),
+                                            ones,
+                                            ones,
+                                            ones,
+                                            result)
             .offsets;
     };
     auto first = sample(123);
@@ -46,7 +47,7 @@ TEST_F(TrainingTest, DensitySelectionMatchesCpuReference) {
         config.density_policy = policy;
         config.max_gaussians = budget;
         zsplat::TrainingStep step{};
-        auto plan = zsplat::density_cuda::plan_density(
+        auto plan = zsplat::kernel::plan_density(
             config,
             ones,
             cloud.log_scales(),

@@ -7,18 +7,19 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "Event.h"
+#include "kernel/common/AdamStep.h"
+#include "kernel/cuda/CompactSH.cuh"
 #include "raster/RasterInternal.h"
-#include "training/CompactSH.cuh"
 
 namespace {
-using zsplat::cuda_detail::CompactBuffers;
-using zsplat::cuda_detail::sh_noise;
+using zsplat::kernel::cuda::CompactBuffers;
+using zsplat::kernel::cuda::sh_noise;
 constexpr int kCount = 500000 * 45;
 constexpr int kBlocks = (kCount + 255) / 256;
 constexpr int kStep = 4000;
 constexpr int kHistory = zsplat::kReplayInterval;
 struct History {
-    zsplat::cuda_detail::AdamStep steps[kHistory];
+    zsplat::kernel::common::AdamStep steps[kHistory];
 };
 
 __global__ void initialize(CompactBuffers data) {
@@ -49,7 +50,7 @@ __global__ void measure(CompactBuffers in,
         for (int age = count - 1; age >= 0; --age) {
             float v = CompactBuffers::variance(b);
             float m = CompactBuffers::momentum(a, v);
-            const float next = zsplat::cuda_detail::adam_update(
+            const float next = zsplat::kernel::common::adam_update(
                 __half2float(value), m, v, 0.F, history.steps[age]);
             const auto noise = sh_noise(i, kStep - age);
             value = Mode == Stage::Adam
@@ -74,14 +75,14 @@ void run() {
     auto m = zt::empty({kCount}, options.dtype(zt::kByte));
     auto v = zt::empty_like(m);
     auto q = zt::empty_like(p), a = zt::empty_like(m), b = zt::empty_like(v);
-    const auto in = zsplat::cuda_detail::compact_buffers(p, m, v);
-    const auto out = zsplat::cuda_detail::compact_buffers(q, a, b);
+    const auto in = zsplat::kernel::cuda::compact_buffers(p, m, v);
+    const auto out = zsplat::kernel::cuda::compact_buffers(q, a, b);
     initialize<<<kBlocks, 256, 0, stream>>>(in);
     ZT_CUDA_GET_LAST_ERROR("initialize Adam probe");
     History history{};
     for (int age = 0; age < kHistory; ++age)
         history.steps[age] =
-            zsplat::cuda_detail::adam_step(.00025F, kStep - age);
+            zsplat::kernel::common::adam_step(.00025F, kStep - age);
 
     const char* names[] = {"copy", "adam", "round", "pack", "replay"};
     const auto kernels = {measure<Stage::Copy>,

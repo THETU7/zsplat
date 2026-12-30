@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "PackModel.h"
+#include "cuda/PackModel.h"
 
 namespace zsplat::viewer {
 namespace {

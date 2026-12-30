@@ -9,8 +9,8 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "Event.h"
+#include "kernel/Photometric.h"
 #include "raster/RasterInternal.h"
-#include "training/TrainingLoss.h"
 
 namespace {
 struct Result {
@@ -31,7 +31,7 @@ void measure(int w, int h, int calls) {
     for (bool contrast : {false, true}) {
         auto run = [&](const zt::Tensor& workspace) {
             Result r;
-            r.loss = zsplat::detail::training_photometric(
+            r.loss = zsplat::kernel::training_photometric(
                 x, y, .2F, r.grad, contrast ? &r.map : nullptr, workspace);
             return r;
         };

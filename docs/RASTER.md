@@ -5,7 +5,7 @@
 
 [Raster.h](../include/zsplat/Raster.h) 定义 `render`、`raster_backward` 和
 `RenderContext` 的张量契约。[Raster.cpp](../src/raster/Raster.cpp) 检查输入并分配张量，
-[RasterCUDA.cu](../src/raster/RasterCUDA.cu) 执行设备端计算。内核使用调用方当前的
+[RasterCUDA.cu](../src/kernel/cuda/RasterCUDA.cu) 执行设备端计算。内核使用调用方当前的
 ztensor CUDA 流，中间量保留在设备上。分箱时回读一次计数以分配排序缓冲区。
 
 公共 `render` 保存独立参数快照。训练内部在反向传播结束前借用参数，详见

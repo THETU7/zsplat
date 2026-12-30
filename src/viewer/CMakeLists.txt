@@ -39,7 +39,7 @@ set_target_properties(zsplat_viewer zsplat_viewer_check PROPERTIES
 if(BUILD_CUDA_MODULE)
     target_compile_definitions(zsplat_viewer_check PRIVATE ZSPLAT_VIEWER_CHECK_CUDA)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_sources(zsplat_viewer_vulkan PRIVATE ModelExchange.cpp PackModel.cu)
+        target_sources(zsplat_viewer_vulkan PRIVATE ModelExchange.cpp cuda/PackModelCUDA.cu)
         target_link_libraries(zsplat_viewer_vulkan PRIVATE CUDA::cudart)
         add_executable(zsplat_viewer_interop_check InteropCheck.cpp)
         target_link_libraries(zsplat_viewer_interop_check PRIVATE

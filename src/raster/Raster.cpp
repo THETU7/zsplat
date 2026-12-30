@@ -6,21 +6,16 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "kernel/Raster.h"
 #include "RasterInternal.h"
 #include "training/TrainingTrace.h"
-
-#ifdef BUILD_CUDA_MODULE
-#include "ztensor/zt/cuda/Guard.h"
-
-#include "RasterCUDA.h"
-#endif
 
 namespace zsplat {
 namespace {
 
-#ifdef BUILD_CUDA_MODULE
 // A partially active SH band is a prefix of each full parameter row.
-// CUDA reads the row stride explicitly but expects packed RGB coefficients.
+// The raster kernel reads the row stride explicitly but expects packed RGB
+// coefficients.
 zt::Tensor sh_rows(const zt::Tensor& rest) {
     if (rest.stride(2) == 1 && rest.stride(1) == 3) {
         return rest;
@@ -63,7 +58,6 @@ RenderCamera make_render_camera(const PinholeCamera& camera) {
     }
     return render_camera;
 }
-#endif
 
 }  // namespace
 
@@ -71,16 +65,14 @@ static void preprocess(const GaussianCloud& cloud,
                        const PinholeCamera& camera,
                        const RenderOptions& options,
                        RenderContext& context,
-                       [[maybe_unused]] bool image_only) {
+                       bool image_only) {
     ZT_CHECK(std::isfinite(options.mip_variance) && options.mip_variance >= 0,
              "Mip variance must be finite and nonnegative");
     const zt::Tensor& means = cloud.means();
-    ZT_CHECK(means.device().is_cuda(),
-             "raster_preprocess requires CUDA tensors, got {}",
+    ZT_CHECK(kernel::supports_raster(means.device()),
+             "raster_preprocess: unsupported device {}",
              means.device().string());
 
-#ifdef BUILD_CUDA_MODULE
-    const zt::CUDAScopedDevice scoped(means.device());
     RenderContext next;
     next.size = cloud.size();
     next.sh_degree = cloud.sh_degree();
@@ -88,13 +80,13 @@ static void preprocess(const GaussianCloud& cloud,
     next.options = options;
     constexpr int max_index = std::numeric_limits<int>::max();
     ZT_CHECK(next.camera.width <= max_index && next.camera.height <= max_index,
-             "raster image dimensions exceed the CUDA index limit");
-    constexpr int tile_size = raster_cuda::kTileSize;
+             "raster image dimensions exceed the 32-bit index limit");
+    constexpr int tile_size = kernel::kTileSize;
     next.tile_grid_x = (next.camera.width + tile_size - 1) / tile_size;
     next.tile_grid_y = (next.camera.height + tile_size - 1) / tile_size;
     ZT_CHECK(next.size <= max_index &&
                  next.tile_grid_x * next.tile_grid_y <= max_index,
-             "raster Gaussian or tile count exceeds the CUDA index limit");
+             "raster Gaussian or tile count exceeds the 32-bit index limit");
 
     const zt::TensorOptions float_options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
@@ -118,22 +110,14 @@ static void preprocess(const GaussianCloud& cloud,
     next.tiles_touched = zt::empty({n}, device_options.dtype(zt::kLong));
 
     // Keep contiguous views alive across the (asynchronous) launch.
-    raster_cuda::launch_preprocess(means.contiguous(),
-                                   cloud.log_scales().contiguous(),
-                                   cloud.rotations().contiguous(),
-                                   cloud.opacity_logits().contiguous(),
-                                   cloud.sh_dc().contiguous(),
-                                   sh_rows(cloud.sh_rest()),
-                                   next);
+    kernel::launch_preprocess(means.contiguous(),
+                              cloud.log_scales().contiguous(),
+                              cloud.rotations().contiguous(),
+                              cloud.opacity_logits().contiguous(),
+                              cloud.sh_dc().contiguous(),
+                              sh_rows(cloud.sh_rest()),
+                              next);
     context = std::move(next);
-#else
-    (void)camera;
-    (void)options;
-    (void)context;
-    ZT_CHECK(false,
-             "zsplat was built without the CUDA module; rebuild with "
-             "-DBUILD_CUDA_MODULE=ON");
-#endif
 }
 
 void raster_preprocess(const GaussianCloud& cloud,
@@ -166,16 +150,14 @@ void RasterForward::run(const GaussianCloud& cloud,
                         RasterWorkspace* work) {
     RenderContext next;
     preprocess(cloud, camera, options, next, storage == Storage::ImageOnly);
-#ifdef BUILD_CUDA_MODULE
     const auto device = cloud.means().device();
-    const zt::CUDAScopedDevice scoped(device);
     // Binning needs geometry only. Queue compact color after the counts
     // readback so the CPU can submit the remaining work sooner.
     ZT_CHECK(
         !work || (storage == Storage::Borrow && options.two_stage_tile_sort),
         "invalid raster workspace mode");
     if (storage == Storage::Borrow) detail::training_phase("sort");
-    raster_cuda::bin_and_sort(next, work);
+    kernel::bin_and_sort(next, work);
 #ifdef ZSPLAT_TRAINING_TRACE
     if (storage == Storage::Borrow)
         detail::training_phase(
@@ -194,7 +176,7 @@ void RasterForward::run(const GaussianCloud& cloud,
             storage != Storage::Snapshot && cloud.sh_degree() == 0 &&
                 (storage != Storage::ImageOnly || !compact->pending.defined()),
             "invalid compact SH input");
-        raster_cuda::compact_color(*compact, cloud, next);
+        kernel::compact_color(*compact, cloud, next);
     }
     if (storage == Storage::ImageOnly) {
         next.depths = {};
@@ -209,7 +191,7 @@ void RasterForward::run(const GaussianCloud& cloud,
                            ? std::move(work->sort_image)
                            : zt::empty({3, height, width}, float_options);
     if (storage == Storage::ImageOnly) {
-        raster_cuda::launch_composite(next, image, next.warp_coverage_);
+        kernel::launch_composite(next, image, next.warp_coverage_);
         context = {};
         out_image = std::move(image);
         return;
@@ -237,16 +219,9 @@ void RasterForward::run(const GaussianCloud& cloud,
             zt::empty({(next.point_list.numel() / 32) + tiles, 8},
                       next.n_contrib.options());
     }
-    raster_cuda::launch_composite(next, image, next.warp_coverage_);
+    kernel::launch_composite(next, image, next.warp_coverage_);
     context = std::move(next);
     out_image = std::move(image);
-#else
-    (void)context;
-    (void)out_image;
-    (void)compact;
-    (void)work;
-    (void)storage;
-#endif
 }
 
 void raster_backward(const RenderContext& context,
@@ -293,13 +268,11 @@ void RasterBackward::run(const RenderContext& context,
              context.camera.height,
              context.camera.width);
     const auto device = context.raw_means_.device();
-    ZT_CHECK(device.is_cuda() && dL_dimage.device() == device,
+    ZT_CHECK(dL_dimage.device() == device,
              "raster_backward requires the image gradient on {}, got {}",
              device.string(),
              dL_dimage.device().string());
 
-#ifdef BUILD_CUDA_MODULE
-    const zt::CUDAScopedDevice scoped(device);
     const auto options = zt::TensorOptions().dtype(zt::kFloat).device(device);
     const int64_t n = context.size;
     RenderGradients next;
@@ -371,31 +344,21 @@ void RasterBackward::run(const RenderContext& context,
     }
 
     if (context.point_list.numel() != 0) {
-        raster_cuda::launch_backward(context,
-                                     dL_dimage.contiguous(),
-                                     context.raw_means_,
-                                     context.raw_log_scales_,
-                                     context.raw_rotations_,
-                                     context.raw_sh_rest_,
-                                     maps,
-                                     next,
-                                     sh_factors,
-                                     context.warp_coverage_,
-                                     density,
-                                     deferred,
-                                     work);
+        kernel::launch_backward(context,
+                                dL_dimage.contiguous(),
+                                context.raw_means_,
+                                context.raw_log_scales_,
+                                context.raw_rotations_,
+                                context.raw_sh_rest_,
+                                maps,
+                                next,
+                                sh_factors,
+                                context.warp_coverage_,
+                                density,
+                                deferred,
+                                work);
     }
     out_grads = std::move(next);
-#else
-    (void)mode;
-    (void)work;
-    (void)sh_factors;
-    (void)out_grads;
-    (void)collect_density;
-    ZT_CHECK(false,
-             "zsplat was built without the CUDA module; rebuild with "
-             "-DBUILD_CUDA_MODULE=ON");
-#endif
 }
 
 }  // namespace zsplat
