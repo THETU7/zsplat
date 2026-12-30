@@ -23,6 +23,32 @@ TEST(RasterWorkspace, LargeImagesBoundAdjointsButNeverTruncateScreenRows) {
     }
 }
 
+TEST(ColmapTraining, MrnfDefaultsAndPrecisionOverrides) {
+    zsplat::ColmapTrainingConfig config;
+    for (auto preset : zsplat::preset_names) {
+        config.preset = preset;
+        auto options = zsplat::resolve_training(config, 1);
+        EXPECT_EQ(options.compact_sh, config.preset == "mrnf");
+        EXPECT_EQ(options.sparse_sh, config.preset == "mrnf");
+        EXPECT_FALSE(options.compact_adam);
+    }
+    config.preset = "mrnf";
+    config.compact_sh = false;
+    auto fp32 = zsplat::resolve_training(config, 1);
+    EXPECT_FALSE(fp32.compact_sh);
+    EXPECT_FALSE(fp32.sparse_sh);
+    config.sparse_sh = true;
+    EXPECT_THROW(zsplat::resolve_training(config, 1), std::invalid_argument);
+    config.compact_sh.reset();
+    config.sparse_sh = false;
+    auto dense = zsplat::resolve_training(config, 1);
+    EXPECT_TRUE(dense.compact_sh);
+    EXPECT_FALSE(dense.sparse_sh);
+    config.preset = "legacy";
+    config.checkpoint = "training.ckpt";
+    EXPECT_THROW(zsplat::resolve_training(config, 1), std::invalid_argument);
+}
+
 TEST_F(TrainingTest, CompactSHCheckpointAndPlyKeepFloatPublicContract) {
     const zt::Device cpu(zt::kCPU);
     auto initial = test_cloud(cpu, 3);

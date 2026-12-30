@@ -698,7 +698,8 @@ void ViewerWindow::register_tools(McpServer& server) {
           false},
          {"compact_sh",
           "boolean",
-          "New training only. FP16 SH and BF16 moments (default false)",
+          "New training only. FP16 SH and BF16 moments (on by default for "
+          "MRNF)",
           false},
          {"compact_adam",
           "boolean",
@@ -707,8 +708,8 @@ void ViewerWindow::register_tools(McpServer& server) {
           false},
          {"sparse_sh",
           "boolean",
-          "Defer culled degree-three SH updates. Requires compact_sh (default "
-          "false)",
+          "Defer culled degree-three SH updates. Requires compact_sh "
+          "(on by default for MRNF with compact_sh)",
           false},
          {"smooth_3d",
           "boolean",
@@ -753,8 +754,10 @@ void ViewerWindow::register_tools(McpServer& server) {
                 config.position_noise = args.value("position_noise").toBool();
             config.abs_gradient = args.value("abs_gradient").toBool();
             config.compact_adam = args.value("compact_adam").toBool();
-            config.compact_sh = args.value("compact_sh").toBool();
-            config.sparse_sh = args.value("sparse_sh").toBool();
+            if (args.contains("compact_sh"))
+                config.compact_sh = args.value("compact_sh").toBool();
+            if (args.contains("sparse_sh"))
+                config.sparse_sh = args.value("sparse_sh").toBool();
             config.smooth_3d = args.value("smooth_3d").toBool();
             const auto id =
                 start_training(std::move(config),

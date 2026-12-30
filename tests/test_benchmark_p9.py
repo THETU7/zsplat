@@ -31,6 +31,7 @@ class BenchmarkP9Test(unittest.TestCase):
         default, fp32, regular, compressed, lf_default, lf = [cmd for _, cmd in trials(self.args)]
         self.assertEqual(default[6:], [])
         self.assertIn("--benchmark", fp32)
+        self.assertIn("--no-compact-sh", fp32)
         self.assertNotIn("--compact-sh", fp32)
         self.assertEqual(regular[-2:], ["--compact-sh", "--sparse-sh"])
         self.assertEqual(compressed[-1], "--compact-adam")
@@ -41,6 +42,15 @@ class BenchmarkP9Test(unittest.TestCase):
         plan = list(trials(self.args))
         self.assertEqual([cmd[0] for _, cmd in plan], ["old", "new", "new", "old"])
         self.assertEqual(len(set(run for run, _ in plan)), 4)
+
+    def test_fp32_with_old_baseline(self):
+        old = self.root / "old"
+        old.write_text("#!/bin/sh\necho 'usage: zsplat_train colmap [--compact-sh]' >&2\nexit 1\n")
+        old.chmod(0o700)
+        self.args.baseline, self.args.modes = old, ["fp32"]
+        baseline, current = [cmd for _, cmd in trials(self.args)]
+        self.assertNotIn("--no-compact-sh", baseline)
+        self.assertIn("--no-compact-sh", current)
 
     def test_probe_reorders_pairs_and_keeps_trim_boundary(self):
         for fixed in (False, True):

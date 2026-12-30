@@ -39,7 +39,8 @@ struct ColmapTrainingConfig {
     bool benchmark = false;
     int64_t seed = 0;
     float mip_variance = 0;
-    bool compact_sh = false, sparse_sh = false, compact_adam = false;
+    std::optional<bool> compact_sh{}, sparse_sh{};
+    bool compact_adam = false;
     bool smooth_3d = false;
     std::string density_policy{};
     std::string preset = "legacy";
@@ -109,13 +110,14 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                              extent,
                              c.total_steps,
                              c.max_gaussians.value_or(0));
-    if (c.sparse_sh && !c.compact_sh)
+    const bool mrnf = o.preset == TrainingPreset::Mrnf;
+    o.compact_sh = c.compact_sh.value_or(mrnf);
+    o.sparse_sh = c.sparse_sh.value_or(mrnf && o.compact_sh);
+    if (o.sparse_sh && !o.compact_sh)
         throw std::invalid_argument("sparse SH requires compact SH");
-    if (c.compact_adam && !c.compact_sh)
+    if (c.compact_adam && !o.compact_sh)
         throw std::invalid_argument("compact Adam requires compact SH");
     o.compact_adam = c.compact_adam;
-    o.compact_sh = c.compact_sh;
-    o.sparse_sh = c.sparse_sh;
     o.seed = static_cast<uint64_t>(c.seed);
     if (o.total_steps && c.steps > o.total_steps)
         throw std::invalid_argument("steps exceed training plan");

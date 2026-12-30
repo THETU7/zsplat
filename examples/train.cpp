@@ -211,10 +211,10 @@ int main(int argc, char** argv) {
                     config.abs_gradient = true;
                 else if (arg == "--compact-adam")
                     config.compact_adam = true;
-                else if (arg == "--compact-sh")
-                    config.compact_sh = true;
-                else if (arg == "--sparse-sh")
-                    config.sparse_sh = true;
+                else if (arg == "--compact-sh" || arg == "--no-compact-sh")
+                    config.compact_sh = arg == "--compact-sh";
+                else if (arg == "--sparse-sh" || arg == "--no-sparse-sh")
+                    config.sparse_sh = arg == "--sparse-sh";
                 else if (arg == "--smooth-3d")
                     config.smooth_3d = true;
                 else if (arg == "--stop-the-pop-binning")
@@ -235,21 +235,23 @@ int main(int argc, char** argv) {
             train_scene(config);
             return 0;
         }
-        std::cerr << "usage: zsplat_train synthetic [steps]\n"
-                  << "       zsplat_train colmap <scene_dir> <image_dir> "
-                     "<output_dir> <steps> [checkpoint] [--benchmark] [--seed "
-                     "N] [--preset "
-                     "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
-                     "[--losses preset|name=weight,...] "
-                     "[--mip-variance "
-                     "pixels_squared] [--smooth-3d] [--compact-sh "
-                     "[--sparse-sh] [--compact-adam]] [--density-policy "
-                     "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
-                     "[--position-noise|--no-position-noise] [--mcmc-sampling "
-                     "error|opacity] [--max-gaussians N] [--refine-mib N] "
-                     "[--abs-gradient] "
-                     "[--stop-the-pop-binning | "
-                     "--no-stop-the-pop-binning]\n";
+        std::cerr
+            << "usage: zsplat_train synthetic [steps]\n"
+            << "       zsplat_train colmap <scene_dir> <image_dir> "
+               "<output_dir> <steps> [checkpoint] [--benchmark] [--seed "
+               "N] [--preset "
+               "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
+               "[--losses preset|name=weight,...] "
+               "[--mip-variance "
+               "pixels_squared] [--smooth-3d] [--compact-sh|--no-compact-sh] "
+               "[--sparse-sh|--no-sparse-sh] [--compact-adam] "
+               "[--density-policy "
+               "legacy|topk|weighted|error|edge|igs+|mcmc|mrnf] "
+               "[--position-noise|--no-position-noise] [--mcmc-sampling "
+               "error|opacity] [--max-gaussians N] [--refine-mib N] "
+               "[--abs-gradient] "
+               "[--stop-the-pop-binning | "
+               "--no-stop-the-pop-binning]\n";
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
     }

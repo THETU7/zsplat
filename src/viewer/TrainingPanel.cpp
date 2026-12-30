@@ -132,15 +132,19 @@ void TrainingPanel::configure() {
         RenderOptions{}.stop_the_pop_binning));
     form->addRow(tr("StopThePop binning"), balanced);
     auto* sh_mode = new QComboBox(&dialog);
-    sh_mode->addItems({tr("FP32"),
+    sh_mode->addItems({tr("Preset default"),
+                       tr("FP32"),
                        tr("FP16 + BF16 Adam"),
                        tr("FP16 + BF16 Adam, sparse"),
                        tr("FP16 + compact Adam"),
                        tr("FP16 + compact Adam, sparse")});
-    sh_mode->setCurrentIndex(config_.compact_adam ? (config_.sparse_sh ? 4 : 3)
-                             : config_.sparse_sh  ? 2
-                             : config_.compact_sh ? 1
-                                                  : 0);
+    if (config_.compact_sh || config_.sparse_sh || config_.compact_adam) {
+        const auto options = resolve_training(config_, 1);
+        sh_mode->setCurrentIndex(
+            options.compact_adam ? (options.sparse_sh ? 5 : 4)
+            : options.compact_sh ? (options.sparse_sh ? 3 : 2)
+                                 : 1);
+    }
     form->addRow(tr("Higher SH"), sh_mode);
     auto* smooth = new QCheckBox(tr("Smooth using training cameras"), &dialog);
     smooth->setChecked(config_.smooth_3d);
@@ -255,10 +259,11 @@ void TrainingPanel::configure() {
                     benchmark->isEnabled() && benchmark->isChecked();
                 config.mip_variance = static_cast<float>(mip->value());
                 config.stop_the_pop_binning = balanced->isChecked();
-                config.compact_sh = sh_mode->currentIndex() > 0;
-                config.sparse_sh = sh_mode->currentIndex() == 2 ||
-                                   sh_mode->currentIndex() == 4;
-                config.compact_adam = sh_mode->currentIndex() >= 3;
+                if (const int mode = sh_mode->currentIndex()) {
+                    config.compact_sh = mode >= 2;
+                    config.sparse_sh = mode == 3 || mode == 5;
+                    config.compact_adam = mode >= 4;
+                }
                 config.smooth_3d = smooth->isChecked();
                 config.losses = losses->text().trimmed().toStdString();
                 config.preset = preset->currentText().toStdString();

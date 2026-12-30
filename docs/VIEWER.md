@@ -173,10 +173,11 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 传入 `{"mip_variance": 0.1}` 设置像素方差，0 恢复原版。
 `viewer.get_state` 返回当前值。每次打开 PLY 时重置为 0，训练进行中禁止手动修改。
 
-新训练窗口的 **Higher SH** 默认使用 FP32。选择 FP16 + BF16 Adam 对应
-`training.start` 的 `compact_sh=true`，选择稀疏模式同时设置 `sparse_sh=true`。
-选择 **FP16 + compact Adam** 对应 `compact_sh=true` 和 `compact_adam=true`，带 sparse 的选项另设 `sparse_sh=true`。
-[紧凑 Adam](training-p6/README.md)降低高阶 SH 与几何动量的精度。三项默认均为 false。
+新训练窗口的 **Higher SH** 默认选择 **Preset default**，对应 `training.start` 省略精度参数。
+MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选择 FP32 对应 `compact_sh=false`。
+选择 FP16 + BF16 Adam 对应 `compact_sh=true`，稠密模式设 `sparse_sh=false`，稀疏模式设 `sparse_sh=true`。
+选择 **FP16 + compact Adam** 对应 `compact_sh=true` 和 `compact_adam=true`，同样用 `sparse_sh` 指定是否稀疏。
+[紧凑 Adam](training-p6/README.md)降低高阶 SH 与几何动量的精度。该项默认关闭。
 开启稀疏模式或紧凑 Adam 均需要 `compact_sh`。续训时省略这三项，加载后通过
 `training.get_status` 查询断点恢复的值。[压缩模式说明](compact-sh/README.md)列出了适用条件。
 

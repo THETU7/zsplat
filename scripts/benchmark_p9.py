@@ -22,7 +22,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from benchmark_2g import STEPS, executable_digest
+from benchmark_2g import STEPS, executable_digest, fp32_flags
 from report_2g import curve, measured, rows, write
 from score_2g import score
 
@@ -55,6 +55,8 @@ def trials(args):
                 if mode != "default":
                     cmd += ["--benchmark", "--preset", "mrnf", "--seed", 0,
                             "--max-gaussians", 500000]
+                if mode == "fp32":
+                    cmd += fp32_flags(exe)
                 if mode in ("regular", "compressed"):
                     cmd += ["--compact-sh", "--sparse-sh"]
                 if mode == "compressed":

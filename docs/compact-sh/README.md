@@ -41,7 +41,7 @@
 
 ## 用法与边界
 
-默认使用 P1 的 FP32 模式。新训练示例
+下列示例显式指定 P2 的两项设置，当前 MRNF 预设已默认开启两项。
 
 ```bash
 SCENE=/home/thetu/data/3dgs/360_v2/garden
@@ -49,7 +49,7 @@ SCENE=/home/thetu/data/3dgs/360_v2/garden
   --benchmark --preset mrnf --seed 0 --max-gaussians 500000 --compact-sh --sparse-sh
 ```
 
-- 去掉 `--sparse-sh` 可单独使用压缩。两项都去掉为 FP32。C++ 使用 `TrainingOptions::compact_sh` 和 `sparse_sh`，查看器与 Agent 使用[相同的配置](../VIEWER.md)。续训时不传开关。
+- 当前版本将 `--sparse-sh` 换为 `--no-sparse-sh` 可单独使用压缩。将两项换为 `--no-compact-sh` 可恢复 FP32。C++ 使用 `TrainingOptions::compact_sh` 和 `sparse_sh`，查看器与 Agent 使用[相同的配置](../VIEWER.md)。续训时不传开关。
 - [压缩表示](../../src/training/CompactSH.cuh)只影响高阶 SH。每个系数从 FP32 参数和两组 FP32 动量改为 FP16 参数和两组 BF16 动量。Adam 用 FP32 计算。BF16 的间距可能大于二阶动量的单步衰减，FP16 参数在小步长时也可能停滞。按系数索引和原迭代号生成舍入噪声，FP16 次正规范围用就近舍入。压缩会改变训练轨迹，尤其需要留意超出 FP16 有限范围的自定义初始化。
 - 三阶每行 45 个系数，持久状态从 540 B 减至 270 B。50 万行节省约 128.75 MiB。稀疏模式另外使用每行 1 B 计数。增密时按原始 16 位字重排和清零动量，复用容量时最大单张 SH 临时表从约 85.83 降至 42.92 MiB。实际进程显存还包括 CUDA 上下文、缓存、评测快照等。
 - [融合路径](../../src/raster/RasterCUDA.cu)先完成几何剔除，再读取可见行的压缩 SH 并计算颜色。反向按半径掩码跳过不可见行的系数及动量读写。每行最多延迟七次零梯度更新。再次可见时，在计算颜色前按原学习率、偏差校正和舍入顺序补算。每八步、增密前、分离快照前、读取公开点云或保存断点时结清。所有行均被剔除或分箱为空时走稠密零梯度路径。

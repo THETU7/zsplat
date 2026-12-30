@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from score_2g import score, split_views
@@ -35,12 +36,24 @@ def select_trials(trials, manifest, dataset):
     return [trial for trial in trials if trial in allowed]
 
 
+@lru_cache(None)
+def fp32_flags(exe):
+    # P8 and the original P9 binary default to FP32 and lack the opt-out.
+    if Path(exe).is_file():
+        usage = subprocess.run([exe, "--help"], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True).stdout
+        if "usage: zsplat_train" in usage and "--no-compact-sh" not in usage:
+            return []
+    return ["--no-compact-sh"]
+
+
 def commands(args, trial, run):
     backend, scene, preset, cap, seed = trial
     source = args.data / scene
     if backend == "z":
         return [[args.train, "colmap", source, source / args.images, run, 30000,
                  "--benchmark", "--preset", preset, "--seed", seed] +
+                (fp32_flags(args.train) if preset == "mrnf" else []) +
                 (["--max-gaussians", cap] if cap else [])]
     if backend == "lf":
         return [[args.lf, "--headless", "-d", source, "-o", run, "--images", args.images,

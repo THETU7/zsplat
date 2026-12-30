@@ -148,10 +148,14 @@ def check_training(client, scene, images, output):
     assert state["mcmc_sampling"] == "opacity" and not state["position_noise"]
     client.call("training.start", **args, output_path=str(output / "bad-loss"),
                 losses="depth=-1", error="invalid_argument")
+    fp32 = start("fp32", 1, preset="mrnf", compact_sh=False, max_gaussians=58000)
+    state = wait_for_task(client, fp32, "complete")
+    assert not state["compact_sh"] and not state["sparse_sh"]
     planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000,
                     losses="preset,dc=0", benchmark=True, seed=17)
     state = wait_for_task(client, planned, "complete")
     assert state["preset"] == state["density_policy"] == "mrnf"
+    assert state["compact_sh"] and state["sparse_sh"] and not state["compact_adam"]
     assert state["benchmark"] and state["seed"] == 17
     for key in ("split", "views", "curve", "refine"):
         assert Path(state["artifacts"][key]).stat().st_size > 0
@@ -164,6 +168,7 @@ def check_training(client, scene, images, output):
     assert state["total_steps"] == 8 and state["active_sh_degree"] == 2
     resumed = start("planned-resume", 6, checkpoint_path=state["artifacts"]["training_checkpoint"])
     final = wait_for_task(client, resumed, "complete")
+    assert final["compact_sh"] and final["sparse_sh"] and not final["compact_adam"]
     assert final["loss_weights"] == state["loss_weights"]
     assert final["loss_weights"]["depth"] > 0 and final["loss_weights"]["dc"] == 0
     assert final["scale_weight"] == 0 and state["scale_weight"] > 0

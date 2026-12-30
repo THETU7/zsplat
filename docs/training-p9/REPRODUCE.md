@@ -28,7 +28,7 @@ python3 scripts/benchmark_p9.py build-p9/report --score --report-only build-p9/p
 
 - `full`、`half`、`small` 分别是 garden 的 images、images_2、images_4，`room` 用 images_8。核对 COLMAP 名称和 ID、所有 JPEG 尺寸、日志中的采样相机、增密步及限流记录、留出图数量和导出尺寸。输出目录名在同一次汇总中须唯一。
 - `default` 使用 zsplat 的 legacy、FP32、默认上限与单图留出。legacy 禁用多视图 benchmark。`lf-default` 沿用 LF 默认设置，只指定数据、图像目录、训练步数和无界面输出。二者仅用于了解默认工作流成本。
-- MRNF 对齐组统一 50 万上限、种子 0、按文件名排序从第一张开始每八张留出一张。zsplat 的 `fp32` 只选 MRNF，`regular` 另开紧凑、稀疏 SH，`compressed` 再加有损动量压缩。`lf` 显式传 `-r 1 --max-width 0` 关闭缩放，核验日志和留出拼图。跨项目比较用完整进程时间。随机序列、初始化、增密规则、损失（包括 LF 的模糊容忍和边界处理）、相机校正、评测与导出日程仍有差异。
+- MRNF 对齐组统一 50 万上限、种子 0、按文件名排序从第一张开始每八张留出一张。zsplat 的 `fp32` 在新版 MRNF 上追加 `--no-compact-sh`，旧版沿用 FP32 默认值，`regular` 显式开启紧凑、稀疏 SH，`compressed` 再加有损动量压缩。`lf` 显式传 `-r 1 --max-width 0` 关闭缩放，核验日志和留出拼图。跨项目比较用完整进程时间。随机序列、初始化、增密规则、损失（包括 LF 的模糊容忍和边界处理）、相机校正、评测与导出日程仍有差异。
 - 训练器秒数含中途断点，扣除在线评估。墙钟包括加载、在线评估、导出和退出，离线评分另计。zsplat 的评估 FPS 只计预热后出图。LF 的单图评估时间单列。`ply_after_ckpt_s` 是最终断点与 PLY 的文件修改时间差，只近似反映主机传输和写入时间。PID 样本按 10 ms 请求，实际频率见 `samples_per_s`，可能漏掉两次采样之间的短峰。
 - 每次保留命令、环境、PID、日志、显存采样、返回码、进程秒数和完整训练产物。汇总区分成功、失败和缺失评分。若日志未给出失败步或分配字节，相应列保持空白，不从末条进度推算。
 
