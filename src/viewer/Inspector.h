@@ -18,6 +18,10 @@ class Viewport;
 class Inspector final : public QDockWidget {
 public:
     Inspector(Viewport& viewport, QWidget* parent);
+    int scene_height() const;
+    void set_scene_height(int height);
+    QByteArray split_state() const;
+    void restore_split(const QByteArray& state);
     void add_training(QWidget* training);
     void set_page(const QString& page);
     QJsonObject state() const;

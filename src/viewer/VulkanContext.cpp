@@ -103,6 +103,26 @@ VulkanContext::VulkanContext(VkInstance instance,
     }
 }
 
+VulkanContext::MemoryBudget VulkanContext::memory_budget() const {
+    MemoryBudget result;
+    if (!has_budget_) return result;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    properties.pNext = &budget;
+    vkGetPhysicalDeviceMemoryProperties2(physical_, &properties);
+    const auto& memory = properties.memoryProperties;
+    for (uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
+        if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            result.used += budget.heapUsage[i];
+            result.budget += budget.heapBudget[i];
+        }
+    }
+    return result;
+}
+
 void VulkanContext::initialize(VkSurfaceKHR surface) {
     uint32_t count = 0;
     check_vk(vkEnumeratePhysicalDevices(instance_, &count, nullptr),
@@ -119,6 +139,7 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
             VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
     }
     for (VkPhysicalDevice physical : devices) {
+        bool budget = false;
         if (interop_device_ && !supports_interop(physical, *interop_device_))
             continue;
         if (!required_extensions.empty()) {
@@ -137,6 +158,8 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
                         return true;
                 return false;
             };
+            budget = instance_version_ >= VK_API_VERSION_1_1 &&
+                     available(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             if (!std::all_of(required_extensions.begin(),
                              required_extensions.end(),
                              available))
@@ -173,6 +196,7 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
                          "Query Vulkan presentation support");
                 if (!present) continue;
             }
+            has_budget_ = budget && properties.apiVersion >= VK_API_VERSION_1_1;
             best_score = score;
             physical_ = physical;
             limits_ = properties.limits;
@@ -207,6 +231,8 @@ void VulkanContext::initialize(VkSurfaceKHR surface) {
             (subgroup.supportedOperations & features) == features;
     }
 
+    if (has_budget_)
+        required_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     const float priority = 1.0F;
     VkDeviceQueueCreateInfo queue{};
     queue.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;

@@ -9,6 +9,8 @@
 #include <QCommandLineParser>
 #include <QDebug>
 #include <QDir>
+#include <QDropEvent>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QKeySequence>
@@ -16,7 +18,11 @@
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
 #include <QRegularExpression>
+#include <QSettings>
+#include <QShortcut>
+#include <QStackedWidget>
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolBar>
@@ -28,6 +34,7 @@
 #include "McpServer.h"
 #include "Theme.h"
 #include "Viewport.h"
+#include "Welcome.h"
 #include "zsplat/Colmap.h"
 #include "zsplat/Ply.h"
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -76,6 +83,13 @@ QJsonObject training_status(const TrainingTask& task) {
     QJsonObject result{
         {"task_id", task.id},
         {"phase", phase},
+        {"steps_per_second", progress.steps_per_second},
+        {"eta_seconds",
+         progress.phase == TrainingPhase::Running &&
+                 progress.steps_per_second > 0
+             ? QJsonValue((progress.target - progress.iteration) /
+                          progress.steps_per_second)
+             : QJsonValue(QJsonValue::Null)},
         {"seed", iteration_value(progress.seed)},
         {"benchmark", progress.benchmark},
         {"held_out", iteration_value(progress.held_out)},
@@ -178,11 +192,15 @@ public:
         : viewport_(new Viewport(instance)), cameras_(new QComboBox(this)) {
         setWindowTitle("zsplat Viewer");
         resize(1380, 880);
-        setCentralWidget(QWidget::createWindowContainer(viewport_));
+        setAcceptDrops(true);
+        pages_ = new QStackedWidget;
+        pages_->addWidget(QWidget::createWindowContainer(viewport_));
+        setCentralWidget(pages_);
         viewport_->report_error = [this](const QString& error) {
             show_error(error);
         };
         inspector_ = new Inspector(*viewport_, this);
+        inspector_->setObjectName("properties");
         addDockWidget(Qt::RightDockWidgetArea, inspector_);
         inspector_->jump = [this](int64_t id) { run([&] { jump_to(id); }); };
         inspector_->frame = [this] {
@@ -215,7 +233,9 @@ public:
         view->addAction(tr("Rendering"), this, [this] {
             inspector_->set_page("rendering");
         });
-        auto* toolbar = addToolBar(tr("Viewer"));
+        toolbar_ = addToolBar(tr("Viewer"));
+        auto* toolbar = toolbar_;
+        toolbar->setObjectName("viewerTools");
         toolbar->setMovable(false);
         auto* open = file->addAction(tr("Open PLY…"), this, [this] {
             const auto path =
@@ -229,13 +249,15 @@ public:
         auto* open_cameras = file->addAction(tr("Open COLMAP…"), this, [this] {
             const auto path = QFileDialog::getExistingDirectory(
                 this, tr("Open COLMAP sparse directory"));
-            if (!path.isEmpty()) run([&] { load_cameras(path); });
+            if (!path.isEmpty()) run([&] { open_path(path); });
         });
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_ =
             std::make_unique<TrainingPanel>(*viewport_, cuda_ordinal, this);
         inspector_->add_training(training_.get());
+        training_->show_viewport = [this] { show_viewport(); };
         training_->show_panel = [this](bool visible) {
+            if (visible) set_focus(false);
             if (visible)
                 inspector_->set_page("training");
             else if (training_->isVisible())
@@ -279,6 +301,14 @@ public:
         toolbar->setIconSize(QSize(17, 17));
         open->setIcon(QIcon(":/icons/folder.svg"));
         open_cameras->setIcon(QIcon(":/icons/camera.svg"));
+        auto* welcome = new Welcome(open, open_cameras);
+        welcome->load = [this](const QString& path) {
+            run([&] { open_path(path); });
+        };
+        welcome->browse = [this] { show_viewport(); };
+        welcome->set_recent(recent_);
+        pages_->addWidget(welcome);
+        pages_->setCurrentWidget(welcome);
         toolbar->addAction(open);
         toolbar->addAction(open_cameras);
         toolbar->addSeparator();
@@ -310,6 +340,26 @@ public:
             });
         });
 
+        focus_action_ = view->addAction(tr("Focus view"));
+        focus_action_->setCheckable(true);
+        focus_action_->setAutoRepeat(false);
+        focus_action_->setShortcut(Qt::Key_F11);
+        addAction(focus_action_);
+        auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+        connect(escape, &QShortcut::activated, this, [this] {
+            if (focused_) set_focus(false);
+        });
+        connect(focus_action_, &QAction::triggered, this, [this](bool active) {
+            set_focus(active);
+        });
+        viewport_->toggle_focus = [this] { set_focus(!focused_); };
+        compass_action_ = view->addAction(tr("Orientation indicator"));
+        compass_action_->setCheckable(true);
+        connect(
+            compass_action_, &QAction::triggered, this, [this](bool checked) {
+                set_navigation(viewport_->navigation().tool, checked);
+            });
+        view->addAction(tr("Reset layout"), this, [this] { reset_layout(); });
         auto* size = new QLabel(this);
         const auto dimensions = [this, size] {
             const auto pixels =
@@ -326,12 +376,24 @@ public:
         connect(viewport_, &QWindow::heightChanged, this, [this] {
             inspector_->refresh();
         });
-        auto* help = new QLabel(
-            tr("Left drag to orbit · Right drag to pan · Scroll to zoom"),
-            this);
-        statusBar()->addPermanentWidget(help);
+        stats_ = new QLabel(this);
+        stats_->setObjectName("stats");
+        stats_->setToolTip(
+            tr("Presented frames per second · Vulkan device-local usage and "
+               "budget"));
+        statusBar()->addPermanentWidget(stats_);
+        auto* timer = new QTimer(this);
+        frame_clock_.start();
+        connect(timer, &QTimer::timeout, this, [this] { update_stats(); });
+        timer->start(1000);
         statusBar()->addPermanentWidget(size);
-        statusBar()->showMessage(tr("Open a Graphdeco PLY to begin"));
+        size->hide();
+        connect(
+            pages_, &QStackedWidget::currentChanged, this, [size](int index) {
+                size->setVisible(index == 0);
+            });
+        statusBar()->showMessage(tr("Ready"));
+        restore_layout();
     }
 
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -356,8 +418,9 @@ public:
         const auto count = model.size();
         viewport_->set_model(std::move(model));
         model_path_ = QFileInfo(path).absoluteFilePath();
+        remember(model_path_);
         inspector_->update_model(QFileInfo(path).fileName());
-        inspector_->set_page("rendering");
+        if (!focused_) inspector_->set_page("rendering");
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_->show_static_model();
 #endif
@@ -384,6 +447,7 @@ public:
         viewport_->set_cameras(std::move(views));
         set_camera_entries(std::move(entries));
         colmap_path_ = QFileInfo(path).absoluteFilePath();
+        remember(colmap_path_);
         statusBar()->showMessage(
             tr("%1 registered cameras").arg(camera_entries_.size()));
         return {{"path", colmap_path_},
@@ -400,7 +464,21 @@ public:
     }
 
 protected:
+    void dragEnterEvent(QDragEnterEvent* event) override {
+        const auto urls = event->mimeData()->urls();
+        if (urls.size() == 1 && urls.front().isLocalFile())
+            event->acceptProposedAction();
+    }
+    void dropEvent(QDropEvent* event) override {
+        const auto urls = event->mimeData()->urls();
+        if (urls.size() != 1 || !urls.front().isLocalFile()) return;
+        run([&] {
+            open_path(urls.front().toLocalFile());
+            event->acceptProposedAction();
+        });
+    }
     void closeEvent(QCloseEvent* event) override {
+        save_layout();
         closing_ = true;
         viewport_->cancel_capture("The viewer window closed");
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -410,6 +488,148 @@ protected:
     }
 
 private:
+    void show_viewport() { pages_->setCurrentIndex(0); }
+
+    void remember(const QString& path) {
+        show_viewport();
+        recent_.removeAll(path);
+        recent_.prepend(path);
+        recent_ = recent_.mid(0, 5);
+        settings_.setValue("recent", recent_);
+    }
+
+    QJsonObject open_path(const QString& path) {
+        const QFileInfo info(path);
+        if (info.isDir()) {
+            const auto sparse = QDir(path).filePath("sparse/0");
+            return load_cameras(QFileInfo(sparse).isDir() ? sparse : path);
+        }
+        if (info.suffix().compare("ply", Qt::CaseInsensitive) == 0)
+            return load_model(path);
+        throw std::invalid_argument("Choose a PLY or COLMAP directory");
+    }
+
+    QJsonObject workspace() const {
+        const auto& nav = viewport_->navigation();
+        return {{"tool", nav.tool},
+                {"compass", nav.compass},
+                {"focus", focused_},
+                {"panel_width", inspector_->width()},
+                {"scene_height", inspector_->scene_height()},
+                {"welcome", pages_->currentIndex() == 1},
+                {"recent", QJsonArray::fromStringList(recent_)}};
+    }
+
+    void set_navigation(const QString& tool, bool compass) {
+        viewport_->set_navigation(tool, compass, !focused_);
+        compass_action_->setChecked(compass);
+    }
+
+    void set_focus(bool active) {
+        if (focused_ == active) return;
+        if (active) {
+            show_viewport();
+            inspector_hidden_ = inspector_->isHidden();
+            toolbar_hidden_ = toolbar_->isHidden();
+        }
+        focused_ = active;
+        focus_action_->setChecked(active);
+        inspector_->setVisible(!active && !inspector_hidden_);
+        toolbar_->setVisible(!active && !toolbar_hidden_);
+        menuBar()->setVisible(!active);
+        statusBar()->setVisible(!active);
+        const auto& nav = viewport_->navigation();
+        set_navigation(nav.tool, nav.compass);
+    }
+
+    void save_layout() {
+        set_focus(false);
+        settings_.setValue("geometry", saveGeometry());
+        settings_.setValue("layout", saveState());
+        settings_.setValue("split", inspector_->split_state());
+        settings_.setValue("page",
+                           inspector_->state().value("page").toString());
+        settings_.setValue("compass", viewport_->navigation().compass);
+#ifdef ZSPLAT_VIEWER_TRAINING
+        settings_.setValue("sections",
+                           training_->panel_state()
+                               .value("sections")
+                               .toObject()
+                               .toVariantMap());
+#endif
+    }
+
+    void restore_layout() {
+        restoreGeometry(settings_.value("geometry").toByteArray());
+        restoreState(settings_.value("layout").toByteArray());
+        inspector_->restore_split(settings_.value("split").toByteArray());
+        const auto page = settings_.value("page").toString();
+        if (page == "rendering" || page == "hidden") inspector_->set_page(page);
+        set_navigation("orbit", settings_.value("compass", true).toBool());
+#ifdef ZSPLAT_VIEWER_TRAINING
+        const auto sections = settings_.value("sections").toMap();
+        const auto defaults =
+            training_->panel_state().value("sections").toObject();
+        for (const auto& id : defaults.keys())
+            if (sections.contains(id))
+                training_->set_panel(id, sections.value(id).toBool());
+#endif
+    }
+
+    void reset_layout() {
+        set_focus(false);
+        showNormal();
+        resize(1380, 880);
+        toolbar_->show();
+        inspector_->show();
+        resizeDocks({inspector_}, {368}, Qt::Horizontal);
+        inspector_->restore_split({});
+        set_navigation("orbit", true);
+#ifdef ZSPLAT_VIEWER_TRAINING
+        inspector_->set_page("training");
+        for (const auto& id :
+             training_->panel_state().value("sections").toObject().keys())
+            training_->set_panel(id, id == "dataset" || id == "training");
+#else
+        inspector_->set_page("rendering");
+#endif
+    }
+
+    void update_stats() {
+        const auto frame = viewport_->frame_id();
+        const auto elapsed = frame_clock_.restart();
+        fps_ = 1000. * (frame - last_frame_) / std::max<qint64>(1, elapsed);
+        last_frame_ = frame;
+        memory_ = viewport_->memory();
+        QStringList parts;
+        if (pages_->currentIndex() == 0) {
+            parts << (fps_ > 0 ? tr("%1 FPS").arg(fps_, 0, 'f', 1)
+                               : tr("Idle"));
+            if (memory_.budget) {
+                constexpr double gib = 1073741824.;
+                parts << tr("VRAM %1 / %2 GiB")
+                             .arg(memory_.used / gib, 0, 'f', 2)
+                             .arg(memory_.budget / gib, 0, 'f', 1);
+            }
+        }
+#ifdef ZSPLAT_VIEWER_TRAINING
+        if (training_->active()) {
+            const auto progress = training_->task().progress;
+            if (progress.phase == TrainingPhase::Running &&
+                progress.steps_per_second > 0) {
+                const auto remaining =
+                    static_cast<qint64>((progress.target - progress.iteration) /
+                                        progress.steps_per_second);
+                parts.prepend(tr("%1 it/s    ETA %2:%3")
+                                  .arg(progress.steps_per_second, 0, 'f', 1)
+                                  .arg(remaining / 60)
+                                  .arg(remaining % 60, 2, 10, QChar('0')));
+            }
+        }
+#endif
+        stats_->setText(parts.join("    ·    "));
+    }
+
     struct CameraEntry {
         int64_t id;
         QString name;
@@ -519,6 +739,19 @@ private:
         qWarning().noquote() << error;
     }
 
+    QSettings settings_{"zsplat", "viewer"};
+    QStringList recent_ = settings_.value("recent").toStringList().mid(0, 5);
+    QStackedWidget* pages_;
+    QToolBar* toolbar_;
+    QAction* focus_action_;
+    QAction* compass_action_;
+    bool focused_ = false;
+    bool inspector_hidden_ = false, toolbar_hidden_ = false;
+    QLabel* stats_;
+    QElapsedTimer frame_clock_;
+    uint64_t last_frame_ = 0;
+    double fps_ = 0;
+    Viewport::Performance memory_;
     Inspector* inspector_;
     Viewport* viewport_;
     QComboBox* cameras_;
@@ -560,6 +793,11 @@ QJsonObject ViewerWindow::state() const {
         {"model_count", static_cast<qint64>(viewport_->model_count())},
         {"model_sh_degree", viewport_->model_degree()},
         {"inspector", inspector_->state()},
+        {"workspace", workspace()},
+        {"performance",
+         QJsonObject{{"fps", fps_},
+                     {"device_local_bytes", iteration_value(memory_.used)},
+                     {"budget_bytes", iteration_value(memory_.budget)}}},
         {"rendering", rendering()},
         {"model_path", model_path_},
         {"colmap_path", colmap_path_},
@@ -606,6 +844,53 @@ void ViewerWindow::register_tools(McpServer& server) {
                 }
             });
     };
+    add("viewer.set_workspace",
+        "Set viewport interaction and workspace appearance.",
+        {{"tool", "string", "Left drag: orbit, pan or zoom", false},
+         {"compass", "boolean", "Show orientation indicator", false},
+         {"focus", "boolean", "Hide panels and viewport controls", false},
+         {"panel_width",
+          "integer",
+          "Sidebar width in logical pixels, constrained by window",
+          false},
+         {"scene_height",
+          "integer",
+          "Scene area height in logical pixels, constrained by splitter",
+          false},
+         {"reset_layout", "boolean", "Restore default workspace layout", false},
+         {"show_viewport",
+          "boolean",
+          "Leave the welcome screen when true",
+          false}},
+        [this](const auto& args) {
+            const auto tool = args.value("tool").toString();
+            if (!tool.isEmpty() && tool != "orbit" && tool != "zoom" &&
+                tool != "pan")
+                throw std::invalid_argument("Unknown navigation tool");
+            for (const auto* key : {"panel_width", "scene_height"})
+                if (args.value(key).toInteger() > 65535)
+                    throw std::invalid_argument("Layout size exceeds 65535");
+            if (args.value("reset_layout").toBool()) reset_layout();
+            if (args.value("show_viewport").toBool()) show_viewport();
+            set_focus(args.value("focus").toBool(focused_));
+            if (args.contains("panel_width"))
+                resizeDocks({inspector_},
+                            {args.value("panel_width").toInt()},
+                            Qt::Horizontal);
+            if (args.contains("scene_height"))
+                inspector_->set_scene_height(
+                    args.value("scene_height").toInt());
+            set_navigation(
+                tool.isEmpty() ? viewport_->navigation().tool : tool,
+                args.value("compass").toBool(viewport_->navigation().compass));
+            return workspace();
+        });
+    add("scene.open_path",
+        "Open a local PLY, COLMAP sparse directory or dataset root.",
+        {{"path", "string", "Local path, including paths in workspace.recent"}},
+        [this](const auto& args) {
+            return open_path(args.value("path").toString());
+        });
     add("viewer.set_inspector",
         "Select a sidebar page or filter the camera tree.",
         {{"page",
@@ -619,8 +904,10 @@ void ViewerWindow::register_tools(McpServer& server) {
           0},
          {"expanded", "boolean", "Expand camera tree", false}},
         [this](const auto& args) {
-            if (args.contains("page"))
+            if (args.contains("page")) {
+                set_focus(false);
                 inspector_->set_page(args.value("page").toString());
+            }
             auto current = inspector_->state();
             inspector_->set_scene(
                 args.value("filter").toString(

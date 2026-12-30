@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace zsplat::viewer {
@@ -11,6 +12,7 @@ namespace {
 #include "lines_frag.h"
 #include "lines_vert.h"
 #include "merge_comp.h"
+#include "overlay_frag.h"
 #include "project_comp.h"
 #include "radix_count_comp.h"
 #include "radix_scan_comp.h"
@@ -108,7 +110,8 @@ auto display_pipeline(VkDevice device,
                       VkShaderModule vertex,
                       VkShaderModule fragment,
                       bool guides,
-                      bool srgb) {
+                      bool srgb,
+                      bool overlay = false) {
     VkPipelineShaderStageCreateInfo stages[] = {
         stage(VK_SHADER_STAGE_VERTEX_BIT, vertex),
         stage(VK_SHADER_STAGE_FRAGMENT_BIT, fragment)};
@@ -155,6 +158,13 @@ auto display_pipeline(VkDevice device,
     attachment.colorWriteMask =
         VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    if (overlay) {
+        attachment.blendEnable = VK_TRUE;
+        attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    }
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
     blend.attachmentCount = 1;
@@ -191,7 +201,7 @@ auto display_pipeline(VkDevice device,
 
 GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
     const auto device = context_.device();
-    std::array<VkDescriptorSetLayoutBinding, 8> bindings{};
+    std::array<VkDescriptorSetLayoutBinding, 9> bindings{};
     const uint32_t binding_count = context.supports_radix_sort() ? 8 : 7;
     for (uint32_t i = 0; i < binding_count; ++i) {
         bindings[i].binding = i;
@@ -205,7 +215,12 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
     bindings[5].stageFlags |= VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo descriptors{};
     descriptors.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    descriptors.bindingCount = binding_count;
+    auto& hud = bindings[binding_count];
+    hud.binding = 8;
+    hud.descriptorCount = 1;
+    hud.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    hud.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    descriptors.bindingCount = binding_count + 1;
     descriptors.pBindings = bindings.data();
     VkDescriptorSetLayout descriptor_layout = VK_NULL_HANDLE;
     check_vk(vkCreateDescriptorSetLayout(
@@ -228,7 +243,7 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
 
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding_count - 1}};
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding_count}};
     VkDescriptorPoolCreateInfo pool{};
     pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pool.maxSets = 1;
@@ -637,10 +652,33 @@ std::vector<float> GaussianRaster::read_rgb() {
     return rgb;
 }
 
+void GaussianRaster::set_overlay(const void* data, VkDeviceSize bytes) {
+    overlay_rects_ = {};
+    if (!bytes) return;
+    static_assert(sizeof(overlay_rects_) == 32);
+    ZT_CHECK(bytes >= sizeof(overlay_rects_), "Missing overlay rectangles");
+    std::memcpy(overlay_rects_.data(), data, sizeof(overlay_rects_));
+    if (bytes > overlay_pixels_.size()) {
+        overlay_pixels_ =
+            Buffer(context_, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        descriptor(8, overlay_pixels_);
+    }
+    overlay_pixels_.write(data, bytes);
+}
+
 void GaussianRaster::create_display(VkRenderPass pass, bool srgb) {
     const auto device = context_.device();
     const auto vertex = shader(device, screen_vert);
     const auto fragment = shader(device, screen_frag);
+    const auto overlay_fragment = shader(device, overlay_frag);
+    overlay_ = display_pipeline(device,
+                                layout_.get(),
+                                pass,
+                                vertex.get(),
+                                overlay_fragment.get(),
+                                false,
+                                srgb,
+                                true);
     const auto line_vertex = shader(device, lines_vert);
     const auto line_fragment = shader(device, lines_frag);
     screen_ = display_pipeline(
@@ -655,6 +693,7 @@ void GaussianRaster::create_display(VkRenderPass pass, bool srgb) {
 }
 
 void GaussianRaster::release_display() {
+    overlay_.reset();
     lines_.reset();
     screen_.reset();
 }
@@ -686,6 +725,14 @@ void GaussianRaster::record_display(VkCommandBuffer cmd,
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lines_.get());
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &offset);
         vkCmdDraw(cmd, guide_count_, 1, 0, 0);
+    }
+    if (overlay_rects_[0].extent.width) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, overlay_.get());
+        for (const auto& rect : overlay_rects_) {
+            if (!rect.extent.width) continue;
+            vkCmdSetScissor(cmd, 0, 1, &rect);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
     }
 }
 

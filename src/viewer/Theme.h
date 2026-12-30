@@ -25,6 +25,13 @@ inline void apply_theme(QApplication& app) {
     app.setPalette(palette);
     app.setStyleSheet(R"(
         QWidget { font-size: 13px; }
+        QWidget#welcome { background: #191c22; }
+        QLabel#brand { font-size: 32px; font-weight: 700; color: #edf3ff; }
+        QLabel#hint { color: #a4b1c5; }
+        QPushButton#recent { text-align: left; padding: 7px 12px; background: #242932; }
+        QPushButton#recent:hover { background: #303c51; }
+        QPushButton:flat { color: #8bbfff; background: transparent; }
+        QLabel#stats { color: #95c4fc; }
         QMainWindow, QStatusBar, QMenuBar { background: #171a1f; }
         QMenuBar::item { padding: 6px 11px; }
         QMenuBar::item:selected, QToolButton:hover, QPushButton:hover { background: #3b4251; }

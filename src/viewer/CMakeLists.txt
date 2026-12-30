@@ -3,7 +3,7 @@ find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
 find_program(ZSPLAT_GLSLC glslc REQUIRED)
 
 set(shader_headers)
-foreach(shader project.comp sort.comp merge.comp composite.comp screen.vert screen.frag
+foreach(shader project.comp sort.comp merge.comp composite.comp screen.vert screen.frag overlay.frag
                lines.vert lines.frag radix/count.comp radix/scan.comp radix/scatter.comp)
     string(REPLACE "." "_" name "${shader}")
     string(REPLACE "/" "_" name "${name}")
@@ -29,7 +29,7 @@ target_include_directories(zsplat_viewer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_
 target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
                       PRIVATE zt::warnings)
 
-add_executable(zsplat_viewer Main.cpp Inspector.cpp Viewport.cpp McpServer.cpp)
+add_executable(zsplat_viewer Main.cpp Inspector.cpp Viewport.cpp ViewportOverlay.cpp Welcome.cpp McpServer.cpp)
 qt_add_resources(zsplat_viewer viewer_icons PREFIX "/" FILES
     icons/folder.svg icons/camera.svg icons/frame.svg icons/guides.svg
     icons/down.svg icons/up.svg)

@@ -68,6 +68,10 @@ public:
         return interop_device_;
     }
     const VkPhysicalDeviceLimits& limits() const { return limits_; }
+    struct MemoryBudget {
+        uint64_t used = 0, budget = 0;
+    };
+    MemoryBudget memory_budget() const;
     bool supports_radix_sort() const { return radix_sort_; }
     uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags flags) const;
 
@@ -89,6 +93,7 @@ private:
     bool owns_instance_;
     uint32_t instance_version_;
     std::optional<DeviceUuid> interop_device_;
+    bool has_budget_ = false;
     bool radix_sort_ = false;
     uint32_t family_ = 0;
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;

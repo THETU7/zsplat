@@ -57,7 +57,8 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
         ZT_CHECK(publish_every > 0, "Preview interval must be positive");
         const auto stream = zt::cuda::GetStream();
         std::optional<uint64_t> published;
-        uint64_t target = 0;
+        uint64_t target = 0, first_step = 0;
+        std::chrono::steady_clock::time_point started;
         const auto publish = [&](const Trainer& trainer) {
             const auto iteration = trainer.iteration();
             if (exchange.try_publish(trainer.active_cloud(), iteration, stream))
@@ -70,7 +71,9 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
         hooks.ready = [&](const std::vector<ColmapTrainingView>& views,
                           const zt::Tensor& points,
                           const Trainer& trainer) {
-            target = trainer.iteration() + config.steps;
+            first_step = trainer.iteration();
+            started = std::chrono::steady_clock::now();
+            target = first_step + config.steps;
             const auto count = trainer.active_cloud().size();
             {
                 const std::lock_guard<std::mutex> lock(mutex_);
@@ -120,6 +123,11 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
             {
                 const std::lock_guard<std::mutex> lock(mutex_);
                 progress_.iteration = step.iteration;
+                const std::chrono::duration<double> elapsed =
+                    std::chrono::steady_clock::now() - started;
+                if (elapsed.count() > 0)
+                    progress_.steps_per_second =
+                        (step.iteration - first_step) / elapsed.count();
                 progress_.degree = trainer.active_sh_degree();
                 progress_.rates =
                     training_schedule(trainer.options(), step.iteration, 3)

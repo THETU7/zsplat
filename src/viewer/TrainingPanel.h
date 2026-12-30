@@ -36,6 +36,7 @@ public:
     ~TrainingPanel() override;
 
     std::function<void(bool)> show_panel;
+    std::function<void()> show_viewport;
     void populate_menu(QMenu* menu);
     QJsonObject open_output(const QString& id = {});
     std::function<void(const QString&)> status_changed;

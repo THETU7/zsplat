@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "DisplaySettings.h"
+#include "ViewportOverlay.h"
 #include "zsplat/Raster.h"
 
 namespace zsplat::viewer {
@@ -40,6 +41,13 @@ public:
     const RenderOptions& render_options() const { return render_options_; }
     void set_display(const DisplaySettings& display,
                      const RenderOptions& options);
+    void set_navigation(const QString& tool, bool compass, bool visible);
+    const ViewportOverlay& navigation() const { return overlay_; }
+    std::function<void()> toggle_focus;
+    struct Performance {
+        uint64_t used = 0, budget = 0;
+    };
+    Performance memory() const;
     void set_fov(double degrees);
     double fov() const;
     int64_t model_count() const { return model_count_; }
@@ -78,7 +86,9 @@ protected:
     bool event(QEvent* event) override;
     void exposeEvent(QExposeEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
 
@@ -113,6 +123,8 @@ private:
     float model_radius_ = 1;
     float distance_ = 3;
     DisplaySettings display_;
+    ViewportOverlay overlay_;
+    bool tool_pressed_ = false;
     int64_t model_count_ = 0;
     int model_degree_ = 0;
     std::optional<float> vertical_fov_;

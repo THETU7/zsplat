@@ -120,6 +120,26 @@ Inspector::Inspector(Viewport& viewport, QWidget* parent)
     refresh();
 }
 
+int Inspector::scene_height() const {
+    return static_cast<QSplitter*>(widget())->sizes().first();
+}
+
+void Inspector::set_scene_height(int height) {
+    auto* split = static_cast<QSplitter*>(widget());
+    split->setSizes(
+        {height, std::max(1, split->height() - height - split->handleWidth())});
+}
+
+QByteArray Inspector::split_state() const {
+    return static_cast<QSplitter*>(widget())->saveState();
+}
+
+void Inspector::restore_split(const QByteArray& state) {
+    auto* split = static_cast<QSplitter*>(widget());
+    if (state.isEmpty() || !split->restoreState(state))
+        split->setSizes({205, 560});
+}
+
 void Inspector::add_training(QWidget* training) {
     tabs_->insertTab(0, training, tr("Training"));
     tabs_->setCurrentWidget(training);

@@ -30,6 +30,8 @@ public:
     void record_composite(VkCommandBuffer cmd) const;
     std::vector<float> read_rgb();
 
+    // Two VkRect2D headers followed by tightly packed RGBA8 pixels.
+    void set_overlay(const void* data, VkDeviceSize bytes);
     void create_display(VkRenderPass pass, bool srgb);
     void release_display();
     void record_display(VkCommandBuffer cmd, VkExtent2D output) const;
@@ -66,13 +68,14 @@ private:
     VulkanContext& context_;
     Buffer camera_, model_, projected_, bins_, merge_bins_, counter_,
         counter_readback_;
-    Buffer image_, guides_, radix_scratch_;
+    Buffer image_, guides_, radix_scratch_, overlay_pixels_;
+    std::array<VkRect2D, 2> overlay_rects_{};
     DeviceObject<VkDescriptorSetLayout, vkDestroyDescriptorSetLayout>
         descriptors_;
     DeviceObject<VkDescriptorPool, vkDestroyDescriptorPool> pool_;
     DeviceObject<VkPipelineLayout, vkDestroyPipelineLayout> layout_;
     DeviceObject<VkPipeline, vkDestroyPipeline> project_, sort_, merge_,
-        composite_, screen_, lines_;
+        composite_, screen_, lines_, overlay_;
     DeviceObject<VkPipeline, vkDestroyPipeline> radix_count_, radix_scan_,
         radix_scatter_;
     VkDescriptorSet set_ = VK_NULL_HANDLE;

@@ -103,6 +103,7 @@ def check_training(client, scene, images, output):
                   density_policy="topk", abs_gradient=True)
     complete = wait_for_task(client, first, "complete")
     history = client.call("training.get_loss_history")
+    assert complete["steps_per_second"] > 0 and complete["eta_seconds"] is None
     assert history["task_id"] == first
     assert history["samples"][-1] == [40, complete["loss"]]
     assert complete["stop_the_pop_binning"]
@@ -243,12 +244,23 @@ def main():
             "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
             "viewer.get_state", "viewport.set_guides", "viewport.capture"} <= tools
     client.call("scene.open_ply", path=str(args.ply.resolve()))
-    assert client.call("viewer.get_state")["mip_variance"] == 0
+    state = client.call("viewer.get_state")
+    assert not state["workspace"]["welcome"] and state["mip_variance"] == 0
+    assert state["workspace"]["recent"][0] == str(args.ply.resolve())
+    assert state["performance"]["fps"] >= 0
+    workspace = "viewer.set_workspace"
+    client.call(workspace, tool="unknown", error="invalid_argument")
+    assert client.call(workspace, tool="pan", compass=False)["tool"] == "pan"
+    assert client.call(workspace, focus=True)["focus"]
+    assert client.call("viewer.get_state")["inspector"]["page"] == "hidden"
+    restored = client.call(workspace, focus=False, tool="orbit", compass=True)
+    assert not restored["focus"] and restored["compass"]
+    assert client.call("viewer.get_state")["inspector"]["page"] == "rendering"
     client.call("viewport.set_mip_variance", mip_variance=-1, error="invalid_argument")
     client.call("viewport.set_mip_variance", mip_variance=0.1)
     assert abs(client.call("viewer.get_state")["mip_variance"] - 0.1) < 1e-6
     client.call("viewport.set_mip_variance", mip_variance=0)
-    client.call("scene.open_colmap", path=str(args.sparse.resolve()))
+    client.call("scene.open_path", path=str(args.sparse.resolve()))
     cameras = client.call("camera.list")["cameras"]
     camera_id = cameras[0]["camera_id"]
     client.call("camera.jump_to", camera_id=max(camera["camera_id"] for camera in cameras) + 1,

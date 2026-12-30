@@ -92,6 +92,22 @@ CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显
 `training.open_output` 只接受已完成任务的 ID（默认最近任务），由桌面打开
 保存目录。返回值表示系统接受了打开请求，产物路径以任务状态为准。
 
+### 工作区和性能
+
+- `viewer.get_state.workspace` 包含欢迎页状态、最近路径、左键工具、方向指示器、
+  专注模式以及侧栏宽度和场景区高度。`scene.open_path` 和拖放、最近路径按钮
+  共用加载逻辑。传入 PLY、COLMAP 稀疏目录或数据集根目录即可退出欢迎页。
+  仅进入空视口可调用 `viewer.set_workspace` 并传入 `show_viewport=true`。
+- `viewer.set_workspace` 的 `tool` 取 `orbit`、`pan` 或 `zoom`。
+  `compass` 控制指示器，`focus` 切换专注模式，`reset_layout=true` 重置布局。
+  `panel_width` 和 `scene_height` 为逻辑像素，实际值受窗口大小和控件最小尺寸限制。
+  直接操作相机仍使用 `camera.orbit`、`camera.pan`、`camera.zoom` 和
+  `camera.frame_model`。浮动控件与指示器会出现在 `viewport.capture` 的呈现帧中。
+  如需纯模型画面，开启专注模式并通过 `viewport.set_guides` 隐藏辅助线。
+- `viewer.get_state.performance` 返回 `fps`、`device_local_bytes` 和
+  `budget_bytes`。预算为零表示未取得 Vulkan 内存预算。训练任务状态还包含
+  `steps_per_second` 和 `eta_seconds`，没有运行中的有效速度时 ETA 为空。
+
 ### 场景树与预览设置
 
 - `viewer.set_inspector` 设置 `page`（`rendering`、`training`、`hidden`）、

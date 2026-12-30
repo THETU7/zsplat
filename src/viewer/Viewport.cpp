@@ -4,10 +4,12 @@
 #include <cmath>
 #include <limits>
 #include <QEvent>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
 #include <QTimer>
 #include <QtMath>
+#include <QToolTip>
 #include <stdexcept>
 
 #include "GaussianRaster.h"
@@ -235,6 +237,9 @@ public:
 
     ~FramePresenter() { vkDeviceWaitIdle(context_.device()); }
 
+    VulkanContext::MemoryBudget memory() const {
+        return context_.memory_budget();
+    }
     GaussianRaster& raster() { return raster_; }
     const std::optional<DeviceUuid>& interop_device() const {
         return context_.interop_device();
@@ -448,6 +453,22 @@ Viewport::Viewport(QVulkanInstance& instance) {
 
 Viewport::~Viewport() = default;
 
+Viewport::Performance Viewport::memory() const {
+    if (!presenter_) return {};
+    const auto budget = presenter_->memory();
+    return {budget.used, budget.budget};
+}
+
+void Viewport::set_navigation(const QString& tool, bool compass, bool visible) {
+    if (tool != "orbit" && tool != "pan" && tool != "zoom")
+        throw std::invalid_argument("Unknown navigation tool");
+    overlay_.tool = tool;
+    overlay_.compass = compass;
+    overlay_.visible = visible;
+    overlay_.dirty = true;
+    requestUpdate();
+}
+
 void Viewport::set_mip_variance(float value) {
     if (!std::isfinite(value) || value < 0)
         throw std::invalid_argument(
@@ -510,6 +531,7 @@ ModelExchange& Viewport::begin_training(int cuda_ordinal) {
         if (model_) next->raster().set_cloud(*model_);
         exchange_.reset();
         presenter_ = std::move(next);
+        overlay_.dirty = true;
         exchange_ = std::move(exchange);
         guides_dirty_ = true;
     } else {
@@ -743,6 +765,7 @@ void Viewport::draw() {
     try {
         if (!presenter_) {
             presenter_ = std::make_unique<FramePresenter>(*this);
+            overlay_.dirty = true;
             if (model_) presenter_->raster().set_cloud(*model_);
             guides_dirty_ = true;
         }
@@ -758,6 +781,8 @@ void Viewport::draw() {
         if (extent.width && extent.height) {
             if (capture_ && !presenter_->can_capture())
                 cancel_capture("The Vulkan surface does not support readback");
+            overlay_.update(
+                presenter_->raster(), size(), devicePixelRatio(), orientation_);
             QImage captured;
             const bool drawn =
                 presenter_->draw(camera(extent.width, extent.height),
@@ -823,25 +848,84 @@ void Viewport::exposeEvent(QExposeEvent*) {
 
 void Viewport::resizeEvent(QResizeEvent*) { requestUpdate(); }
 
+void Viewport::keyPressEvent(QKeyEvent* event) {
+    // Native window containers can receive key presses directly, bypassing
+    // the parent widget's action shortcuts.
+    if (event->modifiers() == Qt::NoModifier) {
+        if (event->key() == Qt::Key_F11 ||
+            (event->key() == Qt::Key_Escape && !overlay_.visible)) {
+            if (!event->isAutoRepeat() && toggle_focus) toggle_focus();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_F) {
+            frame_model();
+            event->accept();
+            return;
+        }
+    }
+    QWindow::keyPressEvent(event);
+}
+
 void Viewport::mousePressEvent(QMouseEvent* event) {
     pointer_ = event->position();
+    const int hit = overlay_.hit(pointer_.toPoint());
+    if (event->button() != Qt::LeftButton || hit < 0) return;
+    tool_pressed_ = true;
+    if (hit == 3)
+        frame_model();
+    else if (hit == 4 && toggle_focus)
+        toggle_focus();
+    else if (hit < 3)
+        set_navigation(hit == 0   ? "orbit"
+                       : hit == 1 ? "pan"
+                                  : "zoom",
+                       overlay_.compass,
+                       true);
 }
+
+void Viewport::mouseReleaseEvent(QMouseEvent*) { tool_pressed_ = false; }
 
 void Viewport::mouseMoveEvent(QMouseEvent* event) {
     const QPointF delta = event->position() - pointer_;
     pointer_ = event->position();
+    if (tool_pressed_) return;
+    if (!event->buttons()) {
+        const int index = overlay_.hit(pointer_.toPoint());
+        if (index != overlay_.hover) {
+            overlay_.hover = index;
+            overlay_.dirty = true;
+            requestUpdate();
+            if (index < 0)
+                QToolTip::hideText();
+            else {
+                const QString labels[] = {tr("Orbit"),
+                                          tr("Pan"),
+                                          tr("Zoom"),
+                                          tr("Frame model (F)"),
+                                          tr("Focus view (F11 to exit)")};
+                QToolTip::showText(event->globalPosition().toPoint(),
+                                   labels[index]);
+            }
+        }
+        return;
+    }
     if (delta.isNull()) return;
     if (event->buttons().testFlag(Qt::RightButton) ||
         event->buttons().testFlag(Qt::MiddleButton) ||
         (event->buttons().testFlag(Qt::LeftButton) &&
-         event->modifiers().testFlag(Qt::ShiftModifier))) {
+         (overlay_.tool == "pan" ||
+          event->modifiers().testFlag(Qt::ShiftModifier)))) {
         try {
             pan(delta.x(), delta.y());
         } catch (const std::invalid_argument& error) {
             if (report_error) report_error(QString::fromUtf8(error.what()));
         }
     } else if (event->buttons().testFlag(Qt::LeftButton)) {
-        orbit(-0.35 * delta.x(), 0.35 * delta.y());
+        if (overlay_.tool == "zoom")
+            zoom(std::exp(std::clamp(delta.y() * 0.01, -10., 10.)));
+        else
+            orbit(-0.35 * delta.x(), 0.35 * delta.y());
     }
 }
 

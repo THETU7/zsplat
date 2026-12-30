@@ -450,6 +450,7 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
     if (!config.checkpoint.empty())
         config.checkpoint = std::filesystem::absolute(config.checkpoint);
     config.device = zt::Device(zt::kCUDA, cuda_ordinal_);
+    show_viewport();
     auto& exchange = viewport_.begin_training(cuda_ordinal_);
     session_ =
         std::make_unique<TrainingSession>(config, publish_every, exchange);
