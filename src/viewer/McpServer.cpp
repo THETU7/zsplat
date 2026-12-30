@@ -129,11 +129,16 @@ QJsonObject rpc_result(const QJsonValue& id, const QJsonObject& result) {
     return {{"jsonrpc", "2.0"}, {"id", id}, {"result", result}};
 }
 
-bool valid_argument(const QJsonValue& value, const QString& type) {
+bool valid_argument(const QJsonValue& value, const ToolParameter& parameter) {
+    const auto& type = parameter.type;
     if (type == "string")
-        return value.isString() && !value.toString().trimmed().isEmpty() &&
+        return value.isString() &&
+               value.toString().trimmed().size() >= parameter.minimum &&
                !value.toString().contains(QChar(u'\0'));
-    if (type == "integer") return value.isDouble() && value.toInteger(-1) > 0;
+    if (type == "integer")
+        return value.isDouble() &&
+               value.toInteger(static_cast<qint64>(parameter.minimum) - 1) >=
+                   parameter.minimum;
     if (type == "number")
         return value.isDouble() && std::isfinite(value.toDouble());
     return type == "boolean" && value.isBool();
@@ -203,8 +208,8 @@ void McpServer::add_tool(QString name,
     for (const auto& parameter : parameters) {
         QJsonObject schema{{"type", parameter.type},
                            {"description", parameter.description}};
-        if (parameter.type == "integer") schema["minimum"] = 1;
-        if (parameter.type == "string") schema["minLength"] = 1;
+        if (parameter.type == "integer") schema["minimum"] = parameter.minimum;
+        if (parameter.type == "string") schema["minLength"] = parameter.minimum;
         properties[parameter.name] = schema;
         if (parameter.required) required.append(parameter.name);
     }
@@ -302,7 +307,7 @@ void McpServer::dispatch(QTcpSocket& socket, const QByteArray& body) {
         for (const auto& parameter : tool->parameters) {
             const auto value = remaining.take(parameter.name);
             if (value.isUndefined() && !parameter.required) continue;
-            if (!valid_argument(value, parameter.type)) {
+            if (!valid_argument(value, parameter)) {
                 tool_error(reply,
                            "invalid_argument",
                            "Invalid or missing argument: " + parameter.name);

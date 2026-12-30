@@ -1,9 +1,9 @@
 #pragma once
 
 #include <memory>
-#include <QDockWidget>
 #include <QJsonObject>
 #include <QMap>
+#include <QWidget>
 
 #include "TrainingSession.h"
 
@@ -30,11 +30,12 @@ struct TrainingTask {
     bool can_stop = false;
 };
 
-class TrainingPanel final : public QDockWidget {
+class TrainingPanel final : public QWidget {
 public:
     TrainingPanel(Viewport& viewport, int cuda_ordinal, QWidget* parent);
     ~TrainingPanel() override;
 
+    std::function<void(bool)> show_panel;
     void populate_menu(QMenu* menu);
     QJsonObject open_output(const QString& id = {});
     std::function<void(const QString&)> status_changed;

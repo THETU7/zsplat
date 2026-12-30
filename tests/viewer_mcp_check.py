@@ -254,6 +254,7 @@ def main():
     client.call("camera.jump_to", camera_id=max(camera["camera_id"] for camera in cameras) + 1,
                 error="invalid_argument")
     state = client.call("camera.jump_to", camera_id=camera_id)
+    client.call("viewport.set_guides", visible=True)
     frame, with_guides = client.capture()
     assert frame["frame_id"] > state["frame_id"]
     assert frame["camera_id"] == camera_id and frame["model_iteration"] is None
@@ -261,6 +262,37 @@ def main():
     client.call("viewport.set_guides", visible=False)
     _, without_guides = client.capture()
     assert with_guides != without_guides
+    panel = client.call("viewer.set_inspector", page="rendering",
+                        filter=cameras[0]["name"].lower(), expanded=True)
+    assert panel["page"] == "rendering" and panel["expanded"]
+    assert cameras[0] in client.call("camera.list", filter=panel["filter"])["cameras"]
+    client.call("viewer.set_inspector", filter="", expanded=False)
+    assert not client.call("viewer.get_state")["inspector"]["expanded"]
+    client.call("viewer.set_inspector", expanded=True)
+    render = "viewport.set_rendering"
+    initial = client.call("viewer.get_state")["rendering"]
+    for invalid in ({"near_plane": 1, "far_plane": 0.5, "grid": True},
+                    {"background": "red"}, {"sh_degree": 4}, {"render_scale": 0}):
+        client.call(render, error="invalid_argument", **invalid)
+    assert client.call("viewer.get_state")["rendering"] == initial
+    client.call(render, model_visible=False, background="#152437")
+    _, blank = client.capture()
+    client.call(render, grid=True)
+    assert client.call("viewer.get_state")["guides_visible"]
+    current = client.call(render, grid=False, model_visible=True, sh_degree=0,
+                          render_scale=0.5, near_plane=0.3, far_plane=1000)
+    assert current["sh_degree"] == 0 and current["background"] == "#152437"
+    scaled, _ = client.capture()
+    assert (frame["width"], frame["height"]) == (scaled["width"], scaled["height"])
+    client.call(render, near_plane=0.2, far_plane=0, render_scale=1, sh_degree=-1,
+                model_visible=False)
+    assert client.capture()[1] == blank
+    client.call(render, model_visible=True, background=initial["background"])
+    client.call("camera.set_fov", degrees=180, error="invalid_argument")
+    changed = client.call("camera.set_fov", degrees=60)
+    assert changed["camera"]["camera_id"] is None
+    assert abs(changed["rendering"]["vertical_fov"] - 60) < 1e-4
+    client.call("camera.jump_to", camera_id=camera_id)
     client.call("viewport.set_guides", visible=True)
     orbit = client.call("camera.orbit", yaw_degrees=12, pitch_degrees=4)["camera"]
     assert orbit["camera_id"] is None

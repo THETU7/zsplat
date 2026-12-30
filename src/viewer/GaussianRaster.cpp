@@ -31,8 +31,9 @@ struct CameraData {
     std::array<float, 4> intrinsics;
     std::array<uint32_t, 4> dimensions;
     std::array<float, 4> background;
+    std::array<float, 4> clipping;
 };
-static_assert(sizeof(CameraData) == 112);
+static_assert(sizeof(CameraData) == 128);
 
 CameraData camera_data(const PinholeCamera& camera,
                        const RenderOptions& options,
@@ -447,7 +448,8 @@ void GaussianRaster::dispatch_linear(VkCommandBuffer cmd,
 }
 
 void GaussianRaster::prepare(const PinholeCamera& camera,
-                             const RenderOptions& options) {
+                             const RenderOptions& options,
+                             const DisplaySettings& display) {
     const auto& intrinsics = camera.intrinsics();
     ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0 &&
                  intrinsics.width <= std::numeric_limits<int32_t>::max() &&
@@ -477,7 +479,12 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
         grid_ = grid;
     }
 
-    const auto data = camera_data(camera, options, extent_, grid_);
+    auto data = camera_data(camera, options, extent_, grid_);
+    const auto degree = display.sh_degree < 0 ? 3 : display.sh_degree;
+    data.clipping = {display.near_plane,
+                     display.far_plane,
+                     static_cast<float>((degree + 1) * (degree + 1)),
+                     0};
     camera_.write(&data, sizeof(data));
     if (!shared_cloud_ && !model_.get()) {
         model_ = storage(sizeof(float));
@@ -494,7 +501,7 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
     }
 
     instances_ = 0;
-    if (count_ == 0) return;
+    if (!display.model || count_ == 0) return;
     for (;;) {
         VkCommandBuffer cmd = context_.begin();
         vkCmdFillBuffer(cmd, counter_.get(), 0, VK_WHOLE_SIZE, 0);
@@ -652,14 +659,15 @@ void GaussianRaster::release_display() {
     screen_.reset();
 }
 
-void GaussianRaster::record_display(VkCommandBuffer cmd) const {
+void GaussianRaster::record_display(VkCommandBuffer cmd,
+                                    VkExtent2D output) const {
     const VkViewport viewport{0,
                               0,
-                              static_cast<float>(extent_.width),
-                              static_cast<float>(extent_.height),
+                              static_cast<float>(output.width),
+                              static_cast<float>(output.height),
                               0,
                               1};
-    const VkRect2D scissor{{0, 0}, extent_};
+    const VkRect2D scissor{{0, 0}, output};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindDescriptorSets(cmd,

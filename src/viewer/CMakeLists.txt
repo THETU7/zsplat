@@ -29,7 +29,7 @@ target_include_directories(zsplat_viewer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_
 target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
                       PRIVATE zt::warnings)
 
-add_executable(zsplat_viewer Main.cpp Viewport.cpp McpServer.cpp)
+add_executable(zsplat_viewer Main.cpp Inspector.cpp Viewport.cpp McpServer.cpp)
 qt_add_resources(zsplat_viewer viewer_icons PREFIX "/" FILES
     icons/folder.svg icons/camera.svg icons/frame.svg icons/guides.svg
     icons/down.svg icons/up.svg)

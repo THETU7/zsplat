@@ -65,7 +65,7 @@ QLineEdit* path_field(QFormLayout& form,
 TrainingPanel::TrainingPanel(Viewport& viewport,
                              int cuda_ordinal,
                              QWidget* parent)
-    : QDockWidget(tr("Training"), parent),
+    : QWidget(parent),
       viewport_(viewport),
       cuda_ordinal_(cuda_ordinal),
       state_(new QLabel),
@@ -81,13 +81,7 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
       start_(new QPushButton(tr("▶   Start training"))),
       stop_(new QPushButton(tr("Stop training"))),
       timer_(new QTimer(this)) {
-    setFeatures(QDockWidget::DockWidgetClosable);
-    auto* title = new QLabel(tr("Training"));
-    title->setObjectName("title");
-    setTitleBarWidget(title);
-    setMinimumWidth(368);
-    auto* content = new QWidget(this);
-    auto* layout = new QVBoxLayout(content);
+    auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(10, 8, 10, 10);
     auto* scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
@@ -141,7 +135,7 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
     });
     layout->addWidget(artifacts_);
     artifacts_->hide();
-    setWidget(content);
+
     set_status(tr("Ready"));
     stop_->setEnabled(false);
     timer_->setInterval(33);
@@ -187,7 +181,7 @@ QJsonObject TrainingPanel::panel_state() const {
 
 QJsonObject TrainingPanel::set_panel(const QString& section, bool visible) {
     if (section.isEmpty())
-        setVisible(visible);
+        show_panel(visible);
     else if (auto* button = sections_.value(section))
         button->setChecked(visible);
     else
@@ -461,8 +455,7 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
         std::make_unique<TrainingSession>(config, publish_every, exchange);
     task_ = {};
     task_.id = QStringLiteral("training-%1").arg(++next_task_id_);
-    show();
-    raise();
+    show_panel(true);
     artifacts_->hide();
     density_->hide();
     loss_->setToolTip({});

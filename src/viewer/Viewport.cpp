@@ -7,6 +7,7 @@
 #include <QMouseEvent>
 #include <QPlatformSurfaceEvent>
 #include <QTimer>
+#include <QtMath>
 #include <stdexcept>
 
 #include "GaussianRaster.h"
@@ -333,8 +334,22 @@ public:
 
     bool draw(const PinholeCamera& camera,
               const RenderOptions& options,
+              const DisplaySettings& display,
               QImage* capture) {
-        raster_.prepare(camera, options);
+        auto k = camera.intrinsics();
+        const auto width =
+            std::max(1LL, std::llround(k.width * display.render_scale));
+        const auto height =
+            std::max(1LL, std::llround(k.height * display.render_scale));
+        const float sx = static_cast<float>(width) / k.width;
+        const float sy = static_cast<float>(height) / k.height;
+        k.width = width;
+        k.height = height;
+        k.fx *= sx;
+        k.fy *= sy;
+        k.cx *= sx;
+        k.cy *= sy;
+        raster_.prepare(PinholeCamera(k, camera.pose()), options, display);
         Buffer readback;
         if (capture) {
             *capture = QImage(frame_size(), QImage::Format_RGBA8888);
@@ -376,7 +391,7 @@ public:
         begin.framebuffer = image.framebuffer.get();
         begin.renderArea = {{0, 0}, extent_};
         vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-        raster_.record_display(cmd);
+        raster_.record_display(cmd, extent_);
         vkCmdEndRenderPass(cmd);
         if (capture) {
             copy_frame(cmd, image.handle, extent_, readback.get());
@@ -449,6 +464,8 @@ void Viewport::set_model(GaussianCloud cloud) {
     displayed_iteration_.reset();
 #endif
     update_bounds(cloud.means());
+    model_count_ = cloud.size();
+    model_degree_ = cloud.sh_degree();
     model_ = std::move(cloud);
     render_options_ = {1.0F, {0.06F, 0.07F, 0.08F}};
     frame_model();
@@ -513,6 +530,9 @@ void Viewport::poll_training() {
             preview_iteration_ = model->iteration;
             published_at_ = model->published_at;
             model_.reset();
+            model_count_ = model->count;
+            model_degree_ = model->sh_degree;
+            if (model_changed) model_changed();
             requestUpdate();
         }
     }
@@ -546,6 +566,7 @@ void Viewport::set_cameras(std::vector<PinholeCamera> cameras) {
 
 void Viewport::jump_to(size_t index) {
     const auto& target = cameras_.at(index);
+    vertical_fov_.reset();
     dataset_intrinsics_ = target.intrinsics();
     dataset_pose_ = target.pose();
     selected_ = index;
@@ -566,14 +587,37 @@ void Viewport::frame_model() {
     distance_ = 3.5F * model_radius_ + 0.25F;
     dataset_pose_.reset();
     dataset_intrinsics_.reset();
+    vertical_fov_.reset();
     selected_.reset();
     guides_dirty_ = true;
     requestUpdate();
     if (camera_changed) camera_changed();
 }
 
-void Viewport::show_guides(bool visible) {
-    guides_visible_ = visible;
+double Viewport::fov() const {
+    const auto k = current_camera().intrinsics();
+    return 2 * qRadiansToDegrees(std::atan(0.5 * k.height / k.fy));
+}
+
+void Viewport::set_fov(double degrees) {
+    if (!std::isfinite(degrees) || degrees < 1 || degrees > 179)
+        throw std::invalid_argument("Vertical FOV must be 1–179 degrees");
+    vertical_fov_ = static_cast<float>(degrees);
+    dataset_intrinsics_.reset();
+    free_camera();
+}
+
+void Viewport::set_display(const DisplaySettings& display,
+                           const RenderOptions& options) {
+    if (!(display.near_plane >= 0.001F && display.near_plane <= 1e6F) ||
+        !(display.far_plane == 0 || (display.far_plane > display.near_plane &&
+                                     display.far_plane <= 1e7F)) ||
+        !(display.render_scale >= 0.25F && display.render_scale <= 1) ||
+        display.sh_degree < -1 || display.sh_degree > 3)
+        throw std::invalid_argument(
+            "Invalid clipping planes, render scale or SH degree");
+    display_ = display;
+    render_options_ = options;
     guides_dirty_ = true;
     requestUpdate();
 }
@@ -586,8 +630,7 @@ bool Viewport::has_model() const {
 }
 
 PinholeCamera Viewport::current_camera() const {
-    const auto size_px =
-        presenter_ ? presenter_->frame_size() : size() * devicePixelRatio();
+    const auto size_px = size() * devicePixelRatio();
     return camera(static_cast<uint32_t>(std::max(1, size_px.width())),
                   static_cast<uint32_t>(std::max(1, size_px.height())));
 }
@@ -610,11 +653,23 @@ void Viewport::cancel_capture(const QString& reason) {
 void Viewport::update_guides() {
     if (!presenter_) return;
     std::vector<GuideVertex> vertices;
-    if (guides_visible_) {
+    if (display_.grid) {
+        const float step = model_radius_ / 10;
+        for (int i = -10; i <= 10; ++i) {
+            const float p = i * step;
+            const float r = model_radius_;
+            const std::array<float, 3> color{0.28F, 0.32F, 0.38F};
+            add_line(vertices, {-r, 0, p}, {r, 0, p}, color);
+            add_line(vertices, {p, 0, -r}, {p, 0, r}, color);
+        }
+    }
+    if (display_.axes) {
         const float axis = model_radius_ * 0.2F;
         add_line(vertices, {}, {axis, 0, 0}, {1, 0.25F, 0.25F});
         add_line(vertices, {}, {0, axis, 0}, {0.25F, 1, 0.25F});
         add_line(vertices, {}, {0, 0, axis}, {0.3F, 0.55F, 1});
+    }
+    if (display_.frustums) {
         const float marker_radius = model_radius_ * 0.025F;
         for (size_t i = 0; i < cameras_.size(); ++i) {
             if (selected_ == i) continue;
@@ -655,7 +710,10 @@ void Viewport::update_guides() {
 
 PinholeCamera Viewport::camera(uint32_t width, uint32_t height) const {
     const float w = static_cast<float>(width), h = static_cast<float>(height);
-    const float focal = std::min(w, h) * 0.9F;
+    const float focal =
+        vertical_fov_
+            ? 0.5F * h / std::tan(qDegreesToRadians(*vertical_fov_) * 0.5F)
+            : std::min(w, h) * 0.9F;
     PinholeIntrinsics k{width, height, focal, focal, w * 0.5F, h * 0.5F};
     if (dataset_intrinsics_) {
         const auto& source = *dataset_intrinsics_;
@@ -704,6 +762,7 @@ void Viewport::draw() {
             const bool drawn =
                 presenter_->draw(camera(extent.width, extent.height),
                                  render_options_,
+                                 display_,
                                  capture_ ? &captured : nullptr);
             if (!drawn) return;
             ++frame_id_;

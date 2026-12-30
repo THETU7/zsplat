@@ -11,12 +11,12 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QInputDialog>
 #include <QKeySequence>
 #include <QLabel>
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QRegularExpression>
 #include <QStatusBar>
 #include <QTimer>
 #include <QToolBar>
@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "Inspector.h"
 #include "McpServer.h"
 #include "Theme.h"
 #include "Viewport.h"
@@ -181,13 +182,39 @@ public:
         viewport_->report_error = [this](const QString& error) {
             show_error(error);
         };
+        inspector_ = new Inspector(*viewport_, this);
+        addDockWidget(Qt::RightDockWidgetArea, inspector_);
+        inspector_->jump = [this](int64_t id) { run([&] { jump_to(id); }); };
+        inspector_->frame = [this] {
+            run([this] { viewport_->frame_model(); });
+        };
+        inspector_->change = [this](const QJsonObject& args) {
+            run([&] { set_rendering(args); });
+            inspector_->refresh();
+        };
+        inspector_->mip = [this](float value) {
+            run([&] { set_mip_variance(value); });
+            inspector_->refresh();
+        };
+        inspector_->fov = [this](double degrees) {
+            run([&] { viewport_->set_fov(degrees); });
+            inspector_->refresh();
+        };
+        viewport_->model_changed = [this] {
+            inspector_->update_model(tr("Training"));
+        };
         viewport_->camera_changed = [this] {
+            inspector_->update_camera();
             const auto index = viewport_->selected_camera();
             cameras_->setCurrentIndex(index ? static_cast<int>(*index) : -1);
         };
 
         auto* file = menuBar()->addMenu(tr("&File"));
         auto* view = menuBar()->addMenu(tr("&View"));
+        view->addAction(inspector_->toggleViewAction());
+        view->addAction(tr("Rendering"), this, [this] {
+            inspector_->set_page("rendering");
+        });
         auto* toolbar = addToolBar(tr("Viewer"));
         toolbar->setMovable(false);
         auto* open = file->addAction(tr("Open PLY…"), this, [this] {
@@ -207,16 +234,23 @@ public:
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_ =
             std::make_unique<TrainingPanel>(*viewport_, cuda_ordinal, this);
-        addDockWidget(Qt::RightDockWidgetArea, training_.get());
+        inspector_->add_training(training_.get());
+        training_->show_panel = [this](bool visible) {
+            if (visible)
+                inspector_->set_page("training");
+            else if (training_->isVisible())
+                inspector_->set_page("rendering");
+        };
+        view->addAction(tr("Training panel"), this, [this] {
+            inspector_->set_page("training");
+        });
         auto* train = menuBar()->addMenu(tr("&Training"));
-        auto* toggle = training_->toggleViewAction();
-        toggle->setText(tr("Training panel"));
-        view->addAction(toggle);
         training_->populate_menu(train);
         training_->status_changed = [this](const QString& text) {
             statusBar()->showMessage(text);
         };
-        training_->busy_changed = [open, open_cameras](bool busy) {
+        training_->busy_changed = [this, open, open_cameras](bool busy) {
+            inspector_->set_busy(busy);
             open->setEnabled(!busy);
             open_cameras->setEnabled(!busy);
         };
@@ -270,19 +304,6 @@ public:
         toolbar->addWidget(cameras_);
         view->addAction(frame);
         view->addAction(guides_);
-        view->addAction(tr("Mip filter…"), this, [this] {
-            bool ok = false;
-            const double value =
-                QInputDialog::getDouble(this,
-                                        tr("2D Mip filter"),
-                                        tr("Variance in pixels² (0 = off)"),
-                                        viewport_->mip_variance(),
-                                        0,
-                                        1e6,
-                                        6,
-                                        &ok);
-            if (ok) run([&] { set_mip_variance(static_cast<float>(value)); });
-        });
         connect(cameras_, &QComboBox::activated, this, [this](int index) {
             run([this, index] {
                 jump_to(camera_entries_.at(static_cast<size_t>(index)).id);
@@ -299,6 +320,12 @@ public:
         connect(viewport_, &QWindow::widthChanged, this, dimensions);
         connect(viewport_, &QWindow::heightChanged, this, dimensions);
         connect(viewport_, &QWindow::screenChanged, this, dimensions);
+        connect(viewport_, &QWindow::widthChanged, this, [this] {
+            inspector_->refresh();
+        });
+        connect(viewport_, &QWindow::heightChanged, this, [this] {
+            inspector_->refresh();
+        });
         auto* help = new QLabel(
             tr("Left drag to orbit · Right drag to pan · Scroll to zoom"),
             this);
@@ -319,6 +346,7 @@ public:
         if (!viewport_->has_model())
             throw std::runtime_error("Open a model first");
         viewport_->set_mip_variance(value);
+        inspector_->refresh();
         return {{"mip_variance", viewport_->mip_variance()}};
     }
 
@@ -328,6 +356,8 @@ public:
         const auto count = model.size();
         viewport_->set_model(std::move(model));
         model_path_ = QFileInfo(path).absoluteFilePath();
+        inspector_->update_model(QFileInfo(path).fileName());
+        inspector_->set_page("rendering");
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_->show_static_model();
 #endif
@@ -387,6 +417,10 @@ private:
 
     void set_camera_entries(std::vector<CameraEntry> entries) {
         camera_entries_ = std::move(entries);
+        inspector_->clear_cameras();
+        for (const auto& entry : camera_entries_)
+            inspector_->add_camera(entry.id, entry.name);
+        inspector_->set_scene({}, true);
         cameras_->clear();
         for (const auto& entry : camera_entries_)
             cameras_->addItem(tr("%1 · %2").arg(entry.id).arg(entry.name));
@@ -406,8 +440,53 @@ private:
     }
 
     void set_guides(bool visible) {
-        viewport_->show_guides(visible);
-        guides_->setChecked(visible);
+        set_rendering({{"axes", visible},
+                       {"frustums", visible},
+                       {"grid", visible && viewport_->display().grid}});
+    }
+
+    QJsonObject rendering() const {
+        const auto& d = viewport_->display();
+        const auto& rgb = viewport_->render_options().background;
+        return {{"model_visible", d.model},
+                {"axes", d.axes},
+                {"frustums", d.frustums},
+                {"grid", d.grid},
+                {"near_plane", d.near_plane},
+                {"far_plane", d.far_plane},
+                {"render_scale", d.render_scale},
+                {"sh_degree", d.sh_degree},
+                {"background", QColor::fromRgbF(rgb[0], rgb[1], rgb[2]).name()},
+                {"vertical_fov", viewport_->fov()}};
+    }
+
+    QJsonObject set_rendering(const QJsonObject& args) {
+        auto d = viewport_->display();
+        auto options = viewport_->render_options();
+        d.model = args.value("model_visible").toBool(d.model);
+        d.axes = args.value("axes").toBool(d.axes);
+        d.frustums = args.value("frustums").toBool(d.frustums);
+        d.grid = args.value("grid").toBool(d.grid);
+        d.near_plane =
+            static_cast<float>(args.value("near_plane").toDouble(d.near_plane));
+        d.far_plane =
+            static_cast<float>(args.value("far_plane").toDouble(d.far_plane));
+        d.render_scale = static_cast<float>(
+            args.value("render_scale").toDouble(d.render_scale));
+        d.sh_degree = args.contains("sh_degree")
+                          ? args.value("sh_degree").toInt(-2)
+                          : d.sh_degree;
+        if (args.contains("background")) {
+            const auto name = args.value("background").toString();
+            if (!QRegularExpression("^#[a-fA-F0-9]{6}$").match(name).hasMatch())
+                throw std::invalid_argument("Expected #RRGGBB");
+            const QColor color(name);
+            options.background = {color.redF(), color.greenF(), color.blueF()};
+        }
+        viewport_->set_display(d, options);
+        guides_->setChecked(viewport_->guides_visible());
+        inspector_->refresh();
+        return rendering();
     }
 
     void require_scene_idle() const {
@@ -440,6 +519,7 @@ private:
         qWarning().noquote() << error;
     }
 
+    Inspector* inspector_;
     Viewport* viewport_;
     QComboBox* cameras_;
     QAction* guides_;
@@ -477,6 +557,10 @@ QJsonObject ViewerWindow::state() const {
         {"frame_id", iteration_value(viewport_->frame_id())},
         {"model_iteration", displayed_iteration()},
         {"has_model", viewport_->has_model()},
+        {"model_count", static_cast<qint64>(viewport_->model_count())},
+        {"model_sh_degree", viewport_->model_degree()},
+        {"inspector", inspector_->state()},
+        {"rendering", rendering()},
         {"model_path", model_path_},
         {"colmap_path", colmap_path_},
         {"camera_count", static_cast<qint64>(camera_entries_.size())},
@@ -522,6 +606,60 @@ void ViewerWindow::register_tools(McpServer& server) {
                 }
             });
     };
+    add("viewer.set_inspector",
+        "Select a sidebar page or filter the camera tree.",
+        {{"page",
+          "string",
+          "rendering, training (CUDA only), or hidden",
+          false},
+         {"filter",
+          "string",
+          "Case-insensitive camera name or ID substring, empty clears",
+          false,
+          0},
+         {"expanded", "boolean", "Expand camera tree", false}},
+        [this](const auto& args) {
+            if (args.contains("page"))
+                inspector_->set_page(args.value("page").toString());
+            auto current = inspector_->state();
+            inspector_->set_scene(
+                args.value("filter").toString(
+                    current.value("filter").toString()),
+                args.value("expanded")
+                    .toBool(args.contains("filter") ||
+                            current.value("expanded").toBool()));
+            return inspector_->state();
+        });
+    add("viewport.set_rendering",
+        "Update preview settings without changing training.",
+        {{"model_visible", "boolean", "Show Gaussians", false},
+         {"axes", "boolean", "Show XYZ axes", false},
+         {"frustums", "boolean", "Show registered cameras", false},
+         {"grid", "boolean", "Show XZ grid", false},
+         {"background", "string", "RGB color #RRGGBB", false},
+         {"sh_degree",
+          "integer",
+          "Maximum degree 0–3, -1 for model default",
+          false,
+          -1},
+         {"render_scale", "number", "Resolution factor 0.25–1", false},
+         {"near_plane",
+          "number",
+          "Minimum Gaussian depth 0.001–1000000",
+          false},
+         {"far_plane",
+          "number",
+          "Maximum depth above near, up to 10000000, 0 disables",
+          false}},
+        [this](const auto& args) { return set_rendering(args); });
+    add("camera.set_fov",
+        "Set vertical FOV and switch to a free camera.",
+        {{"degrees", "number", "Vertical angle 1–179"}},
+        [this](const auto& args) {
+            viewport_->set_fov(args.value("degrees").toDouble());
+            inspector_->refresh();
+            return state();
+        });
     add("viewport.set_mip_variance",
         "Change the loaded model's 2D Mip filter while training is idle.",
         {{"mip_variance",
@@ -550,13 +688,22 @@ void ViewerWindow::register_tools(McpServer& server) {
     add(
         "camera.list",
         "List registered cameras and the selected COLMAP image ID.",
-        {},
-        [this](const auto&) {
+        {{"filter",
+          "string",
+          "Optional camera name or ID substring",
+          false,
+          0}},
+        [this](const auto& args) {
+            const auto filter = args.value("filter").toString().trimmed();
             QJsonArray cameras;
-            for (const auto& entry : camera_entries_)
+            for (const auto& entry : camera_entries_) {
+                if (!Inspector::camera_label(entry.id, entry.name)
+                         .contains(filter, Qt::CaseInsensitive))
+                    continue;
                 cameras.append(
                     QJsonObject{{"camera_id", static_cast<qint64>(entry.id)},
                                 {"name", entry.name}});
+            }
             return QJsonObject{{"cameras", cameras},
                                {"selected_camera_id", selected_camera_id()}};
         },

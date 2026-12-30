@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "DisplaySettings.h"
 #include "VulkanContext.h"
 #include "zsplat/Raster.h"
 
@@ -23,13 +24,15 @@ public:
     // Copies raw CPU tensors into viewer-owned device memory.
     void set_cloud(const GaussianCloud& cloud);
     void set_guides(const std::vector<GuideVertex>& vertices);
-    void prepare(const PinholeCamera& camera, const RenderOptions& options);
+    void prepare(const PinholeCamera& camera,
+                 const RenderOptions& options,
+                 const DisplaySettings& display = {});
     void record_composite(VkCommandBuffer cmd) const;
     std::vector<float> read_rgb();
 
     void create_display(VkRenderPass pass, bool srgb);
     void release_display();
-    void record_display(VkCommandBuffer cmd) const;
+    void record_display(VkCommandBuffer cmd, VkExtent2D output) const;
 
 private:
     friend class ModelExchange;

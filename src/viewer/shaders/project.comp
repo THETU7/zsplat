@@ -53,7 +53,7 @@ vec3 spherical_color(uint base, vec3 direction) {
         -0.4570457994644658*x*(4*zz-xx-yy), 1.445305721320277*z*(xx-yy),
         -0.5900435899266435*x*(xx-3*yy));
     vec3 rgb = vec3(0);
-    for (uint k = 0; k < work.width; ++k)
+    for (uint k = 0; k < min(work.width, uint(camera.clipping.z)); ++k)
         rgb += basis[k] * model_rgb(base + 3*k);
     return max(rgb + 0.5, 0);
 }
@@ -74,7 +74,8 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     if (!(opacity >= min_alpha)) return false;
     vec3 world = model_rgb(base);
     vec3 p = camera_point(world);
-    if (!(p.z > 0.2) || isinf(p.z)) return false;
+    if (!(p.z > camera.clipping.x) || isinf(p.z) ||
+        (camera.clipping.y > 0 && p.z > camera.clipping.y)) return false;
     vec2 focal = camera.intrinsics.xy;
     vec2 center = focal * p.xy / p.z + camera.intrinsics.zw;
     if (any(isnan(center)) || any(isinf(center))) return false;

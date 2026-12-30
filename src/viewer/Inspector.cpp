@@ -1,0 +1,378 @@
+#include "Inspector.h"
+
+#include <QCheckBox>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSplitter>
+#include <QTabWidget>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+
+#include "Viewport.h"
+
+namespace zsplat::viewer {
+
+Inspector::Inspector(Viewport& viewport, QWidget* parent)
+    : QDockWidget(tr("Scene and properties"), parent),
+      viewport_(viewport),
+      tree_(new QTreeWidget),
+      model_(new QTreeWidgetItem(tree_)),
+      cameras_(new QTreeWidgetItem(tree_)),
+      search_(new QLineEdit),
+      tabs_(new QTabWidget),
+      summary_(new QLabel) {
+    setFeatures(QDockWidget::DockWidgetClosable);
+    setMinimumWidth(368);
+    auto* title = new QLabel(tr("Scene"));
+    title->setObjectName("title");
+    setTitleBarWidget(title);
+    auto* splitter = new QSplitter(Qt::Vertical);
+    auto* scene = new QWidget;
+    auto* layout = new QVBoxLayout(scene);
+    layout->setContentsMargins(10, 8, 10, 4);
+    search_->setPlaceholderText(tr("Search cameras by name or ID"));
+    search_->setClearButtonEnabled(true);
+    layout->addWidget(search_);
+    layout->addWidget(tree_);
+    tree_->setHeaderHidden(true);
+    tree_->setIndentation(16);
+    tree_->setUniformRowHeights(true);
+    tree_->setFrameShape(QFrame::NoFrame);
+    tree_->setColumnCount(2);
+    tree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    tree_->header()->setStretchLastSection(false);
+    tree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    tree_->setMinimumHeight(65);
+    tree_->setExpandsOnDoubleClick(false);
+    model_->setIcon(0, QIcon(":/icons/frame.svg"));
+    cameras_->setIcon(0, QIcon(":/icons/camera.svg"));
+    cameras_->setExpanded(true);
+    clear_cameras();
+    update_model({});
+    connect(search_, &QLineEdit::textChanged, this, [this] {
+        if (!search_->text().isEmpty()) cameras_->setExpanded(true);
+        filter_cameras();
+        tree_->scrollToTop();
+    });
+    connect(tree_,
+            &QTreeWidget::itemActivated,
+            this,
+            [this](QTreeWidgetItem* item, int) {
+                if (item == model_)
+                    frame();
+                else if (item == cameras_)
+                    cameras_->setExpanded(!cameras_->isExpanded());
+                else
+                    jump(item->data(0, Qt::UserRole).toLongLong());
+            });
+    tree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(tree_,
+            &QTreeWidget::customContextMenuRequested,
+            this,
+            [this](QPoint pos) {
+                auto* item = tree_->itemAt(pos);
+                if (!item) return;
+                QMenu menu(this);
+                if (item == model_) {
+                    menu.addAction(
+                        tr("Frame model"), this, [this] { frame(); });
+                    menu.addAction(tr("Rendering properties"), this, [this] {
+                        set_page("rendering");
+                    });
+                } else if (item == cameras_) {
+                    menu.addAction(tr("Toggle camera frustums"), this, [this] {
+                        change({{"frustums", !viewport_.display().frustums}});
+                    });
+                } else {
+                    const auto id = item->data(0, Qt::UserRole).toLongLong();
+                    menu.addAction(
+                        tr("Jump to camera"), this, [this, id] { jump(id); });
+                }
+                menu.exec(tree_->viewport()->mapToGlobal(pos));
+            });
+    connect(tree_,
+            &QTreeWidget::itemChanged,
+            this,
+            [this](QTreeWidgetItem* item, int column) {
+                if (!updating_ && column == 1 &&
+                    (item == model_ || item == cameras_))
+                    change({{item == model_ ? "model_visible" : "frustums",
+                             item->checkState(1) == Qt::Checked}});
+            });
+    splitter->addWidget(scene);
+    rendering_ = rendering();
+    tabs_->addTab(rendering_, tr("Rendering"));
+    splitter->addWidget(tabs_);
+    splitter->setChildrenCollapsible(false);
+    splitter->setSizes({205, 560});
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    setWidget(splitter);
+    refresh();
+}
+
+void Inspector::add_training(QWidget* training) {
+    tabs_->insertTab(0, training, tr("Training"));
+    tabs_->setCurrentWidget(training);
+}
+
+void Inspector::set_page(const QString& page) {
+    if (page == "hidden") {
+        hide();
+        return;
+    }
+    if (page == "rendering")
+        tabs_->setCurrentWidget(rendering_);
+    else if (page == "training" && tabs_->count() > 1)
+        tabs_->setCurrentIndex(0);
+    else
+        throw std::invalid_argument("Unavailable inspector page");
+    show();
+}
+
+QJsonObject Inspector::state() const {
+    return {{"page",
+             !isVisible()                           ? "hidden"
+             : tabs_->currentWidget() == rendering_ ? "rendering"
+                                                    : "training"},
+            {"filter", search_->text()},
+            {"expanded", cameras_->isExpanded()}};
+}
+
+void Inspector::clear_cameras() {
+    qDeleteAll(cameras_->takeChildren());
+    search_->clear();
+    cameras_->setExpanded(true);
+    filter_cameras();
+}
+
+QString Inspector::camera_label(int64_t id, const QString& name) {
+    return tr("%1   ·   %2").arg(id).arg(name);
+}
+
+void Inspector::set_busy(bool busy) {
+    busy_ = busy;
+    mip_control_->setEnabled(!busy_ && viewport_.has_model());
+}
+
+void Inspector::add_camera(int64_t id, const QString& name) {
+    auto* item = new QTreeWidgetItem(cameras_);
+    item->setData(0, Qt::UserRole, static_cast<qint64>(id));
+    item->setText(0, camera_label(id, name));
+    item->setToolTip(0, name);
+}
+
+void Inspector::set_scene(const QString& filter, bool expanded) {
+    search_->setText(filter);
+    cameras_->setExpanded(expanded);
+    filter_cameras();
+}
+
+void Inspector::filter_cameras() {
+    const int count = cameras_->childCount();
+    int matches = 0;
+    for (int i = 0; i < count; ++i) {
+        auto* item = cameras_->child(i);
+        bool match = item->text(0).contains(search_->text().trimmed(),
+                                            Qt::CaseInsensitive);
+        item->setHidden(!match);
+        matches += match;
+    }
+    cameras_->setText(
+        0,
+        matches == count ? tr("Cameras   ·   %1").arg(count)
+                         : tr("Cameras   ·   %1 / %2").arg(matches).arg(count));
+}
+
+void Inspector::update_model(const QString& name) {
+    const auto info = viewport_.has_model() ? tr("%L1 Gaussians   ·   SH %2")
+                                                  .arg(viewport_.model_count())
+                                                  .arg(viewport_.model_degree())
+                                            : tr("No model loaded");
+    model_->setText(0,
+                    name.isEmpty() ? info
+                                   : tr("%1   ·   %2 Gaussians")
+                                         .arg(name)
+                                         .arg(viewport_.model_count()));
+    model_->setToolTip(0, info);
+    summary_->setText(info);
+    if (mip_control_) mip_control_->setEnabled(!busy_ && viewport_.has_model());
+}
+
+void Inspector::update_camera() {
+    const auto index = viewport_.selected_camera();
+    auto* item = index ? cameras_->child(static_cast<int>(*index)) : nullptr;
+    if (item && item->isHidden()) search_->clear();
+    tree_->setCurrentItem(item);
+    if (item) {
+        cameras_->setExpanded(true);
+        tree_->scrollToItem(item);
+    }
+    refresh();
+}
+
+QWidget* Inspector::rendering() {
+    auto* scroll = new QScrollArea;
+    scroll->setWidgetResizable(true);
+    auto* body = new QWidget;
+    scroll->setWidget(body);
+    auto* layout = new QVBoxLayout(body);
+    layout->setSpacing(4);
+    layout->setContentsMargins(10, 8, 10, 10);
+    auto group = [layout](const QString& text) {
+        auto* title = new QLabel(text);
+        title->setObjectName("group");
+        layout->addWidget(title);
+        auto* form = new QFormLayout;
+        form->setContentsMargins(6, 1, 6, 3);
+        form->setVerticalSpacing(5);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        layout->addLayout(form);
+        return form;
+    };
+    auto* display = group(tr("Display"));
+    auto* toggles = new QGridLayout;
+    toggles->setVerticalSpacing(4);
+    display->addRow(toggles);
+    auto check = [this, toggles](const QString& label,
+                                 const QString& key,
+                                 bool DisplaySettings::* field) {
+        auto* box = new QCheckBox(label);
+        const int index = toggles->count();
+        toggles->addWidget(box, index / 2, index % 2);
+        connect(box, &QCheckBox::toggled, this, [this, key](bool on) {
+            if (!updating_) change({{key, on}});
+        });
+        sync_.push_back([this, box, field] {
+            box->setChecked(viewport_.display().*field);
+        });
+    };
+    check(tr("Gaussian model"), "model_visible", &DisplaySettings::model);
+    check(tr("Coordinate axes"), "axes", &DisplaySettings::axes);
+    check(tr("Camera frustums"), "frustums", &DisplaySettings::frustums);
+    check(tr("Ground grid"), "grid", &DisplaySettings::grid);
+    auto* background = new QPushButton;
+    display->addRow(tr("Background"), background);
+    sync_.push_back([this, background] {
+        const auto& rgb = viewport_.render_options().background;
+        const auto color = QColor::fromRgbF(rgb[0], rgb[1], rgb[2]);
+        background->setText(color.name());
+        QPixmap swatch(32, 14);
+        swatch.fill(color);
+        background->setIcon(swatch);
+        background->setIconSize(swatch.size());
+    });
+    connect(background, &QPushButton::clicked, this, [this, background] {
+        const auto color = QColorDialog::getColor(
+            QColor(background->text()), this, tr("Preview background"));
+        if (color.isValid()) change({{"background", color.name()}});
+    });
+    auto* splats = group(tr("Gaussians"));
+    splats->addRow(summary_);
+    auto* sh = new QComboBox;
+    sh->addItems({tr("Model default"), "0", "1", "2", "3"});
+    sh->setToolTip(tr("Maximum SH degree, limited by the current model"));
+    splats->addRow(tr("SH degree"), sh);
+    connect(sh, &QComboBox::activated, this, [this](int index) {
+        change({{"sh_degree", index - 1}});
+    });
+    sync_.push_back(
+        [this, sh] { sh->setCurrentIndex(viewport_.display().sh_degree + 1); });
+    auto number = [this](QFormLayout* form,
+                         const QString& label,
+                         double min,
+                         double max,
+                         double step,
+                         int precision,
+                         auto read,
+                         auto write) {
+        auto* box = new QDoubleSpinBox;
+        box->setDecimals(precision);
+        box->setRange(min, max);
+        box->setSingleStep(step);
+        box->setKeyboardTracking(false);
+        form->addRow(label, box);
+        connect(box,
+                &QDoubleSpinBox::valueChanged,
+                this,
+                [this, write](double value) {
+                    if (!updating_) write(value);
+                });
+        sync_.push_back([box, read] { box->setValue(read()); });
+        return box;
+    };
+    mip_control_ = number(
+        splats,
+        tr("Mip variance (px²)"),
+        0,
+        1e6,
+        0.1,
+        6,
+        [this] { return viewport_.mip_variance(); },
+        [this](double v) { mip(static_cast<float>(v)); });
+    set_busy(false);
+    number(
+        splats,
+        tr("Render scale"),
+        0.25,
+        1,
+        0.05,
+        2,
+        [this] { return viewport_.display().render_scale; },
+        [this](double v) { change({{"render_scale", v}}); });
+    auto* camera = group(tr("Camera"));
+    number(
+        camera,
+        tr("Vertical FOV"),
+        1,
+        179,
+        1,
+        2,
+        [this] { return viewport_.fov(); },
+        [this](double v) { fov(v); })
+        ->setSuffix("°");
+    number(
+        camera,
+        tr("Near plane"),
+        0.001,
+        1e6,
+        0.05,
+        3,
+        [this] { return viewport_.display().near_plane; },
+        [this](double v) { change({{"near_plane", v}}); });
+    number(
+        camera,
+        tr("Far plane"),
+        0,
+        1e7,
+        1,
+        3,
+        [this] { return viewport_.display().far_plane; },
+        [this](double v) { change({{"far_plane", v}}); })
+        ->setSpecialValueText(tr("Infinite"));
+    auto* reset = new QPushButton(tr("Frame model"));
+    connect(reset, &QPushButton::clicked, this, [this] { frame(); });
+    layout->addWidget(reset);
+    layout->addStretch();
+    return scroll;
+}
+
+void Inspector::refresh() {
+    updating_ = true;
+    model_->setCheckState(
+        1, viewport_.display().model ? Qt::Checked : Qt::Unchecked);
+    cameras_->setCheckState(
+        1, viewport_.display().frustums ? Qt::Checked : Qt::Unchecked);
+    for (const auto& sync : sync_) sync();
+    updating_ = false;
+}
+}  // namespace zsplat::viewer

@@ -92,6 +92,21 @@ CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显
 `training.open_output` 只接受已完成任务的 ID（默认最近任务），由桌面打开
 保存目录。返回值表示系统接受了打开请求，产物路径以任务状态为准。
 
+### 场景树与预览设置
+
+- `viewer.set_inspector` 设置 `page`（`rendering`、`training`、`hidden`）、
+  相机搜索词 `filter` 和相机分组展开状态 `expanded`。空字符串清除搜索。
+  `camera.list` 可传入同样的 `filter` 查询相机，不传时返回全部相机。
+- `viewport.set_rendering` 只更新传入字段。支持 `model_visible`、`axes`、
+  `frustums`、`grid`、`background`（`#RRGGBB`）、`sh_degree`（-1 使用当前
+  模型，0 到 3 限制上限）、`render_scale`（0.25 到 1）、`near_plane` 和
+  `far_plane`（0 表示无限远）。`viewport.set_guides` 关闭时隐藏全部辅助线，
+  开启时显示坐标轴和视锥。Mip 沿用 `viewport.set_mip_variance`。
+- `camera.set_fov` 的 `degrees` 设置垂直视场角（1 到 179 度），退出数据集相机。
+  `viewer.get_state` 返回 `inspector`、`rendering`、`model_count`、
+  `model_sh_degree` 和 `mip_variance`。原生颜色选择器由用户操作，打开时
+  `waiting_for_user` 为真。Agent 可直接传入背景颜色，无需打开选择器。
+
 使用 MCP 客户端连接运行中的查看器，发现工具，在同一窗口打开 PLY、加载 COLMAP、
 跳转相机并抓取新帧，核对相机 ID、画面和帧标识。通过 MCP 启动训练后，在 GUI 中
 拖动相机并从 Agent 侧读取进度，验证两端共用视角和状态。训练结束后核对最终模型

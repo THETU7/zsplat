@@ -6,6 +6,7 @@ layout(set = 0, binding = 0, std140) uniform Camera {
     vec4 intrinsics;
     uvec4 dimensions; // width, height, tiles x, tiles y
     vec4 background; // RGB and Gaussian scale modifier
+    vec4 clipping; // near, far (0 = infinite), maximum SH coefficients, reserved
 } camera;
 
 vec3 camera_point(vec3 world) {

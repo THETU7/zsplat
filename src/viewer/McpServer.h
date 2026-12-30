@@ -16,6 +16,8 @@ struct ToolParameter {
     QString type;
     QString description;
     bool required = true;
+    // Lower bound for integers or minimum trimmed length for strings.
+    int minimum = 1;
 };
 
 class McpServer final : public QTcpServer {

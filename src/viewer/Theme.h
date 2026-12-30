@@ -52,6 +52,15 @@ inline void apply_theme(QApplication& app) {
         QStatusBar::item, QScrollArea { border: none; }
         QStatusBar QLabel { color: #adb7c9; padding: 4px 10px; }
         QLabel#title { background: #20232b; color: #83bcff; font-weight: bold; padding: 10px 14px; border-bottom: 2px solid #427ec5; }
+        QSplitter::handle { background: #171a1f; height: 4px; }
+        QTreeWidget { background: #20232b; border: none; outline: none; }
+        QTreeWidget::item { height: 24px; padding: 0 3px; }
+        QTreeWidget::item:selected { background: #314762; color: #cfe4ff; }
+        QTreeWidget::item:hover { background: #343d4d; }
+        QTabWidget::pane { border: none; }
+        QTabBar::tab { padding: 8px 18px; background: #20232b; color: #a6afc1; border-bottom: 2px solid #20232b; }
+        QTabBar::tab:selected { color: #83bcff; border-bottom-color: #59a3ff; }
+        QLabel#group { background: #2d313c; font-weight: 600; padding: 6px 10px; }
         QLabel#metric { color: #8fc1ff; font-weight: 600; }
         QProgressBar { background: #353b48; border-radius: 3px; }
         QProgressBar::chunk { background: #59a3ff; border-radius: 3px; }

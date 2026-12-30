@@ -11,6 +11,7 @@
 #include <QWindow>
 #include <vector>
 
+#include "DisplaySettings.h"
 #include "zsplat/Raster.h"
 
 namespace zsplat::viewer {
@@ -35,12 +36,22 @@ public:
     void set_cameras(std::vector<PinholeCamera> cameras);
     void jump_to(size_t index);
     void frame_model();
-    void show_guides(bool visible);
+    const DisplaySettings& display() const { return display_; }
+    const RenderOptions& render_options() const { return render_options_; }
+    void set_display(const DisplaySettings& display,
+                     const RenderOptions& options);
+    void set_fov(double degrees);
+    double fov() const;
+    int64_t model_count() const { return model_count_; }
+    int model_degree() const { return model_degree_; }
+    std::function<void()> model_changed;
     void orbit(double yaw_degrees, double pitch_degrees);
     void pan(double dx_pixels, double dy_pixels);
     void zoom(double factor);
     std::optional<size_t> selected_camera() const { return selected_; }
-    bool guides_visible() const { return guides_visible_; }
+    bool guides_visible() const {
+        return display_.axes || display_.frustums || display_.grid;
+    }
     bool has_model() const;
     PinholeCamera current_camera() const;
     uint64_t frame_id() const { return frame_id_; }
@@ -101,7 +112,10 @@ private:
     QPointF pointer_;
     float model_radius_ = 1;
     float distance_ = 3;
-    bool guides_visible_ = true;
+    DisplaySettings display_;
+    int64_t model_count_ = 0;
+    int model_degree_ = 0;
+    std::optional<float> vertical_fov_;
     bool guides_dirty_ = true;
     uint64_t frame_id_ = 0;
     uint64_t capture_request_ = 0;
