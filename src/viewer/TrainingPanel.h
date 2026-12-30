@@ -41,6 +41,7 @@ public:
     QJsonObject open_output(const QString& id = {});
     std::function<void(const QString&)> status_changed;
     QJsonObject panel_state() const;
+    QJsonObject set_parameters(const QJsonObject& args);
     QJsonObject set_panel(const QString& section, bool visible);
     QJsonObject loss_history() const;
     QString launch(ColmapTrainingConfig config, uint64_t publish_every = 10);
@@ -78,6 +79,11 @@ private:
     QList<QWidget*> forms_;
     std::function<void()> sync_form_;
     std::function<void()> validate_;
+    std::function<QJsonObject()> parameter_state_;
+    std::function<void(const QJsonObject&)> edit_parameters_;
+    QWidget* monitor_;
+    std::function<void(const TrainingProgress&)> restored_;
+    bool restored_shown_ = false;
     QWidget* settings_;
     QProgressBar* progress_;
     LossChart* chart_;

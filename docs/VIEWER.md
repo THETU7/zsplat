@@ -82,10 +82,11 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | 场景 | `scene.open_ply`、`scene.open_colmap` |
 | 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.set_guides`、`viewport.capture` |
 | 训练与续训 | `training.start`、`training.stop`、`training.get_status`、`training.get_loss_history`、`training.open_output` |
-| 训练面板 | `viewer.set_training_panel`、`viewer.get_state` |
+| 训练面板 | `training.set_parameters`、`viewer.set_training_panel`、`viewer.get_state` |
 
 CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显隐。
-指定 `section` 后只改变分组展开状态，支持 `dataset`、`training`、`density`、
+指定 `section` 后只改变分组展开状态，支持 `training`、`dataset`、`schedule`、
+`density`、`rates`、`initialization`、
 `loss`、`rendering`、`advanced`。从 `viewer.get_state.training_panel` 读取结果。
 `training.get_loss_history` 返回最近任务 ID 和曲线使用的 `[迭代, loss]` 采样点。
 按界面刷新采样，最多保留 1024 点，达到上限时对已有点隔点抽样。
@@ -213,7 +214,7 @@ RTX 5060 Ti 上使用 `bonsai/images_8` 和默认配置各训练 600 步。窗�
 传入 `{"mip_variance": 0.1}` 设置像素方差，0 恢复原版。
 `viewer.get_state` 返回当前值。每次打开 PLY 时重置为 0，训练进行中禁止手动修改。
 
-新训练窗口的 **Higher SH** 默认选择 **Preset default**，对应 `training.start` 省略精度参数。
+训练面板 **Advanced** 中的 **Higher SH** 默认选择 **Preset default**，对应 `training.start` 省略精度参数。
 MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选择 FP32 对应 `compact_sh=false`。
 选择 FP16 + BF16 Adam 对应 `compact_sh=true`，稠密模式设 `sparse_sh=false`，稀疏模式设 `sparse_sh=true`。
 选择 **FP16 + compact Adam** 对应 `compact_sh=true` 和 `compact_adam=true`，同样用 `sparse_sh` 指定是否稀疏。
@@ -221,13 +222,13 @@ MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选�
 开启稀疏模式或紧凑 Adam 均需要 `compact_sh`。续训时省略这三项，加载后通过
 `training.get_status` 查询断点恢复的值。[压缩模式说明](compact-sh/README.md)列出了适用条件。
 
-新训练可在训练对话框中选择二维方差和三维平滑，或给 `training.start` 传入
+新训练可在训练面板中选择二维方差和三维平滑，或给 `training.start` 传入
 `mip_variance` 和 `smooth_3d`，默认分别为 0 和 false。续训从断点读取两项设置。
 场景加载完成后，`training.get_status` 返回训练实际使用的值，预览自动跟随。
 
 ## StopThePop 分箱
 
-新训练默认开启 **StopThePop binning**。可在训练对话框取消勾选，或向
+新训练默认开启 **StopThePop binning**。可在训练面板取消勾选，或向
 `training.start` 传入 `"stop_the_pop_binning": false`。加载完成后通过
 `training.get_status` 查询同名字段。续训从断点恢复，不能覆盖。
 该选项只影响 CUDA 训练的分箱工作，Vulkan 预览保留原有路径。
@@ -236,15 +237,46 @@ MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选�
 
 **Training seed** 和 **Benchmark** 分别对应 `training.start` 的 `seed`（0 至 2147483647）和 `benchmark`（默认 false）。多视角评测要求新建非 legacy 预设。用任务 ID 调用 `training.get_status` 查看 `seed`、`benchmark`、`held_out` 和训练进度，可用 `training.stop` 取消。完成后 `artifacts` 另含 `split`、`views`、`curve`、`refine` 四个路径。[评测断点](2g/README.md) 用 V14 前缀保存按文件名排序的图像 ID。续训自动恢复划分和种子，拒绝 ID 序列变化。续训不重启评测和行追踪，正式比较使用连续完整训练。
 
-训练窗口的 **Training preset** 对应 `training.start` 的 `preset`，可选
-`legacy`（默认）、`vanilla`、`mrnf`、`mcmc`、`igs+`。后四项支持 **Total plan steps**
-（`total_steps`，默认 30000）。**Additional iterations**（`steps`）只控制本次执行量。
+训练面板的 **Preset** 对应 `training.start` 的 `preset`，可选
+`legacy`（默认）、`vanilla`、`mrnf`、`mcmc`、`igs+`。后四项支持 **Plan steps**
+（`total_steps`，默认 30000）。**Run steps**（`steps`）只控制本次执行量。
 例如新任务传入 `{"preset":"mrnf","total_steps":30000,"steps":7000}` 和场景、图像及输出路径。
 续训传 `checkpoint_path` 并设置 `steps`，省略预设、总步数和增密参数。
 
 加载后 `training.get_status` 返回 `preset`、`total_steps`（0 表示不限）、
 `grow_until`、`refine_until`、`active_sh_degree`。完成更新后 `learning_rates`
 报告最近一步各参数组的实际学习率。`target_iteration` 仍表示本次任务的目标迭代。
+
+### 训练参数
+
+**Training settings → Max Gaussians**（`max_gaussians`）限制增密时的总数。
+MRNF 默认 5,000,000，IGS+ 默认 4,000,000，其他预设默认 1,000,000。
+已有点数超过上限时不会强制裁剪。实际追加量还受显存预算和策略限制。
+切换预设或调整计划步数、数量上限时，未手动修改的值会重新计算。
+手动设置的步数为绝对值，点击对应行的 ↶ 可恢复自动计算。
+
+| 面板分组 | Agent 参数 |
+| --- | --- |
+| Refinement schedule | `sh_interval`、`densify_from`、`grow_until`、`densify_until`、`densify_interval`、`opacity_reset_interval` |
+| Densification & pruning | `grow_fraction`、`densify_grad_threshold`、`clone_scale_fraction`、`min_opacity`、`reset_opacity`、`max_screen_radius` |
+| Learning rates | `means_lr`、`means_lr_end`、`log_scales_lr`、`log_scales_lr_end`、`rotations_lr`、`opacity_lr`、`sh_dc_lr`、`sh_rest_lr`、`late_factor` |
+| Initialization | `init_scale`、`init_opacity` |
+| Loss & regularization | `dssim_weight` |
+
+调度参数取非负整数。`sh_interval` 为 0 时直接启用全部 SH 阶数。
+`densify_interval` 和 `opacity_reset_interval` 为 0 时分别关闭增密调整和不透明度重置。
+`grow_fraction` 取 (0, 1]，用于 MRNF 和 MCMC 增长。裁剪阈值 `min_opacity`
+须小于 `reset_opacity`。位置学习率 `means_lr` 和 `means_lr_end` 按场景尺度归一化，
+训练时乘以场景尺度。legacy 不支持初始化参数、`grow_until`、`grow_fraction`、
+终值学习率和 `late_factor`。
+
+空闲时可用 `training.set_parameters` 修改新训练面板，例如
+`{"preset":"mrnf","max_gaussians":58000,"dssim_weight":0.3}`。
+用 `{"reset":"max_gaussians"}` 恢复单项，或用 `{"reset":"all"}` 清除数值覆盖。
+通过 `viewer.get_state` 的 `training_panel.parameters` 查看面板值。
+直接调用 `training.start` 时须将所需覆盖项作为顶层参数传入，该命令独立于面板暂存值。
+加载后用 `training.get_status` 的 `parameters` 和顶层 `max_gaussians` 核对实际配置。
+续训从检查点恢复这些参数，不能覆盖。
 
 ### 曝光与损失
 
@@ -261,7 +293,7 @@ MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选�
 
 ## 致密化策略
 
-新训练对话框的 **Density policy** 和 **AbsGS** 分别对应 `training.start` 的
+新训练面板的 **Density policy** 和 **AbsGS** 分别对应 `training.start` 的
 `density_policy`（`legacy`、`topk`、`weighted`、`error`、`edge`、`igs+`、`mcmc`、`mrnf`，默认跟随预设）与
 `abs_gradient`（默认 false）。例如指定 `"density_policy": "topk", "abs_gradient": true`。
 加载完成后用 `training.get_status` 查看同名字段和实际克隆、分裂、裁剪计数。
@@ -275,7 +307,7 @@ MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选�
 `append_limit`、`capacity`、`allocations`、`row_bytes`、`temporary_bytes`、`available_bytes` 和
 `refine_ms`。尚未调整时 `row_bytes` 为零。顶层 `appended` 仍为任务累计值。
 
-**Growth cap** 对应 `max_gaussians`（默认跟随预设），**Position noise** 对应
+**Max Gaussians** 对应 `max_gaussians`（默认跟随预设），**Position noise** 对应
 `position_noise`（跟随预设，MCMC 默认开启，其他默认关闭）。前三种策略可选 AbsGS，后五种可选位置噪声。
 例如向 `training.start` 额外传入 `{"density_policy":"mrnf","max_gaussians":58000}`。
 当训练预设和策略均为 `mcmc` 时，**MCMC sampling** 对应 `mcmc_sampling`。

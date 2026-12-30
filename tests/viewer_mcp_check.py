@@ -98,12 +98,32 @@ def check_training(client, scene, images, output):
         state = client.call("viewer.get_state")["training_panel"]
         assert state["sections"]["advanced"] == expanded
 
+    edit = "training.set_parameters"
+    defaults = client.call(edit, preset="mrnf", total_steps=30000, reset="all")["parameters"]
+    assert defaults["max_gaussians"] == 5000000
+    custom = client.call(edit, max_gaussians=600000, total_steps=3000,
+                         means_lr=0.00012, densify_interval=40)["parameters"]
+    assert custom["max_gaussians"] == 600000 and custom["grow_until"] == 2750
+    assert custom["sh_dc_lr"] != defaults["sh_dc_lr"]
+    client.call(edit, min_opacity=0.2, max_gaussians=100, error="invalid_argument")
+    assert client.call("viewer.get_state")["training_panel"]["parameters"] == custom
+    reset = client.call(edit, reset="max_gaussians")["parameters"]
+    assert reset["max_gaussians"] == 5000000 and reset["densify_interval"] == 40
+    client.call(edit, preset="legacy", reset="all")
+    client.call("training.start", **args, output_path=str(output / "invalid-rate"),
+                means_lr=-0.1, error="invalid_argument")
     first = start("train", 40, mip_variance=0.1, smooth_3d=True,
                   compact_sh=True, sparse_sh=True, compact_adam=True,
-                  density_policy="topk", abs_gradient=True)
+                  density_policy="topk", abs_gradient=True, max_gaussians=650000,
+                  sh_interval=0, densify_interval=0, dssim_weight=0.3, means_lr=0.00012)
     complete = wait_for_task(client, first, "complete")
     history = client.call("training.get_loss_history")
     assert complete["steps_per_second"] > 0 and complete["eta_seconds"] is None
+    assert complete["max_gaussians"] == 650000
+    parameters = complete["parameters"]
+    assert abs(parameters["means_lr"] - 0.00012) < 1e-10
+    assert parameters["densify_interval"] == 0 and complete["active_sh_degree"] == 3
+    assert abs(parameters["dssim_weight"] - 0.3) < 1e-6
     assert history["task_id"] == first
     assert history["samples"][-1] == [40, complete["loss"]]
     assert complete["stop_the_pop_binning"]
@@ -119,6 +139,8 @@ def check_training(client, scene, images, output):
     resumed = start("resume", 10, checkpoint_path=complete["artifacts"]["training_checkpoint"])
     complete = wait_for_task(client, resumed, "complete")
     history = client.call("training.get_loss_history")
+    assert complete["parameters"] == parameters and complete["max_gaussians"] == 650000
+    assert client.call("viewer.get_state")["training_panel"]["parameters"]["max_gaussians"] == 650000
     assert history["task_id"] == resumed
     assert history["samples"][-1] == [50, complete["loss"]]
     assert complete["stop_the_pop_binning"]

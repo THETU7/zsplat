@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "TrainingParameters.h"
 #include "zsplat/Training.h"
 
 namespace zsplat {
@@ -50,6 +51,7 @@ struct ColmapTrainingConfig {
     std::string mcmc_sampling{}, losses{};
     std::optional<int64_t> max_gaussians{};
     int64_t refine_mib = 0;
+    TrainingOverrides parameters{};
     // Unset uses RenderOptions for new runs and the saved mode on resume.
     std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
@@ -101,10 +103,12 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
     if (!c.checkpoint.empty() &&
         (c.compact_sh || c.sparse_sh || c.compact_adam || c.seed ||
          !c.losses.empty() || c.position_noise || !c.mcmc_sampling.empty() ||
-         c.max_gaussians || !c.density_policy.empty() || c.abs_gradient ||
-         c.total_steps || c.preset != "legacy"))
+         !c.parameters.empty() || c.max_gaussians ||
+         !c.density_policy.empty() || c.abs_gradient || c.total_steps ||
+         c.preset != "legacy"))
         throw std::invalid_argument("resume restores training plan");
-    if (c.max_gaussians && *c.max_gaussians < 1)
+    if (c.max_gaussians &&
+        (*c.max_gaussians < 1 || *c.max_gaussians > 2147483647))
         throw std::invalid_argument("invalid max_gaussians");
     auto o = training_preset(parse_preset(c.preset),
                              extent,
@@ -140,6 +144,7 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
     o.position_noise = c.position_noise.value_or(o.multi_mcmc());
     configure_losses(o, c.losses);
     o.abs_gradient = c.abs_gradient;
+    apply_training_parameters(o, c.parameters);
     return o;
 }
 

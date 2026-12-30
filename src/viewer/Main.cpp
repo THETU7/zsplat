@@ -156,6 +156,12 @@ QJsonObject training_status(const TrainingTask& task) {
         {"loss",
          progress.loss ? QJsonValue(*progress.loss)
                        : QJsonValue(QJsonValue::Null)}};
+    if (progress.target) {
+        QJsonObject parameters;
+        for (size_t i = 0; i < progress.parameters.size(); ++i)
+            parameters[training_parameters[i].name] = progress.parameters[i];
+        result["parameters"] = parameters;
+    }
     QJsonObject weights, terms;
     for (auto field : loss_fields) {
         weights[field.name] = progress.weights.*field.value;
@@ -1096,7 +1102,8 @@ void ViewerWindow::register_tools(McpServer& server) {
         {{"visible", "boolean", "Panel visibility or section expanded state"},
          {"section",
           "string",
-          "Optional: dataset, training, density, loss, rendering, advanced",
+          "Optional: dataset, training, schedule, density, rates, "
+          "initialization, loss, rendering, advanced",
           false}},
         [this](const auto& args) {
             return training_->set_panel(args.value("section").toString(),
@@ -1115,96 +1122,124 @@ void ViewerWindow::register_tools(McpServer& server) {
         [this](const auto& args) {
             return training_->open_output(args.value("task_id").toString());
         });
+    std::vector<ToolParameter> start_parameters = {
+        {"scene_path", "string", "Scene directory containing sparse/0"},
+        {"images_path", "string", "Training JPEG directory"},
+        {"output_path", "string", "Directory for model.ply and training.ckpt"},
+        {"mip_variance",
+         "number",
+         "New training only. 2D variance in pixels squared (0 = off)",
+         false},
+        {"stop_the_pop_binning",
+         "boolean",
+         "New training only. Cull against pixel centers and share large tile "
+         "ranges across a warp (default true)",
+         false},
+        {"preset",
+         "string",
+         "New training: legacy (default), vanilla, mrnf, mcmc or igs+",
+         false},
+        {"total_steps",
+         "integer",
+         "Full non-legacy plan length (default 30000), steps is the "
+         "additional run length",
+         false},
+        {"density_policy",
+         "string",
+         "New training: legacy (default), topk, weighted, error, edge, igs+, "
+         "mcmc, mrnf",
+         false},
+        {"losses",
+         "string",
+         "New runs: optional preset then comma-separated name=weight "
+         "overrides (0 disables). exposure, scale, scale_decay (fraction "
+         "0..1, finite plan), gradient, fine, rank, depth, sh, dc, entropy, "
+         "opacity. Default all off.",
+         false},
+        {"mcmc_sampling",
+         "string",
+         "MCMC preset and policy only: error (default) or opacity",
+         false},
+        {"position_noise",
+         "boolean",
+         "Continuous covariance noise (MCMC preset, default on) or jitter new "
+         "map-policy pairs (default off)",
+         false},
+        {"seed",
+         "integer",
+         "New training random seed (0 to 2147483647)",
+         false},
+        {"benchmark",
+         "boolean",
+         "Fresh scheduled training only. Hold out every eighth filename and "
+         "write split.tsv, curve.csv, views.csv and refine.csv to output_path",
+         false},
+        {"refine_mib",
+         "integer",
+         "Additional Refine memory budget in MiB, including on resume (0 uses "
+         "available GPU memory)",
+         false},
+        {"max_gaussians",
+         "integer",
+         "Growth ceiling, 1 to 2147483647. Does not remove initial points.",
+         false},
+        {"abs_gradient",
+         "boolean",
+         "New training: absolute pixel gradients",
+         false},
+        {"compact_sh",
+         "boolean",
+         "New training only. FP16 SH and BF16 moments (on by default for "
+         "MRNF)",
+         false},
+        {"compact_adam",
+         "boolean",
+         "Use byte-pair higher SH moments and BF16 elsewhere. Requires "
+         "compact_sh (default false)",
+         false},
+        {"sparse_sh",
+         "boolean",
+         "Defer culled degree-three SH updates. Requires compact_sh "
+         "(on by default for MRNF with compact_sh)",
+         false},
+        {"smooth_3d",
+         "boolean",
+         "New training only. Smooth using training cameras (default false)",
+         false},
+        {"checkpoint_path", "string", "Checkpoint to resume from", false},
+        {"steps", "integer", "Additional iterations (default 1000)", false},
+        {"publish_every", "integer", "Preview interval (default 10)", false}};
+    std::vector<ToolParameter> tuning;
+    for (const auto& field : start_parameters)
+        if (field.name == "preset" || field.name == "max_gaussians" ||
+            field.name == "total_steps")
+            tuning.push_back(field);
+    for (const auto& field : training_parameters) {
+        start_parameters.push_back(
+            {field.name,
+             field.integer() ? "integer" : "number",
+             QString::fromUtf8(field.help) +
+                 (field.scheduled_only ? tr(" Non-legacy presets only.")
+                                       : QString()),
+             false,
+             0});
+        tuning.push_back(start_parameters.back());
+    }
+    tuning.push_back({"reset",
+                      "string",
+                      "Reset a numeric override by name, or all. Explicit "
+                      "values take priority.",
+                      false});
+    add("training.set_parameters",
+        "Edit idle new-run panel values without starting training. "
+        "training.start takes its own explicit arguments.",
+        std::move(tuning),
+        [this](const auto& args) { return training_->set_parameters(args); });
     add("training.start",
         "Start or resume COLMAP training in this viewer. "
         "Returns the new task ID. Requires CUDA/Vulkan interop and an idle "
         "viewer.",
-        {{"scene_path", "string", "Scene directory containing sparse/0"},
-         {"images_path", "string", "Training JPEG directory"},
-         {"output_path", "string", "Directory for model.ply and training.ckpt"},
-         {"mip_variance",
-          "number",
-          "New training only. 2D variance in pixels squared (0 = off)",
-          false},
-         {"stop_the_pop_binning",
-          "boolean",
-          "New training only. Cull against pixel centers and share large tile "
-          "ranges across a warp (default true)",
-          false},
-         {"preset",
-          "string",
-          "New training: legacy (default), vanilla, mrnf, mcmc or igs+",
-          false},
-         {"total_steps",
-          "integer",
-          "Full non-legacy plan length (default 30000), steps is the "
-          "additional run length",
-          false},
-         {"density_policy",
-          "string",
-          "New training: legacy (default), topk, weighted, error, edge, igs+, "
-          "mcmc, mrnf",
-          false},
-         {"losses",
-          "string",
-          "New runs: optional preset then comma-separated name=weight "
-          "overrides (0 disables). exposure, scale, scale_decay (fraction "
-          "0..1, finite plan), gradient, fine, rank, depth, sh, dc, entropy, "
-          "opacity. Default all off.",
-          false},
-         {"mcmc_sampling",
-          "string",
-          "MCMC preset and policy only: error (default) or opacity",
-          false},
-         {"position_noise",
-          "boolean",
-          "Continuous covariance noise (MCMC preset, default on) or jitter new "
-          "map-policy pairs (default off)",
-          false},
-         {"seed",
-          "integer",
-          "New training random seed (0 to 2147483647)",
-          false},
-         {"benchmark",
-          "boolean",
-          "Fresh scheduled training only. Hold out every eighth filename and "
-          "write split.tsv, curve.csv, views.csv and refine.csv to output_path",
-          false},
-         {"refine_mib",
-          "integer",
-          "Additional Refine memory budget in MiB, including on resume (0 uses "
-          "available GPU memory)",
-          false},
-         {"max_gaussians",
-          "integer",
-          "New training growth cap (preset default)",
-          false},
-         {"abs_gradient",
-          "boolean",
-          "New training: absolute pixel gradients",
-          false},
-         {"compact_sh",
-          "boolean",
-          "New training only. FP16 SH and BF16 moments (on by default for "
-          "MRNF)",
-          false},
-         {"compact_adam",
-          "boolean",
-          "Use byte-pair higher SH moments and BF16 elsewhere. Requires "
-          "compact_sh (default false)",
-          false},
-         {"sparse_sh",
-          "boolean",
-          "Defer culled degree-three SH updates. Requires compact_sh "
-          "(on by default for MRNF with compact_sh)",
-          false},
-         {"smooth_3d",
-          "boolean",
-          "New training only. Smooth using training cameras (default false)",
-          false},
-         {"checkpoint_path", "string", "Checkpoint to resume from", false},
-         {"steps", "integer", "Additional iterations (default 1000)", false},
-         {"publish_every", "integer", "Preview interval (default 10)", false}},
+        std::move(start_parameters),
         [this](const auto& args) {
             const auto path = [&args](const char* name) {
                 return args.value(name).toString().toStdString();
@@ -1234,6 +1269,10 @@ void ViewerWindow::register_tools(McpServer& server) {
             config.refine_mib = args.value("refine_mib").toInteger(0);
             if (args.contains("max_gaussians"))
                 config.max_gaussians = args.value("max_gaussians").toInteger();
+            for (const auto& field : training_parameters)
+                if (args.contains(field.name))
+                    config.parameters.emplace(
+                        field.name, args.value(field.name).toDouble());
             config.losses = path("losses");
             if (args.contains("mcmc_sampling"))
                 config.mcmc_sampling = path("mcmc_sampling");

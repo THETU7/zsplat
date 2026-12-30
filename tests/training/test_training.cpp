@@ -23,6 +23,60 @@ TEST(RasterWorkspace, LargeImagesBoundAdjointsButNeverTruncateScreenRows) {
     }
 }
 
+TEST_F(TrainingTest, CustomParametersScaleOnceAndSurviveCheckpoint) {
+    zsplat::ColmapTrainingConfig c;
+    c.preset = "mrnf";
+    c.max_gaussians = 650000;
+    c.total_steps = 3000;
+    c.parameters = {{"means_lr", 0.00012},
+                    {"means_lr_end", 0.000002},
+                    {"densify_from", 25},
+                    {"densify_until", 1800},
+                    {"grow_until", 1500},
+                    {"sh_interval", 0},
+                    {"opacity_reset_interval", 0},
+                    {"densify_interval", 40},
+                    {"init_scale", 0.25},
+                    {"dssim_weight", 0.35},
+                    {"max_screen_radius", 48}};
+    const auto o = resolve_training(c, 2);
+    EXPECT_EQ(o.max_gaussians, 650000);
+    EXPECT_FLOAT_EQ(o.means_lr, 0.00024F);
+    EXPECT_FLOAT_EQ(o.means_lr_end, 0.000004F);
+    EXPECT_EQ(o.densify_interval, 40U);
+    EXPECT_TRUE(training_schedule(o, 40, 3).grow);
+    EXPECT_EQ(training_schedule(o, 1, 3).sh_degree, 3);
+    const zt::Device cpu(zt::kCPU);
+    zsplat::Trainer(test_cloud(cpu, 3), o).save_checkpoint(path_.string());
+    auto loaded = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    for (const auto& field : zsplat::training_parameters)
+        EXPECT_EQ(field.read(loaded.options()), field.read(o)) << field.name;
+}
+
+TEST(ColmapTraining, RejectInvalidCustomParameters) {
+    zsplat::ColmapTrainingConfig c;
+    for (const auto& pair :
+         zsplat::TrainingOverrides{{"unknown", 1},
+                                   {"densify_interval", 1.5},
+                                   {"init_scale", 1},
+                                   {"sh_interval", -1},
+                                   {"min_opacity", 0.1},
+                                   {"dssim_weight", 1.1},
+                                   {"means_lr", NAN},
+                                   {"max_screen_radius", 2147483648.}}) {
+        c.parameters = {pair};
+        EXPECT_THROW(resolve_training(c, 1), std::invalid_argument)
+            << pair.first;
+    }
+    c.parameters = {{"sh_interval", 0}};
+    c.checkpoint = "saved.ckpt";
+    EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+    c.checkpoint.clear();
+    c.preset = "vanilla";
+    c.parameters = {{"grow_until", 17000}};
+    EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+}
+
 TEST(ColmapTraining, MrnfDefaultsAndPrecisionOverrides) {
     zsplat::ColmapTrainingConfig config;
     for (auto preset : zsplat::preset_names) {

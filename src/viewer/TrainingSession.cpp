@@ -91,6 +91,9 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.refine_mib = config.refine_mib;
                 progress_.max_gaussians = trainer.options().max_gaussians;
                 const auto& settings = trainer.options();
+                for (size_t i = 0; i < progress_.parameters.size(); ++i)
+                    progress_.parameters[i] =
+                        training_parameters[i].read(settings);
                 progress_.seed = settings.seed;
                 progress_.benchmark = config.benchmark;
                 progress_.held_out =

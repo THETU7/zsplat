@@ -13,11 +13,13 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
 #include <QUrl>
@@ -28,6 +30,85 @@
 
 namespace zsplat::viewer {
 namespace {
+
+// Show the resolved preset value until the user explicitly overrides it.
+class ParameterEdit final : public QWidget {
+public:
+    ParameterEdit(QFormLayout& form,
+                  const QString& label,
+                  const QString& name,
+                  const QString& help,
+                  bool integer,
+                  bool cap = false) {
+        auto* row = new QHBoxLayout(this);
+        row->setSpacing(3);
+        row->setContentsMargins(0, 0, 0, 0);
+        box_ = new Number(this);
+        box_->setObjectName(name);
+        box_->setDecimals(integer ? 0 : 12);
+        box_->setRange(cap ? 1 : 0, 2147483647);
+        box_->setKeyboardTracking(false);
+        box_->setGroupSeparatorShown(cap);
+        box_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        box_->setMinimumWidth(106);
+        box_->setLocale(QLocale(QLocale::English, QLocale::UnitedStates));
+        reset_ = new QPushButton(tr("↶"), this);
+        reset_->setFixedSize(28, 26);
+        reset_->setToolTip(tr("Restore preset value"));
+        reset_->setEnabled(false);
+        row->addWidget(box_, 1);
+        row->addWidget(reset_);
+        setToolTip(help);
+        form.addRow(label, this);
+        connect(
+            box_, &QDoubleSpinBox::valueChanged, this, [this](double value) {
+                override_ = value;
+                reset_->setEnabled(true);
+                if (changed) changed();
+            });
+        connect(reset_, &QPushButton::clicked, this, [this] {
+            override_.reset();
+            reset_->setEnabled(false);
+            if (changed) changed();
+        });
+    }
+    std::function<void()> changed;
+    std::optional<double> value() const { return override_; }
+    void load(std::optional<double> value) {
+        override_ = value;
+        reset_->setEnabled(value.has_value());
+    }
+    void refresh(double fallback, bool enabled, bool restored = false) {
+        setEnabled(enabled);
+        QSignalBlocker block(box_);
+        // Avoid displaying binary float tails on preset values.
+        if (box_->decimals() && fallback > 0)
+            fallback = QString::number(fallback, 'g', 7).toDouble();
+        box_->setValue(restored ? fallback : override_.value_or(fallback));
+        box_->setSingleStep(
+            box_->isGroupSeparatorShown() ? 100000
+            : box_->decimals() == 0       ? 1
+            : fallback > 0 ? std::pow(10., std::floor(std::log10(fallback)) - 1)
+                           : 0.001);
+    }
+    double displayed() const { return box_->value(); }
+
+private:
+    class Number final : public QDoubleSpinBox {
+    public:
+        using QDoubleSpinBox::QDoubleSpinBox;
+        QString textFromValue(double v) const override {
+            if (!decimals()) return QDoubleSpinBox::textFromValue(v);
+            auto text = QString::number(v, 'f', decimals());
+            while (text.endsWith('0')) text.chop(1);
+            if (text.endsWith('.')) text.chop(1);
+            return text;
+        }
+    };
+    Number* box_;
+    QPushButton* reset_;
+    std::optional<double> override_;
+};
 
 QLineEdit* path_field(QFormLayout& form,
                       const QString& label,
@@ -106,7 +187,12 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
     progress_->setValue(0);
     progress_->setTextVisible(false);
     progress_->setFixedHeight(6);
-    layout->addWidget(progress_);
+    monitor_ = new QWidget;
+    auto* monitoring = new QVBoxLayout(monitor_);
+    monitoring->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(monitor_);
+    monitor_->hide();
+    monitoring->addWidget(progress_);
     auto* metrics = new QHBoxLayout;
     for (auto pair : {std::make_pair(tr("Loss"), loss_),
                       {tr("Gaussians"), gaussians_},
@@ -119,8 +205,8 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
         column->addWidget(pair.second);
         metrics->addLayout(column, 1);
     }
-    layout->addLayout(metrics);
-    layout->addWidget(chart_);
+    monitoring->addLayout(metrics);
+    monitoring->addWidget(chart_);
     layout->addWidget(density_);
     density_->hide();
     state_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -172,11 +258,19 @@ QJsonObject TrainingPanel::open_output(const QString& id) {
     return {{"task_id", current.id}, {"output_path", path}};
 }
 
+QJsonObject TrainingPanel::set_parameters(const QJsonObject& args) {
+    if (active()) throw std::runtime_error("Training is active");
+    edit_parameters_(args);
+    return panel_state();
+}
+
 QJsonObject TrainingPanel::panel_state() const {
     QJsonObject sections;
     for (auto it = sections_.cbegin(); it != sections_.cend(); ++it)
         sections.insert(it.key(), it.value()->isChecked());
-    return {{"visible", isVisible()}, {"sections", sections}};
+    return {{"visible", isVisible()},
+            {"sections", sections},
+            {"parameters", parameter_state_()}};
 }
 
 QJsonObject TrainingPanel::set_panel(const QString& section, bool visible) {
@@ -220,12 +314,22 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         expand(open);
         return fields;
     };
-    auto* form = section("dataset", tr("Dataset"), true);
     auto* basic = section("training", tr("Training settings"), true);
-    auto* density = section("density", tr("Densification"));
+    auto* form = section("dataset", tr("Dataset"), true);
+    auto* schedule = section("schedule", tr("Refinement schedule"));
+    auto* density = section("density", tr("Densification && pruning"));
+    auto* rates = section("rates", tr("Learning rates"));
+    auto* init = section("initialization", tr("Initialization"));
     auto* loss = section("loss", tr("Loss && regularization"));
     auto* render = section("rendering", tr("Rendering"));
     auto* advanced = section("advanced", tr("Advanced"));
+    auto* cap = new ParameterEdit(
+        *basic,
+        tr("Max Gaussians"),
+        "max_gaussians",
+        tr("Growth ceiling. Larger initial point clouds are not truncated."),
+        true,
+        true);
     auto* scene = path_field(*form, tr("Scene"), config_.scene);
     auto* images = path_field(*form, tr("Images"), config_.images);
     auto* output = path_field(*form, tr("Output"), config_.output);
@@ -249,7 +353,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                        tr("FP16 + compact Adam"),
                        tr("FP16 + compact Adam, sparse")});
 
-    basic->addRow(tr("Higher SH"), sh_mode);
+    advanced->addRow(tr("Higher SH"), sh_mode);
     auto* smooth = new QCheckBox(settings_);
     render->addRow(tr("3D smoothing"), smooth);
     auto* preset = new QComboBox(settings_);
@@ -280,10 +384,6 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     advanced->addRow(tr("Training seed"), seed);
     auto* benchmark = new QCheckBox(settings_);
     advanced->addRow(tr("Benchmark"), benchmark);
-    auto* cap = new QSpinBox(settings_);
-    cap->setRange(0, 2147483647);
-    cap->setSpecialValueText(tr("Preset default"));
-    density->addRow(tr("Growth cap"), cap);
     auto* memory = new QSpinBox(settings_);
     memory->setRange(0, 2147483647);
     memory->setSpecialValueText(tr("Auto"));
@@ -305,6 +405,43 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     smooth->setToolTip(tr("Smooth using training cameras"));
     abs_gradient->setToolTip(tr("Absolute pixel gradients"));
     mip->setToolTip(tr("2D filter variance in pixels squared, zero disables"));
+    const std::map<ParameterGroup, QFormLayout*> groups{
+        {ParameterGroup::Schedule, schedule},
+        {ParameterGroup::Density, density},
+        {ParameterGroup::Rates, rates},
+        {ParameterGroup::Initialization, init},
+        {ParameterGroup::Loss, loss}};
+    std::array<ParameterEdit*, std::size(training_parameters)> edits{};
+    for (size_t i = 0; i < edits.size(); ++i) {
+        const auto& field = training_parameters[i];
+        edits[i] = new ParameterEdit(
+            *groups.at(field.group),
+            tr(field.label),
+            field.name,
+            tr(field.help) + (field.scheduled_only
+                                  ? tr(" Select a non-legacy preset.")
+                                  : QString()),
+            field.integer());
+    }
+    parameter_state_ = [=] {
+        QJsonObject result{
+            {"max_gaussians", cap->displayed()},
+            {"preset", preset->currentText()},
+            {"total_steps",
+             preset->currentText() == "legacy" ? 0 : total->value()}};
+        for (size_t i = 0; i < edits.size(); ++i)
+            result[training_parameters[i].name] = edits[i]->displayed();
+        return result;
+    };
+    restored_ = [=](const TrainingProgress& progress) {
+        cap->refresh(progress.max_gaussians, false, true);
+        for (size_t i = 0; i < edits.size(); ++i)
+            edits[i]->refresh(progress.parameters[i], false, true);
+        const QSignalBlocker preset_block(preset), total_block(total);
+        preset->setCurrentText(QString::fromStdString(progress.preset));
+        if (progress.total_steps)
+            total->setValue(static_cast<int>(progress.total_steps));
+    };
     validate_ = [=] {
         mip->setEnabled(checkpoint->text().trimmed().isEmpty());
         balanced->setEnabled(mip->isEnabled());
@@ -315,10 +452,27 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         preset->setEnabled(mip->isEnabled());
         auto kind = parse_preset(preset->currentText().toStdString());
         total->setEnabled(mip->isEnabled() && kind != TrainingPreset::Legacy);
+        const bool resume = !checkpoint->text().trimmed().isEmpty();
+        const auto defaults =
+            training_preset(kind,
+                            1,
+                            kind == TrainingPreset::Legacy
+                                ? 0
+                                : static_cast<uint64_t>(total->value()),
+                            static_cast<int64_t>(cap->value().value_or(0)));
+        if (!resume || !restored_shown_) {
+            cap->refresh(defaults.max_gaussians, !resume);
+            for (size_t i = 0; i < edits.size(); ++i) {
+                const auto& field = training_parameters[i];
+                edits[i]->refresh(field.read(defaults),
+                                  !resume && (!field.scheduled_only ||
+                                              kind != TrainingPreset::Legacy));
+            }
+        }
         auto effective =
             (policy->currentIndex()
                  ? parse_density_policy(policy->currentText().toStdString())
-                 : training_preset(kind).density_policy);
+                 : defaults.density_policy);
         bool maps = uses_maps(effective);
         sampling->setEnabled(mip->isEnabled() && kind == TrainingPreset::Mcmc &&
                              effective == DensityPolicy::Mcmc);
@@ -326,8 +480,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         noise->setEnabled(mip->isEnabled() && maps);
         seed->setEnabled(mip->isEnabled());
         benchmark->setEnabled(total->isEnabled());
-        cap->setEnabled(mip->isEnabled());
-        const bool resume = !checkpoint->text().trimmed().isEmpty();
+
         start_->setText(resume ? tr("▶   Resume training")
                                : tr("▶   Start training"));
         start_->setEnabled(!active() && !scene->text().trimmed().isEmpty() &&
@@ -338,10 +491,63 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                 ? QString()
                 : tr("Select scene, images and output folders to start"));
     };
+    cap->changed = validate_;
+    for (auto* edit : edits) edit->changed = validate_;
+    connect(total, &QSpinBox::valueChanged, settings_, validate_);
+    connect(checkpoint, &QLineEdit::textChanged, this, [this] {
+        restored_shown_ = false;
+    });
     for (auto* edit : {scene, images, output, checkpoint})
         connect(edit, &QLineEdit::textChanged, settings_, validate_);
     connect(preset, &QComboBox::currentIndexChanged, settings_, validate_);
     connect(policy, &QComboBox::currentIndexChanged, settings_, validate_);
+    edit_parameters_ = [=](const QJsonObject& args) {
+        if (!checkpoint->text().trimmed().isEmpty())
+            throw std::invalid_argument(
+                "Resume restores parameters from the checkpoint");
+        const auto name = args.value("preset").toString(preset->currentText());
+        const auto kind = parse_preset(name.toStdString());
+        const auto length = args.value("total_steps").toInteger(total->value());
+        if (length > 2147483647 ||
+            (kind == TrainingPreset::Legacy && args.contains("total_steps")))
+            throw std::invalid_argument("Invalid plan length for preset");
+        const auto reset = args.value("reset").toString();
+        bool known =
+            reset.isEmpty() || reset == "all" || reset == "max_gaussians";
+        const auto next = [&](const QString& key,
+                              ParameterEdit* edit) -> std::optional<double> {
+            if (args.contains(key)) return args.value(key).toDouble();
+            if (reset == key || reset == "all") return std::nullopt;
+            return edit->value();
+        };
+        const auto limit = next("max_gaussians", cap);
+        if (limit && *limit > 2147483647)
+            throw std::invalid_argument("Invalid Gaussian limit");
+        auto options =
+            training_preset(kind,
+                            1,
+                            kind == TrainingPreset::Legacy ? 0 : length,
+                            static_cast<int64_t>(limit.value_or(0)));
+        TrainingOverrides values;
+        for (size_t i = 0; i < edits.size(); ++i) {
+            const auto& field = training_parameters[i];
+            if (reset == field.name) known = true;
+            if (kind == TrainingPreset::Legacy && field.scheduled_only &&
+                !args.contains(field.name))
+                continue;
+            if (auto value = next(field.name, edits[i]))
+                values[field.name] = *value;
+        }
+        if (!known) throw std::invalid_argument("Unknown parameter to reset");
+        apply_training_parameters(options, values);
+        const QSignalBlocker preset_block(preset), total_block(total);
+        preset->setCurrentText(name);
+        total->setValue(static_cast<int>(length));
+        cap->load(limit);
+        for (size_t i = 0; i < edits.size(); ++i)
+            edits[i]->load(next(training_parameters[i].name, edits[i]));
+        validate_();
+    };
     sync_form_ = [=] {
         scene->setText(QString::fromStdString(config_.scene.string()));
         images->setText(QString::fromStdString(config_.images.string()));
@@ -376,7 +582,15 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         smooth->setChecked(config_.smooth_3d);
         seed->setValue(static_cast<int>(config_.seed));
         benchmark->setChecked(config_.benchmark);
-        cap->setValue(static_cast<int>(config_.max_gaussians.value_or(0)));
+        cap->load(config_.max_gaussians);
+        for (size_t i = 0; i < edits.size(); ++i) {
+            const auto found =
+                config_.parameters.find(training_parameters[i].name);
+            if (found == config_.parameters.end())
+                edits[i]->load(std::nullopt);
+            else
+                edits[i]->load(found->second);
+        }
         memory->setValue(static_cast<int>(config_.refine_mib));
         abs_gradient->setChecked(config_.abs_gradient);
         interval->setValue(
@@ -418,7 +632,13 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                         sampling->currentText().toStdString();
                 if (noise->isEnabled() && noise->currentIndex())
                     config.position_noise = noise->currentIndex() == 1;
-                if (cap->value()) config.max_gaussians = cap->value();
+                if (auto limit = cap->value())
+                    config.max_gaussians = static_cast<int64_t>(*limit);
+                for (size_t i = 0; i < edits.size(); ++i) {
+                    auto value = edits[i]->value();
+                    if (value && edits[i]->isEnabled())
+                        config.parameters[training_parameters[i].name] = *value;
+                }
             }
             launch(std::move(config), static_cast<uint64_t>(interval->value()));
         } catch (const std::exception& error) {
@@ -460,6 +680,7 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
     artifacts_->hide();
     density_->hide();
     loss_->setToolTip({});
+    monitor_->show();
     chart_->reset();
     progress_->setValue(0);
     training_iteration_->clear();
@@ -468,6 +689,7 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
     for (auto* label : {model_iteration_, loss_, gaussians_, density_})
         label->setText(tr("—"));
     config_ = std::move(config);
+    restored_shown_ = false;
     publish_every_ = publish_every;
     sync_form_();
     for (auto* form : forms_) form->setEnabled(false);
@@ -546,6 +768,10 @@ void TrainingPanel::tick() {
         const auto& displayed = current.displayed_iteration;
         stop_->setEnabled(current.can_stop);
         if (progress.target) {
+            if (!config_.checkpoint.empty() && !restored_shown_) {
+                restored_(progress);
+                restored_shown_ = true;
+            }
             const auto remaining = progress.target - progress.iteration;
             const auto done =
                 config_.steps - std::min(remaining, config_.steps);
@@ -556,6 +782,8 @@ void TrainingPanel::tick() {
                                              .arg(progress.target)
                                              .arg(progress_->value() / 10));
             gaussians_->setText(QString::number(progress.gaussians));
+            gaussians_->setToolTip(
+                tr("Growth ceiling: %1").arg(progress.max_gaussians));
         }
         if (displayed) model_iteration_->setText(QString::number(*displayed));
         if (progress.loss) {

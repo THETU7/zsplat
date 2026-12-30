@@ -370,8 +370,15 @@ cmake --build build-cuda-viewer --parallel 4
 `Dataset` 填写含 `sparse/0` 的场景目录、JPEG 目录和输出目录。在
 `Training settings` 选择预设和本次新增步数（`Run steps`），点击
 `Start training`。选择 `training.ckpt` 后可续训，训练计划从检查点恢复。
-`View → Training panel` 可隐藏或显示面板。训练时参数锁定，仍可折叠分组、
+`View → Training panel` 可切换到训练面板。训练时参数锁定，仍可折叠分组、
 查看实时 Loss 曲线或停止任务。保存完成后可点击 `Open output folder`。
+
+在预设下方的 `Max Gaussians` 可直接设置增密时的高斯数量上限。
+MRNF 默认为 5,000,000，IGS+ 为 4,000,000，其他预设为 1,000,000。
+初始点云超过上限时不会被截断。展开下方各组可调整增密时机、裁剪阈值、
+学习率、初始化和损失参数。点击数值旁的 ↶ 恢复当前预设值。
+续训沿用检查点中的参数。详见[训练参数](docs/VIEWER.md#训练参数)。
+
 也可以从命令行启动。
 
 ```sh
