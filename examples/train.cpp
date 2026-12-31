@@ -128,9 +128,11 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
             << zsplat::policy_names.at(static_cast<size_t>(o.density_policy))
             << ", sampling "
             << zsplat::sampling_names.at(static_cast<size_t>(o.mcmc_sampling))
-            << ", noise " << o.position_noise << ", total " << o.total_steps
-            << ", cap " << o.max_gaussians << ", extent " << o.scene_extent
-            << ", init " << o.init_scale << " " << o.init_opacity;
+            << ", exposure mode " << zsplat::exposure_name(o) << ", grid start "
+            << o.grid_start << ", noise " << o.position_noise << ", total "
+            << o.total_steps << ", cap " << o.max_gaussians << ", extent "
+            << o.scene_extent << ", init " << o.init_scale << " "
+            << o.init_opacity;
         for (auto f : zsplat::loss_fields)
             std::cout << ", " << f.name << "=" << o.*f.value;
         if (o.scheduled_igs())
@@ -184,6 +186,11 @@ int main(int argc, char** argv) {
                     config.seed = static_cast<int64_t>(seed);
                 } else if (arg == "--preset" && i + 1 < argc)
                     config.preset = argv[++i];
+                else if (arg == "--exposure-mode" && i + 1 < argc)
+                    config.exposure_mode = argv[++i];
+                else if (arg == "--grid-start" && i + 1 < argc)
+                    config.grid_start =
+                        static_cast<int64_t>(parse_steps(argv[++i]));
                 else if (arg == "--losses" && i + 1 < argc)
                     config.losses = argv[++i];
                 else if (arg == "--total-steps" && i + 1 < argc)
@@ -241,7 +248,8 @@ int main(int argc, char** argv) {
                "<output_dir> <steps> [checkpoint] [--benchmark] [--seed "
                "N] [--preset "
                "legacy|vanilla|mrnf|mcmc|igs+] [--total-steps N] "
-               "[--losses preset|name=weight,...] "
+               "[--exposure-mode off|simple|ppisp|exposure_correction] "
+               "[--grid-start step] [--losses preset|name=weight,...] "
                "[--mip-variance "
                "pixels_squared] [--smooth-3d] [--compact-sh|--no-compact-sh] "
                "[--sparse-sh|--no-sparse-sh] [--compact-adam] "

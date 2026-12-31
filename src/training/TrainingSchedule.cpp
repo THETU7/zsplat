@@ -23,6 +23,10 @@ bool scheduled(uint64_t iteration, uint64_t interval) {
 }  // namespace
 
 void detail::validate_options(const TrainingOptions& options) {
+    ZT_CHECK(options.exposure_mode <= ExposureMode::Correction &&
+                 (!options.uses_isp() || options.exposure == 0) &&
+                 options.grid_start >= 1 && options.grid_start <= 2147483647,
+             "invalid exposure mode, weight or grid start");
     ZT_CHECK(!options.compact_adam || options.compact_sh,
              "compact Adam requires compact SH");
     ZT_CHECK(!options.sparse_sh || options.compact_sh,

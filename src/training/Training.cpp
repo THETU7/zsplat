@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <random>
 #include <utility>
 #include <vector>
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "Appearance.h"
 #include "density/Density.h"
 #include "kernel/Adam.h"
 #include "kernel/Density.h"
@@ -167,13 +169,20 @@ std::size_t detail::sample_view(uint64_t seed,
 }
 
 float Trainer::exposure_gain(int64_t id) const {
+    if (options_.uses_isp()) {
+        auto it = frames_.find(id);
+        return it == frames_.end() ? 1.F : std::exp2(it->second.values[0]);
+    }
     auto it = exposures_.find(id);
     return it == exposures_.end() ? 1.F : std::exp(it->second.log_gain);
 }
 TrainingStep Trainer::step(const PinholeCamera& camera,
                            const zt::Tensor& target,
-                           int64_t image_id) {
-    ZT_CHECK(!options_.exposure || image_id >= 0,
+                           int64_t image_id,
+                           int64_t camera_id) {
+    ZT_CHECK(!options_.uses_isp() || camera_id >= 0,
+             "PPISP requires a camera ID");
+    ZT_CHECK((!options_.exposure && !options_.uses_isp()) || image_id >= 0,
              "exposure requires a training image ID");
     const auto& intrinsics = camera.intrinsics();
     const auto device = state_.parameters[kMeans].device();
@@ -257,6 +266,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     // Full replay clears every age in place. Only refinement can resize it.
     if (schedule.refine) pending_sh_ = {};
     TrainingStep result{next.iteration, 0, context.size, 0, 0, 0};
+    std::optional<AppearancePass> appearance;
+    if (options_.uses_isp())
+        appearance.emplace(*this, image_id, camera_id, image, target, result);
     Exposure exposure;
     if (options_.exposure) {
         auto it = exposures_.find(image_id);
@@ -298,6 +310,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         exposure.log_gain = std::clamp(
             static_cast<float>(exposure.log_gain - delta), -4.F, 4.F);
     }
+    if (appearance) appearance->backward(options_, image_gradient, result);
     RenderGradients grads;
     zt::Tensor maps;
     if (control.maps) {
@@ -501,6 +514,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     if (!refined || schedule.reset || control.noise_after)
         commit_rows(next, capacity(), detach && !refined, nullptr);
     result.gaussians = next.parameters[kMeans].size(0);
+    if (appearance) appearance->commit(*this);
     if (options_.exposure) exposures_[image_id] = exposure;
     state_ = std::move(next);
     return result;

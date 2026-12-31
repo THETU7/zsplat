@@ -52,6 +52,8 @@ struct ColmapTrainingConfig {
     std::optional<int64_t> max_gaussians{};
     int64_t refine_mib = 0;
     TrainingOverrides parameters{};
+    std::string exposure_mode{};
+    std::optional<int64_t> grid_start{};
     // Unset uses RenderOptions for new runs and the saved mode on resume.
     std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
@@ -91,6 +93,34 @@ inline void configure_losses(TrainingOptions& o, const std::string& spec) {
     validate_losses(o, o.total_steps);
 }
 
+inline const char* exposure_name(const TrainingOptions& o) {
+    if (o.exposure_mode == ExposureMode::Correction)
+        return "exposure_correction";
+    if (o.exposure_mode == ExposureMode::PPISP) return "ppisp";
+    return o.exposure > 0 ? "simple" : "off";
+}
+inline void configure_exposure(TrainingOptions& o,
+                               const std::string& mode,
+                               std::optional<int64_t> start) {
+    if (mode == "ppisp" || mode == "exposure_correction") {
+        o.exposure_mode =
+            mode == "ppisp" ? ExposureMode::PPISP : ExposureMode::Correction;
+        o.exposure = 0;
+    } else if (mode == "simple") {
+        if (o.exposure == 0) o.exposure = .001F;
+    } else if (mode == "off")
+        o.exposure = 0;
+    else if (!mode.empty())
+        throw std::invalid_argument("invalid exposure_mode");
+    if (start) {
+        if (o.exposure_mode != ExposureMode::Correction || *start < 1 ||
+            *start > 2147483647)
+            throw std::invalid_argument(
+                "grid_start requires exposure_correction and a positive step");
+        o.grid_start = static_cast<uint64_t>(*start);
+    }
+}
+
 inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
                                         float extent) {
     if (c.seed < 0 || c.seed > 2147483647)
@@ -102,7 +132,8 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
         throw std::invalid_argument("invalid refine_mib");
     if (!c.checkpoint.empty() &&
         (c.compact_sh || c.sparse_sh || c.compact_adam || c.seed ||
-         !c.losses.empty() || c.position_noise || !c.mcmc_sampling.empty() ||
+         !c.exposure_mode.empty() || c.grid_start || !c.losses.empty() ||
+         c.position_noise || !c.mcmc_sampling.empty() ||
          !c.parameters.empty() || c.max_gaussians ||
          !c.density_policy.empty() || c.abs_gradient || c.total_steps ||
          c.preset != "legacy"))
@@ -143,6 +174,7 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
         throw std::invalid_argument("mcmc_sampling must be error or opacity");
     o.position_noise = c.position_noise.value_or(o.multi_mcmc());
     configure_losses(o, c.losses);
+    configure_exposure(o, c.exposure_mode, c.grid_start);
     o.abs_gradient = c.abs_gradient;
     apply_training_parameters(o, c.parameters);
     return o;
@@ -152,6 +184,7 @@ struct ColmapTrainingView {
     int64_t id;
     std::string name;
     PinholeCamera camera;
+    int64_t camera_id = 0;
 };
 
 struct ColmapTrainingHooks {

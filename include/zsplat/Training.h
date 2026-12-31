@@ -51,7 +51,12 @@ inline constexpr std::array<LossField, 11> loss_fields{
 // Optional experimental profile. training_preset alone keeps these off.
 LossWeights loss_preset(TrainingPreset);
 void validate_losses(const LossWeights&, uint64_t total_steps);
+// Simple retains the original exposure weight convention (0 means off).
+enum class ExposureMode : uint8_t { Simple, PPISP, Correction };
 struct TrainingOptions : LossWeights {
+    ExposureMode exposure_mode = ExposureMode::Simple;
+    uint64_t grid_start = 1000;
+    bool uses_isp() const { return exposure_mode != ExposureMode::Simple; }
     // Resolved values. Legacy keeps the original unlimited constant schedule.
     TrainingPreset preset = TrainingPreset::Legacy;
     uint64_t total_steps = 0, grow_until = 0;
@@ -199,11 +204,13 @@ public:
 
     // Target is float32 RGB [3,H,W] on the cloud's device. Same trainer
     // operations must be serialized on the caller's current zt CUDA stream.
-    // Exposure requires a stable nonnegative training image ID. Never pass
+    // Exposure requires a stable nonnegative training image ID.
+    // camera_id identifies a shared physical camera for PPISP. Never pass
     // held-out targets to step. cloud() and active_cloud() are uncorrected.
     TrainingStep step(const PinholeCamera& camera,
                       const zt::Tensor& target,
-                      int64_t image_id = -1);
+                      int64_t image_id = -1,
+                      int64_t camera_id = 0);
     float exposure_gain(int64_t image_id) const;
 
     // Opt in to the per-step source_rows and retained tensors. This does
@@ -260,6 +267,12 @@ private:
                      const struct DensityPlan* plan,
                      int64_t sh_reserved = 0);
 
+    struct AppearancePass;
+    struct AppearanceAdam {
+        uint64_t updates = 0;
+        std::vector<float> values, first, second;
+    };
+    std::map<int64_t, AppearanceAdam> frames_, cameras_, grids_;
     struct Exposure {
         uint64_t updates = 0;
         float log_gain = 0, first = 0, second = 0;

@@ -8,6 +8,11 @@ namespace zsplat {
 // updates have already been flushed and the render path never writes SH.
 struct TrainingEvaluation {
     static TrainingEvaluation prepare(const Trainer&);
+    // Only the lens and response shared by training views of this camera.
+    // A novel view has no learned gain, color transform or grid.
+    static zt::Tensor camera_response(const Trainer&,
+                                      int64_t camera_id,
+                                      const zt::Tensor& image);
     static GaussianCloud host_cloud(const Trainer&);
     static int64_t size(const Trainer& t) {
         return t.state_.parameters[0].size(0);

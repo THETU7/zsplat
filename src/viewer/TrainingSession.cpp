@@ -99,6 +99,8 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 progress_.held_out =
                     settings.benchmark_ids.empty() ? 1 : (views.size() + 7) / 8;
                 progress_.weights = settings;
+                progress_.exposure_mode = exposure_name(settings);
+                progress_.grid_start = settings.grid_start;
                 progress_.preset =
                     preset_names.at(static_cast<size_t>(settings.preset));
                 progress_.igs_budget = settings.scheduled_igs();

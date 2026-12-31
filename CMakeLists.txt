@@ -44,6 +44,7 @@ add_library(zsplat
     src/density/Mcmc.cpp
     src/density/Mrnf.cpp
     src/training/TrainingSchedule.cpp
+    src/training/Appearance.cpp
     src/training/Training.cpp
     src/training/TrainingCheckpoint.cpp
     src/training/TrainingLoss.cpp)
@@ -70,6 +71,7 @@ if(BUILD_CUDA_MODULE)
     endif()
     find_package(CUDAToolkit REQUIRED)
     target_sources(zsplat PRIVATE
+        src/kernel/cuda/AppearanceCUDA.cu
         src/kernel/cuda/AdamCUDA.cu
         src/kernel/cuda/PhotometricCUDA.cu
         src/kernel/cuda/RasterCUDA.cu

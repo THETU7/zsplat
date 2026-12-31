@@ -435,11 +435,27 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         tr("Optional preset followed by comma-separated name=weight overrides. "
            "Zero disables. Names: exposure, scale, scale_decay (0–1), "
            "gradient, fine, rank, depth, sh, dc, entropy, opacity."));
-    auto* exposure = new QCheckBox(tr("Optimize exposure"), settings_);
-    exposure->setToolTip(
-        tr("Learn a gain per training image. The preview and exported model "
-           "use unit gain."));
-    loss->addRow(exposure);
+    auto* exposure = new QComboBox(settings_);
+    exposure->setObjectName("exposure_mode");
+    exposure->addItem(tr("Off"), "off");
+    exposure->addItem(tr("Simple"), "simple");
+    exposure->addItem(tr("PPISP"), "ppisp");
+    exposure->addItem(tr("Exposure Correction"), "exposure_correction");
+    exposure->setSizeAdjustPolicy(
+        QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    exposure->setToolTip(tr(
+        "Simple learns one gain per image. PPISP also learns color, lens "
+        "shading and response. Exposure Correction replaces the response curve "
+        "with a local residual grid. Preview and PLY stay uncorrected."));
+    loss->addRow(tr("Exposure"), exposure);
+    auto* grid = new QSpinBox(settings_);
+    grid->setObjectName("grid_start");
+    grid->setRange(1, 2147483647);
+    grid->setValue(1000);
+    grid->setToolTip(
+        tr("First step with the 16 × 16 × 8 residual grid. For shorter runs, "
+           "choose a step within the plan."));
+    loss->addRow(tr("Grid start"), grid);
     auto* weight = new QDoubleSpinBox(settings_);
     weight->setDecimals(9);
     weight->setRange(0, 1e9);
@@ -449,26 +465,39 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     weight->setToolTip(
         tr("Regularization of per-image log gain. Zero disables exposure "
            "optimization."));
-    loss->addRow(tr("Exposure weight"), weight);
+    loss->addRow(tr("Simple weight"), weight);
     loss->addRow(tr("Loss weights"), losses);
     auto set_exposure = [=](double value) {
         auto spec = losses->text().trimmed();
         auto fields = spec.isEmpty() ? QStringList{} : spec.split(',');
         fields.removeIf(
             [](const QString& item) { return item.startsWith("exposure="); });
-        if (value > 0 || fields.contains("preset"))
-            fields << "exposure=" + QString::number(value, 'g', 9);
+        if (value > 0 || (fields.contains("preset") &&
+                          exposure->currentData().toString() == "off"))
+            fields << "exposure=" + QString::number(value, 'g', 7);
         losses->setText(fields.join(','));
     };
-    connect(exposure, &QCheckBox::clicked, settings_, [=](bool checked) {
-        set_exposure(checked ? .001 : 0.);
+    auto mode_name = [=] { return exposure->currentData().toString(); };
+    auto advanced_mode = [=] {
+        return mode_name() == "ppisp" || mode_name() == "exposure_correction";
+    };
+    auto display_exposure = [=](const QString& mode, double value) {
+        const QSignalBlocker block(weight);
+        exposure->setCurrentIndex(exposure->findData(mode));
+        weight->setValue(value);
+        weight->setVisible(mode == "simple");
+        loss->labelForField(weight)->setVisible(mode == "simple");
+        grid->setVisible(mode == "exposure_correction");
+        loss->labelForField(grid)->setVisible(mode == "exposure_correction");
+    };
+    connect(exposure, &QComboBox::activated, settings_, [=] {
+        if (mode_name() == "simple")
+            set_exposure(weight->value() > 0 ? weight->value() : .001);
+        else
+            set_exposure(0);
+        validate_();
     });
     connect(weight, &QDoubleSpinBox::valueChanged, settings_, set_exposure);
-    auto display_exposure = [=](double value) {
-        const QSignalBlocker block(weight);
-        weight->setValue(value);
-        exposure->setChecked(value > 0);
-    };
     auto* sampling = new QComboBox(settings_);
     sampling->addItems({"error", "opacity"});
     density->addRow(tr("MCMC sampling"), sampling);
@@ -559,6 +588,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
             {"steps", steps->displayed()},
             {"losses", losses->text().trimmed()},
             {"exposure", weight->value()},
+            {"exposure_mode", mode_name()},
+            {"grid_start", grid->value()},
             {"preset", preset->currentText()},
             {"total_steps",
              preset->currentText() == "legacy" ? 0 : total->value()}};
@@ -568,7 +599,9 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     };
     restored_ = [=](const TrainingProgress& progress) {
         cap->refresh(progress.max_gaussians, false, true);
-        display_exposure(progress.weights.exposure);
+        display_exposure(QString::fromStdString(progress.exposure_mode),
+                         progress.weights.exposure);
+        grid->setValue(static_cast<int>(progress.grid_start));
         for (size_t i = 0; i < edits.size(); ++i)
             edits[i]->refresh(progress.parameters[i], false, true);
         const QSignalBlocker preset_block(preset), total_block(total);
@@ -593,6 +626,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                        true);
         exposure->setEnabled(!resume);
         weight->setEnabled(!resume);
+        grid->setEnabled(!resume);
         if (!resume || !restored_shown_) {
             TrainingOptions options;
             options.preset = kind;
@@ -601,7 +635,9 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
             try {
                 configure_losses(options,
                                  losses->text().trimmed().toStdString());
-                display_exposure(options.exposure);
+                if (advanced_mode())
+                    configure_exposure(options, mode_name().toStdString(), {});
+                display_exposure(exposure_name(options), options.exposure);
             } catch (const std::invalid_argument&) {
                 exposure->setEnabled(false);
                 weight->setEnabled(false);
@@ -693,7 +729,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
             (kind == TrainingPreset::Legacy && args.contains("total_steps")))
             throw std::invalid_argument("Invalid plan length for preset");
         const auto reset = args.value("reset").toString();
-        bool known = reset.isEmpty() || reset == "steps" || reset == "all" ||
+        bool known = reset.isEmpty() || reset == "steps" ||
+                     reset == "grid_start" || reset == "all" ||
                      reset == "max_gaussians";
         const auto next = [&](const QString& key,
                               ParameterEdit* edit) -> std::optional<double> {
@@ -727,9 +764,22 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         const auto spec =
             args.value("losses").toString(losses->text()).trimmed();
         configure_losses(options, spec.toStdString());
+        const auto mode =
+            args.value("exposure_mode")
+                .toString(advanced_mode() ? mode_name() : QString());
+        std::optional<int64_t> start;
+        if (args.contains("grid_start"))
+            start = args.value("grid_start").toInteger();
+        else if (mode == "exposure_correction" && reset != "grid_start" &&
+                 reset != "all")
+            start = grid->value();
+        configure_exposure(options, mode.toStdString(), start);
         apply_training_parameters(options, values);
         steps->load(run);
         losses->setText(spec);
+        grid->setValue(static_cast<int>(options.grid_start));
+        display_exposure(exposure_name(options), options.exposure);
+        if (args.contains("exposure_mode")) set_exposure(options.exposure);
         const QSignalBlocker preset_block(preset), total_block(total);
         preset->setCurrentText(name);
         total->setValue(static_cast<int>(length));
@@ -766,6 +816,10 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                                      : 1);
         }
         losses->setText(QString::fromStdString(config_.losses));
+        auto resolved = resolve_training(config_, 1);
+        grid->setValue(static_cast<int>(resolved.grid_start));
+        display_exposure(exposure_name(resolved), resolved.exposure);
+        if (!config_.exposure_mode.empty()) set_exposure(resolved.exposure);
         mip->setValue(config_.mip_variance);
         balanced->setChecked(config_.stop_the_pop_binning.value_or(
             RenderOptions{}.stop_the_pop_binning));
@@ -810,6 +864,9 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                 }
                 config.smooth_3d = smooth->isChecked();
                 config.losses = losses->text().trimmed().toStdString();
+                config.exposure_mode = mode_name().toStdString();
+                if (mode_name() == "exposure_correction")
+                    config.grid_start = grid->value();
                 config.preset = preset->currentText().toStdString();
                 if (total->isEnabled())
                     config.total_steps = static_cast<uint64_t>(total->value());
@@ -995,7 +1052,8 @@ void TrainingPanel::tick() {
                                   .arg(progress.photometric)
                                   .arg(progress.gain);
             for (auto f : loss_fields)
-                if (progress.weights.*f.value > 0 &&
+                if ((progress.weights.*f.value > 0 ||
+                     progress.terms.*f.value != 0) &&
                     f.value != &LossWeights::scale_decay)
                     details += QString("\n%1 %2").arg(f.name).arg(
                         progress.terms.*f.value);

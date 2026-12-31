@@ -21,6 +21,8 @@ enum class TrainingPhase {
 };
 
 struct TrainingProgress {
+    std::string exposure_mode = "off";
+    uint64_t grid_start = 1000;
     std::string preset = "legacy";
     uint64_t total_steps = 0, grow_until = 0, refine_until = 0;
     uint64_t seed = 0, held_out = 0;

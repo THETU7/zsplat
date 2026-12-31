@@ -198,6 +198,27 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 
 ### 曝光和可选损失
 
+查看器 **Loss & regularization → Exposure**、命令行 `--exposure-mode` 和 Agent
+的 `exposure_mode` 共用以下模式。留空时沿用旧权重规则。
+
+| 模式 | 参数值 | 学习的内容 |
+| --- | --- | --- |
+| Off | `off` | 关闭曝光校正 |
+| Simple | `simple` | 每张图一个增益，对数增益正则化权重默认 0.001 |
+| PPISP | `ppisp` | 每张图的曝光与色度变换，每台相机的暗角与响应曲线 |
+| Exposure Correction | `exposure_correction` | PPISP 固定响应曲线为恒等映射，加入逐图局部曝光和色度残差网格 |
+
+```sh
+./build-cuda-rel/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda-rel/isp-run 7000 \
+    --preset mrnf --total-steps 7000 --benchmark --seed 17 --max-gaussians 250000 \
+    --exposure-mode exposure_correction --grid-start 1000
+```
+
+`--grid-start` 仅用于 Exposure Correction，默认从第 1000 步起启用网格。
+计划短于该步数时不会训练网格。显式模式优先于 `--losses` 的 `exposure`，其他损失照常保留。
+两种新模式使用 V17 前缀保存相机、帧、已激活网格的参数及 Adam 状态。
+续训时省略模式及网格参数。[实现和双场景实测](docs/EXPOSURE.md)说明了与参考实现的区别。
+
 新任务可用 `--losses` 传逗号分隔的 `名称=权重`。省略时所有新增项关闭。
 首项写 `preset` 可先加载下表中的实验组合，再覆盖单项。权重须有限且非负，0 关闭。
 续训省略此选项。V13 保存权重及按图像 ID 索引的曝光和 Adam 状态。
@@ -219,8 +240,11 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别对应
 `scale_regularization`、`opacity_regularization`），或用
 `static_cast<zsplat::LossWeights&>(options) = zsplat::loss_preset(options.preset);`。
-曝光开启时调用 `trainer.step(camera, target, image_id)`，同一张图的非负 ID 跨续训保持不变。
-`trainer.exposure_gain(id)` 查询当前增益，未见图像返回 1。留出图、预览与导出始终使用原模型。
+使用新模式时将 `TrainingOptions::exposure_mode` 设为 `ExposureMode::PPISP` 或
+`ExposureMode::Correction`，保持 `exposure=0`。使用 Simple 时保留默认模式并设正权重。
+调用 `trainer.step(camera, target, image_id, camera_id)`，跨续训保持两种非负 ID 稳定。
+单相机可省略 `camera_id`。每张图的 `trainer.exposure_gain(id)` 只返回全局增益，未见图像返回 1。
+预览、导出和主评测使用原模型。`views.csv` 的 `camera_psnr` 和 `camera_ssim` 另计共享相机校正效果。
 
 日志中 `loss` 等于 `photometric` 加各项加权贡献。`gain` 为本步前向增益，
 `scale_weight` 为当前尺度权重。留出评估打印 PSNR 和边缘 RGB MSE。

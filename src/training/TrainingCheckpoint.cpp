@@ -9,6 +9,7 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
+#include "kernel/common/Appearance.h"
 #include "TrainingInternal.h"
 
 namespace zsplat {
@@ -30,6 +31,7 @@ constexpr std::array<char, 8> kMagicV13{'Z', 'S', 'T', 'R', 'A', 'I', '1', '3'};
 constexpr std::array<char, 8> kMagicV14{'Z', 'S', 'T', 'R', 'A', 'I', '1', '4'};
 constexpr std::array<char, 8> kMagicV16{'Z', 'S', 'T', 'R', 'A', 'I', '1', '6'};
 constexpr std::array<char, 8> kMagicV15{'Z', 'S', 'T', 'R', 'A', 'I', '1', '5'};
+constexpr std::array<char, 8> kMagicV17{'Z', 'S', 'T', 'R', 'A', 'I', '1', '7'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -167,6 +169,24 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
+    // V17 prefixes the existing checkpoint only for learned ISP modes.
+    if (options_.uses_isp()) {
+        write_value(stream, kMagicV17);
+        write_value(stream, options_.exposure_mode);
+        write_value(stream, options_.grid_start);
+        for (const auto* table : {&frames_, &cameras_, &grids_}) {
+            write_value(stream, static_cast<uint64_t>(table->size()));
+            for (const auto& [id, state] : *table) {
+                write_value(stream, id);
+                write_value(stream, state.updates);
+                for (const auto* data :
+                     {&state.values, &state.first, &state.second})
+                    stream.write(reinterpret_cast<const char*>(data->data()),
+                                 static_cast<std::streamsize>(data->size() *
+                                                              sizeof(float)));
+            }
+        }
+    }
     if (options_.compact_sh) {
         flush_sh();
         write_value(stream, options_.compact_adam ? kMagicV16 : kMagicV15);
@@ -265,6 +285,66 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     TrainingOptions options;
     std::map<int64_t, Exposure> exposures;
     uint64_t updates = 0;
+    decltype(frames_) frames, cameras, grids;
+    uint64_t frame_steps = 0, camera_steps = 0, grid_steps = 0;
+    if (magic == kMagicV17) {
+        read_value(stream, options.exposure_mode);
+        read_value(stream, options.grid_start);
+        ZT_CHECK((options.exposure_mode == ExposureMode::PPISP ||
+                  options.exposure_mode == ExposureMode::Correction) &&
+                     options.grid_start >= 1 &&
+                     options.grid_start <= 2147483647,
+                 "invalid appearance settings");
+        auto load = [&](auto& table, size_t n, uint64_t& total) {
+            uint64_t count;
+            read_value(stream, count);
+            ZT_CHECK(
+                count <= static_cast<uint64_t>(file_length - stream.tellg()) /
+                             (16 + 3 * n * sizeof(float)),
+                "invalid appearance count");
+            for (uint64_t i = 0; i < count; i++) {
+                int64_t id;
+                read_value(stream, id);
+                AppearanceAdam state;
+                read_value(stream, state.updates);
+                ZT_CHECK(id >= 0 && state.updates &&
+                             state.updates <=
+                                 std::numeric_limits<uint64_t>::max() - total,
+                         "invalid appearance updates");
+                total += state.updates;
+                for (auto* data :
+                     {&state.values, &state.first, &state.second}) {
+                    data->resize(n);
+                    stream.read(
+                        reinterpret_cast<char*>(data->data()),
+                        static_cast<std::streamsize>(n * sizeof(float)));
+                    ZT_CHECK(stream.good(), "truncated appearance state");
+                    for (size_t j = 0; j < n; j++) {
+                        const auto value = (*data)[j];
+                        const auto limit =
+                            kernel::isp::limit(n == kernel::isp::camera_size
+                                                   ? kernel::isp::frame_size
+                                                   : 0,
+                                               static_cast<int>(j));
+                        ZT_CHECK(std::isfinite(value) &&
+                                     (data != &state.second || value >= 0) &&
+                                     (data != &state.values ||
+                                      std::abs(value) <= limit),
+                                 "invalid appearance state");
+                    }
+                }
+                ZT_CHECK(table.emplace(id, std::move(state)).second,
+                         "duplicate appearance id");
+            }
+        };
+        load(frames, kernel::isp::frame_size, frame_steps);
+        load(cameras, kernel::isp::camera_size, camera_steps);
+        load(grids, kernel::isp::grid_size, grid_steps);
+        for (const auto& [id, grid] : grids)
+            ZT_CHECK(frames.count(id) && frames.at(id).updates >= grid.updates,
+                     "invalid grid image");
+        read_value(stream, magic);
+    }
     if (magic == kMagicV15 || magic == kMagicV16) {
         options.compact_adam = magic == kMagicV16;
         uint8_t sparse = 0;
@@ -333,6 +413,16 @@ Trainer Trainer::load_checkpoint(const std::string& path,
              "invalid dimensions in training checkpoint");
     state.active_sh_degree = active_degree;
 
+    if (options.uses_isp()) {
+        const uint64_t expected =
+            options.exposure_mode == ExposureMode::Correction &&
+                    state.iteration >= options.grid_start
+                ? state.iteration - options.grid_start + 1
+                : 0;
+        ZT_CHECK(frame_steps == state.iteration &&
+                     camera_steps == state.iteration && grid_steps == expected,
+                 "invalid appearance step counts");
+    }
     ZT_CHECK(!options.exposure || updates == state.iteration,
              "invalid exposure update count");
     visit_options(options, [&](auto& value) { read_value(stream, value); });
@@ -441,6 +531,9 @@ Trainer Trainer::load_checkpoint(const std::string& path,
              "invalid training checkpoint payload length");
 
     Trainer trainer(options, max_degree, std::move(state));
+    trainer.frames_ = std::move(frames);
+    trainer.cameras_ = std::move(cameras);
+    trainer.grids_ = std::move(grids);
     trainer.exposures_ = std::move(exposures);
     auto& restored = trainer.state_;
     for (auto* group :

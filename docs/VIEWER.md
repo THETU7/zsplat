@@ -301,21 +301,28 @@ MRNF 默认 5,000,000，IGS+ 默认 4,000,000，其他预设默认 1,000,000。
 
 ### 曝光与损失
 
-在 **Loss & regularization** 勾选 **Optimize exposure**，按图像学习曝光增益。
-**Exposure weight** 是对数增益的正则化权重，开启时默认 0.001，设为 0 关闭。
-开关与 **Loss weights** 同步，保留其他损失项。Agent 可通过 `training.set_parameters`
-或 `training.start` 传入 `{"losses":"exposure=.001"}`。使用预设损失时，
-`preset,exposure=0` 可单独关闭曝光优化。
+在 **Loss & regularization → Exposure** 选择 Off、Simple、PPISP 或 Exposure Correction。
+Simple 的 **Simple weight** 对应 `losses` 中的 `exposure`，默认 0.001。
+PPISP 按照片学习曝光和色彩，按相机学习暗角和响应曲线。Exposure Correction
+关闭响应曲线拟合，在 **Grid start** 指定的步数加入每张图的局部校正网格。
+该步数为绝对迭代号，默认 1000。
+
+Agent 在 `training.set_parameters` 或 `training.start` 中使用 `exposure_mode`，
+可选 `off`、`simple`、`ppisp`、`exposure_correction`。例如
+`{"exposure_mode":"exposure_correction","grid_start":1000}`。
+只有最后一种接受 `grid_start`。显式模式覆盖损失串中的曝光开关。
+旧配置省略模式时，正曝光权重选择 Simple，零权重选择 Off。续训自动恢复这些设置。
+`training.get_status` 返回 `exposure_mode`、`grid_start` 和 `grid_active`。
 
 新建训练时，**Loss weights** 与 `training.start` 的可选字符串 `losses`
 共用[权重解析和预设](../README.md#曝光和可选损失)。例如
 `{"preset":"mrnf","losses":"preset,depth=0,gradient=.03"}`。
-留空关闭所有附加项。续训时输入框禁用，Agent 省略该参数。
+留空不加载附加损失预设。续训时输入框禁用，Agent 省略该参数。
 悬停 **Loss** 查看最近一步的分项。调用 `training.get_status` 读取
 `loss_weights`（解析后配置）、`scale_weight`（当前尺度权重）、
 `image_id`、`exposure_gain`（前向增益）和 `loss_terms`。
 有训练结果时，`loss_terms` 各项之和为 `loss`，包括校正后的 `photometric`；
-`exposure` 仅计对数增益先验。预览保持单位增益。
+`exposure` 在 Simple 中计对数增益先验，在新模式中计外观正则项和已激活的网格平滑项。预览保持单位增益。
 
 
 ## 致密化策略

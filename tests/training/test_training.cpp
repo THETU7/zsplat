@@ -3,6 +3,7 @@
 #include <fstream>
 #include <vector>
 
+#include "kernel/common/Appearance.h"
 #include "training/ColmapTraining.h"
 #include "training/TrainingEvaluation.h"
 #include "training/TrainingLoss.h"
@@ -10,6 +11,97 @@
 #include "zsplat/Ply.h"
 
 namespace zsplat_test {
+TEST(Appearance, PixelGradientsIncludeCameraAndGridGuidance) {
+    using namespace zsplat::kernel::isp;
+    for (bool combined : {false, true}) {
+        constexpr int n = 9;
+        float image[n * 3]{}, target[n * 3]{};
+        const int i = 2;
+        image[i] = .27F;
+        image[n + i] = .39F;
+        image[2 * n + i] = .67F;
+        float weights[] = {.38F, -.29F, .51F};
+        std::fill_n(target, n * 3, .4F);
+        std::vector<float> p(base + grid_size), dp(p.size());
+        for (int j = 0; j < base + grid_size; j++)
+            p[j] = .026F * std::sin(j * .23F);
+        for (int c = 0; c < 3; c++) p[frame_size + c * 5 + 2] = -.13F;
+        Pixel pixel{3, 3, image, target, p.data(), combined, combined};
+        auto objective = [&] {
+            float data[n * 3]{};
+            pixel.run<false>(i, data, nullptr, nullptr);
+            float value = 0;
+            for (int c = 0; c < 3; c++) value += weights[c] * data[i + c * n];
+            return value;
+        };
+        auto derivative = [&](float& parameter) {
+            float saved = parameter;
+            parameter = saved + .0005F;
+            float plus = objective();
+            parameter = saved - .0005F;
+            float minus = objective();
+            parameter = saved;
+            return (plus - minus) / .001F;
+        };
+        float grad[n * 3]{};
+        for (int c = 0; c < 3; c++) grad[i + c * n] = weights[c];
+        pixel.run<true>(i, grad, dp.data(), dp.data() + base);
+        for (int c = 0; c < 3; c++)
+            EXPECT_NEAR(grad[i + c * n], derivative(image[i + c * n]), .0004F);
+        int active = 0;
+        for (int j = 0; j < base + grid_size; j++) {
+            if (j >= base && dp[j] == 0) continue;
+            if (j >= base) ++active;
+            EXPECT_NEAR(dp[j], derivative(p[j]), .0004F) << j;
+        }
+        EXPECT_EQ(active, combined ? 72 : 0);
+    }
+}
+
+TEST(Appearance, ClippedTargetsImposeOneSidedBounds) {
+    using namespace zsplat::kernel::isp;
+    float params[base]{}, dp[base]{}, input[] = {.998F, .002F, .45F},
+                                      target[] = {1, 0, 1}, data[3]{};
+    Pixel pixel{1, 1, input, target, params, true, false};
+    pixel.run<false>(0, data, nullptr, nullptr);
+    EXPECT_FLOAT_EQ(data[0], 1);
+    EXPECT_FLOAT_EQ(data[1], 0);
+    EXPECT_LT(data[2], .5F);
+    std::fill_n(data, 3, 1.F);
+    pixel.run<true>(0, data, dp, nullptr);
+    EXPECT_NEAR(data[0], 0, 1e-6);
+    EXPECT_NEAR(data[1], 0, 1e-6);
+    EXPECT_NEAR(data[2], 1, 1e-6);
+}
+
+TEST(ColmapTraining, ExposureModesOverrideOnlyLegacyGain) {
+    zsplat::ColmapTrainingConfig c;
+    c.preset = "mrnf";
+    c.losses = "preset";
+    EXPECT_STREQ(exposure_name(resolve_training(c, 1)), "simple");
+    for (auto mode : {"off", "simple", "ppisp", "exposure_correction"}) {
+        c.exposure_mode = mode;
+        auto options = resolve_training(c, 1);
+        EXPECT_STREQ(exposure_name(options), mode);
+        EXPECT_GT(options.gradient, 0);
+        if (options.uses_isp()) EXPECT_EQ(options.exposure, 0);
+    }
+    c.grid_start = 0;
+    EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+    c.grid_start = 2;
+    EXPECT_EQ(resolve_training(c, 1).grid_start, 2U);
+    c.exposure_mode = "ppisp";
+    EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+    c.grid_start.reset();
+    c.exposure_mode = "other";
+    EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+    c.losses = "";
+    c.preset = "legacy";
+    c.exposure_mode = "ppisp";
+    c.checkpoint = "saved.ckpt";
+    EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+}
+
 TEST(RasterWorkspace, LargeImagesBoundAdjointsButNeverTruncateScreenRows) {
     using Workspace = zsplat::RasterWorkspace;
     constexpr int64_t limit = 12 * 1024 * 1024;
@@ -751,6 +843,54 @@ TEST_F(TrainingTest, CompactSHBandsSnapshotsAndRefine) {
         EXPECT_TRUE(std::isfinite(step.loss));
     }
     EXPECT_GT(trainer.cloud().sh_rest().abs().max().item<float>(), 0);
+}
+
+TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
+    const auto cloud = test_cloud(cuda, 0);
+    for (auto mode :
+         {zsplat::ExposureMode::PPISP, zsplat::ExposureMode::Correction}) {
+        zsplat::TrainingOptions o;
+        o.exposure_mode = mode;
+        o.grid_start = 3;
+        o.dssim_weight = 0;
+        o.means_lr = o.rotations_lr = o.opacity_lr = o.log_scales_lr =
+            o.sh_dc_lr = 0;
+        o.densify_interval = 0;
+        zsplat::Trainer trainer(cloud, o);
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        render(cloud, camera, o.render, context, image);
+        auto dark = image * .8F;
+        EXPECT_ANY_THROW(trainer.step(camera, dark));
+        EXPECT_ANY_THROW(trainer.step(camera, dark, 2, -1));
+        auto first = trainer.step(camera, dark, 19, 5);
+        for (int i = 0; i < 70; i++) trainer.step(camera, dark, 19, 5);
+        EXPECT_LT(trainer.exposure_gain(19), 1);
+        EXPECT_EQ(trainer.exposure_gain(20), 1);
+        EXPECT_LT(trainer.step(camera, dark, 19, 5).photometric,
+                  first.photometric);
+        auto unknown =
+            zsplat::TrainingEvaluation::camera_response(trainer, 7, image);
+        EXPECT_EQ((unknown - image).abs().max().item<float>(), 0);
+        auto known =
+            zsplat::TrainingEvaluation::camera_response(trainer, 5, image);
+        EXPECT_GT((known - image).abs().max().item<float>(), 0);
+        trainer.save_checkpoint(path_.string());
+        auto other = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        EXPECT_EQ(other.options().exposure_mode, mode);
+        EXPECT_EQ(other.options().grid_start, 3U);
+        for (int i = 0; i < 4; i++) {
+            auto a = trainer.step(camera, dark, 19, 5);
+            auto b = other.step(camera, dark, 19, 5);
+            EXPECT_NEAR(a.loss, b.loss, 1e-6);
+            EXPECT_NEAR(a.exposure_gain, b.exposure_gain, 1e-6);
+        }
+        std::filesystem::resize_file(path_, 50);
+        EXPECT_ANY_THROW(
+            zsplat::Trainer::load_checkpoint(path_.string(), cuda));
+    }
 }
 
 TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {

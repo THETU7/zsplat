@@ -111,6 +111,16 @@ def check_training(client, scene, images, output):
     assert exp["steps"] == 400 and abs(exp["exposure"] - 0.001) < 1e-8
     exp = client.call(edit, losses="preset,exposure=0", reset="steps")["parameters"]
     assert exp["exposure"] == 0 and exp["steps"] == 30000
+    assert exp["exposure_mode"] == "off"
+    client.call(edit, exposure_mode="unknown", error="invalid_argument")
+    client.call(edit, exposure_mode="ppisp", grid_start=2, error="invalid_argument")
+    for mode in ("simple", "ppisp", "exposure_correction", "off"):
+        params = client.call(edit, exposure_mode=mode)["parameters"]
+        assert params["exposure_mode"] == mode
+        assert (params["exposure"] > 0) == (mode == "simple")
+        if mode == "exposure_correction":
+            assert params["grid_start"] == 1000
+            assert client.call(edit, grid_start=3)["parameters"]["grid_start"] == 3
     client.call(edit, losses="")
     assert defaults["max_gaussians"] == 5000000
     custom = client.call(edit, max_gaussians=600000, total_steps=3000,
@@ -243,6 +253,24 @@ def check_training(client, scene, images, output):
     result = wait_for_task(client, automatic["task_id"], "complete")
     assert result["training_iteration"] == 4
     assert abs(result["loss_weights"]["exposure"] - .002) < 1e-8
+    assert result["exposure_mode"] == "simple"
+    for mode in ("ppisp", "exposure_correction"):
+        kwargs = {"grid_start": 2} if mode == "exposure_correction" else {}
+        learned = start(mode, 4, exposure_mode=mode, losses="exposure=.001", **kwargs)
+        saved = wait_for_task(client, learned, "complete")
+        assert saved["exposure_mode"] == mode
+        assert saved["loss_weights"]["exposure"] == 0
+        checkpoint = saved["artifacts"]["training_checkpoint"]
+        client.call("training.start", **args, checkpoint_path=checkpoint,
+                    output_path=str(output / "invalid"), exposure_mode="off",
+                    error="invalid_argument")
+        resumed = start(mode + "-resume", 1, checkpoint_path=checkpoint)
+        result = wait_for_task(client, resumed, "complete")
+        assert result["training_iteration"] == 5 and result["exposure_mode"] == mode
+        assert result["grid_active"] == (mode == "exposure_correction")
+        panel = client.call("viewer.get_state")["training_panel"]["parameters"]
+        assert panel["exposure_mode"] == mode
+        assert panel["grid_start"] == result["grid_start"] == kwargs.get("grid_start", 1000)
     disabled = start("disabled", 1, stop_the_pop_binning=False)
     assert not wait_for_task(client, disabled, "complete")["stop_the_pop_binning"]
 

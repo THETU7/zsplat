@@ -169,6 +169,10 @@ QJsonObject training_status(const TrainingTask& task) {
             terms[field.name] = progress.terms.*field.value;
     }
     terms["photometric"] = progress.photometric;
+    result["exposure_mode"] = QString::fromStdString(progress.exposure_mode);
+    result["grid_start"] = iteration_value(progress.grid_start);
+    result["grid_active"] = progress.exposure_mode == "exposure_correction" &&
+                            progress.iteration >= progress.grid_start;
     result["loss_weights"] = weights;
     result["loss_terms"] = terms;
     result["exposure_gain"] = progress.gain;
@@ -1173,6 +1177,16 @@ void ViewerWindow::register_tools(McpServer& server) {
          "New training: legacy (default), topk, weighted, error, edge, igs+, "
          "mcmc, mrnf",
          false},
+        {"exposure_mode",
+         "string",
+         "New runs: off, simple (per-image gain), ppisp or "
+         "exposure_correction. Overrides the legacy exposure loss selector. "
+         "Omit to infer from losses.",
+         false},
+        {"grid_start",
+         "integer",
+         "First residual grid step for exposure_correction (default 1000).",
+         false},
         {"losses",
          "string",
          "New runs: optional preset then comma-separated name=weight "
@@ -1241,6 +1255,7 @@ void ViewerWindow::register_tools(McpServer& server) {
         if (field.name == "losses" || field.name == "checkpoint_path")
             field.minimum = 0;
         if (field.name == "preset" || field.name == "max_gaussians" ||
+            field.name == "exposure_mode" || field.name == "grid_start" ||
             field.name == "total_steps" || field.name == "steps" ||
             field.name == "losses" || field.name == "checkpoint_path")
             tuning.push_back(field);
@@ -1309,6 +1324,9 @@ void ViewerWindow::register_tools(McpServer& server) {
                     config.parameters.emplace(
                         field.name, args.value(field.name).toDouble());
             config.losses = path("losses");
+            config.exposure_mode = path("exposure_mode");
+            if (args.contains("grid_start"))
+                config.grid_start = args.value("grid_start").toInteger();
             if (args.contains("mcmc_sampling"))
                 config.mcmc_sampling = path("mcmc_sampling");
             if (args.contains("position_noise"))

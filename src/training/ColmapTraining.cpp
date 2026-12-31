@@ -71,7 +71,7 @@ struct Benchmark {
                  "cannot open benchmark output");
         curve << "step,seconds,active,capacity,fps\n";
         rounds << "step,ms,born,eligible,survived,limit\n";
-        metrics << "step,id,psnr,ssim,edge_mse\n";
+        metrics << "step,id,psnr,ssim,edge_mse,camera_psnr,camera_ssim\n";
         birth.resize(static_cast<size_t>(initial), -1);
     }
     void trace(const TrainingStep& r, bool mcmc) {
@@ -127,6 +127,8 @@ struct Benchmark {
             // The renderer owns a fresh image. Reuse it for metrics and
             // export, and decode the target after raster scratch retires.
             auto image = render_at(i);
+            auto adjusted =
+                TrainingEvaluation::camera_response(t, v.camera_id, image);
             image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
             auto target = decoder.load((c.images / v.name).string(),
                                        v.camera.intrinsics());
@@ -135,7 +137,17 @@ struct Benchmark {
                 2.F * kernel::evaluation_dssim(image, target).item<float>();
             auto scores = score(image, target, v.id);
             metrics << step << ',' << v.id << ',' << scores.psnr << ',' << ssim
-                    << ',' << scores.edge_mse << '\n';
+                    << ',' << scores.edge_mse;
+            if (t.options().uses_isp()) {
+                adjusted.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
+                auto calibrated = score(adjusted, target, v.id);
+                auto calibrated_ssim =
+                    1.F - 2.F * kernel::evaluation_dssim(adjusted, target)
+                                    .item<float>();
+                metrics << ',' << calibrated.psnr << ',' << calibrated_ssim;
+            } else
+                metrics << ',' << scores.psnr << ',' << ssim;
+            metrics << '\n';
             if (export_images) {
                 std::ofstream f(dir / (std::to_string(v.id) + ".rgb"),
                                 std::ios::binary);
@@ -201,8 +213,10 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     std::vector<ColmapTrainingView> views;
     views.reserve(scene.images.size());
     for (const auto& image : scene.images)
-        views.push_back(
-            {image.id, image.name, pinhole_camera_for(scene, image)});
+        views.push_back({image.id,
+                         image.name,
+                         pinhole_camera_for(scene, image),
+                         image.camera_id});
 
     std::optional<Trainer> restored;
     if (!config.checkpoint.empty())
@@ -298,7 +312,8 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
             decoder.prefetch((config.images / upcoming.name).string(),
                              upcoming.camera.intrinsics());
         }
-        const auto result = trainer.step(view.camera, target, view.id);
+        const auto result =
+            trainer.step(view.camera, target, view.id, view.camera_id);
         // Rendering the holdouts and saving snapshots no longer need the
         // training target. Its RGB block can serve the first evaluation.
         target = {};
