@@ -215,9 +215,11 @@ void RasterForward::run(const GaussianCloud& cloud,
     if (storage == Storage::Borrow && options.split_backward_tiles &&
         options.warp_reduce_gradients && next.point_list.numel() != 0) {
         const int64_t tiles = next.tile_grid_x * next.tile_grid_y;
+        // The tile order precedes the masks. Both passes use the same
+        // order while mask offsets remain indexed by the original tile.
+        const auto masks = (next.point_list.numel() / 32 + tiles) * 8;
         next.warp_coverage_ =
-            zt::empty({(next.point_list.numel() / 32) + tiles, 8},
-                      next.n_contrib.options());
+            zt::empty({tiles + masks}, next.n_contrib.options());
     }
     kernel::launch_composite(next, image, next.warp_coverage_);
     context = std::move(next);

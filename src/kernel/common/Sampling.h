@@ -15,16 +15,23 @@ ZSPLAT_HOST_DEVICE inline uint64_t sample_seed(uint64_t seed, uint64_t index) {
     return x ^ (x >> 31);
 }
 
+// Midpoints of 52-bit bins exclude both endpoints, including log(0).
+ZSPLAT_HOST_DEVICE inline double uniform_draw(int i, uint64_t seed) {
+    const auto x = sample_seed(seed, i + 1ULL);
+    return (static_cast<double>(x >> 12) + 0.5) * 0x1p-52;
+}
+
 // Exponential races give weighted sampling without replacement. The draw
 // depends only on the checkpointed seed, iteration and source row.
 ZSPLAT_HOST_DEVICE inline double race(int i, uint64_t seed, float score) {
-    const auto x = sample_seed(seed, i + 1ULL);
-    return -log((static_cast<double>(x >> 12) + 0.5) * 0x1p-52) / score;
+    return -log(uniform_draw(i, seed)) / score;
 }
 ZSPLAT_HOST_DEVICE inline double normal_draw(int i, int axis, uint64_t seed) {
-    uint64_t key = seed + uint64_t(2 * axis + 1) * 0xd1342543de82ef95ULL;
+    // Box-Muller uses the second uniform directly for the angle.
+    constexpr uint64_t stride = 0xd1342543de82ef95ULL;
+    const auto key = seed + uint64_t(2 * axis + 1) * stride;
     return sqrt(2 * race(i, key, 1)) *
-           cos(2 * kPi * exp(-race(i, key + 0xd1342543de82ef95ULL, 1)));
+           cos(2 * kPi * uniform_draw(i, key + stride));
 }
 ZSPLAT_HOST_DEVICE inline int longest(const float* s) {
     int a = s[1] > s[0] ? 1 : 0;

@@ -142,6 +142,8 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 
 [训练性能基线](docs/lf-baseline/README.md)记录了 zsplat 和 LichtFeld Studio 在相同数据上运行 MRNF 前 3000 步的吞吐率、显存和复测命令。
 
+[Room 和 Bicycle 的 30000 步速度对照](docs/mrnf-speed/README.md)比较同一版 ztensor 下的优化前后结果及 LichtFeld-Studio，包含校正与原始画质、训练速度和分阶段显存。内存池和曝光网格的单项收益见[显存对照](docs/mrnf-memory/README.md)。
+
 新建有调度的训练可加 `--seed 0 --benchmark`。例如以下命令在同一条 30000 步轨迹上采集 7000 和 30000 步结果。
 
 ```bash

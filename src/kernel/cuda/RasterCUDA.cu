@@ -730,11 +730,21 @@ __device__ float dot(float3 a, float3 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+// Use the number of instances as a cost estimate. Invert the counts
+// so the existing ascending radix sort starts with the heaviest tiles.
+__global__ void tile_costs(
+    int tiles, int instances, const int2* ranges, uint32_t* keys, int* ids) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tiles) return;
+    keys[i] = instances - (ranges[i].y - ranges[i].x);
+    ids[i] = i;
+}
+
 // Eight warp masks per 32 entries. Adding the tile index reserves one
 // extra chunk per tile for unaligned range beginnings, without a scan.
-__device__ int64_t coverage_index(int begin, int offset, int warp) {
-    return (static_cast<int64_t>(blockIdx.x) + begin / 32 + offset / 32) * 8 +
-           warp;
+__device__ int64_t coverage_index(int tile, int begin, int offset, int warp) {
+    return gridDim.x +
+           (static_cast<int64_t>(tile) + begin / 32 + offset / 32) * 8 + warp;
 }
 
 __device__ unsigned warp_union(unsigned bits) {
@@ -795,8 +805,9 @@ __global__ void composite(int width,
                           unsigned* coverage) {
     __shared__ Splat batch[kBlockSize];
     __shared__ unsigned regions[kBlockSize];
-    const int tile_x = blockIdx.x % grid_x;
-    const int tile_y = blockIdx.x / grid_x;
+    const int tile = Record ? coverage[blockIdx.x] : blockIdx.x;
+    const int tile_x = tile % grid_x;
+    const int tile_y = tile / grid_x;
     const int lane = threadIdx.y * kTileSize + threadIdx.x;
     // In recording mode use the same 8x4 pixel groups as split backward.
     const int warp = lane / 32;
@@ -806,7 +817,7 @@ __global__ void composite(int width,
                   (Record ? (warp / 2) * 4 + (lane % 32) / 8 : threadIdx.y);
     const bool inside = x < width && y < height;
     bool done = !inside;
-    const int2 range = ranges[blockIdx.x];
+    const int2 range = ranges[tile];
     float transmittance = 1.0F;
     float3 color = make_float3(0.0F, 0.0F, 0.0F);
     int last = 0;
@@ -880,7 +891,7 @@ __global__ void composite(int width,
                 bits = warp_union(bits);
                 if (lane % 32 == 0) {
                     coverage[coverage_index(
-                        range.x, start - range.x + base, warp)] = bits;
+                        tile, range.x, start - range.x + base, warp)] = bits;
                 }
             }
         }
@@ -935,12 +946,18 @@ __global__ void composite_backward(int width,
     constexpr unsigned full_warp = 0xffffffffu;
     __shared__ Splat batch[batch_size];
     __shared__ int ids[batch_size];
-    const int x = (blockIdx.x % grid_x) * kTileSize +
-                  (blockIdx.y % divisions) * Side + threadIdx.x;
-    const int y = (blockIdx.x / grid_x) * kTileSize +
-                  (blockIdx.y / divisions) * Side + threadIdx.y;
+    // Keep the same grid shape. Issue the four quadrants of each heavy
+    // tile consecutively rather than leaving three for later waves.
+    constexpr int parts = divisions * divisions;
+    const int64_t task = int64_t(blockIdx.y) * gridDim.x + blockIdx.x;
+    const int tile = Covered ? coverage[task / parts] : blockIdx.x;
+    const int part = Covered ? int(task % parts) : int(blockIdx.y);
+    const int x =
+        (tile % grid_x) * kTileSize + (part % divisions) * Side + threadIdx.x;
+    const int y =
+        (tile / grid_x) * kTileSize + (part / divisions) * Side + threadIdx.y;
     const int lane = threadIdx.y * Side + threadIdx.x;
-    const int2 range = ranges[blockIdx.x];
+    const int2 range = ranges[tile];
     int last = 0;
     float transmittance = 1.0F;
     float2 pixel_scores{};
@@ -990,9 +1007,8 @@ __global__ void composite_backward(int width,
         if constexpr (Covered) {
             // Each 8x8 subtile has two warps. Convert its quadrant and
             // local warp number to the forward tile's row-major 8x4 index.
-            const int warp =
-                (blockIdx.y / 2) * 4 + (lane / 32) * 2 + blockIdx.y % 2;
-            bits = coverage[coverage_index(range.x, start, warp)];
+            const int warp = (part / 2) * 4 + (lane / 32) * 2 + part % 2;
+            bits = coverage[coverage_index(tile, range.x, start, warp)];
         } else {
             bits = full_warp >> (warp_size - (end - start));
         }
@@ -1373,10 +1389,11 @@ __global__ void preprocess_backward(int count,
         Deferred ? geometric(2) : geometric(2) + sh_mean_grad.z;
 }
 
-// Each block owns 64 complete degree-three rows. Two warps compute
+// Each block owns 32 complete degree-three rows. One warp computes
 // direction derivatives in coefficient order. The full block streams
 // parameters and moments in storage order, including invisible rows.
-constexpr int kRows = 64;
+constexpr int kRows = 32;
+constexpr int kShThreads = 128;
 struct Replay {
     bool flush_hidden;
     uint8_t* pending;
@@ -1404,6 +1421,13 @@ Replay history(CompactSH& compact) {
 // Keep optional clamp writes out of the training kernel's control flow.
 // Image-only rendering always receives a fully flushed model.
 enum class ColorPass { Train, ImageOnly, Flush };
+// Dynamic indexing of the previous steps must not copy the entire
+// replay history to each thread's stack on devices with grid constants.
+#if defined(__grid_constant__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#define ZSPLAT_GRID_CONSTANT __grid_constant__
+#else
+#define ZSPLAT_GRID_CONSTANT
+#endif
 template<ColorPass Pass>
 __global__ void color_kernel(int count,
                              CameraArgs cam,
@@ -1413,7 +1437,7 @@ __global__ void color_kernel(int count,
                              float* rgb,
                              bool* clamped,
                              CompactBuffers buffers,
-                             Replay replay) {
+                             const ZSPLAT_GRID_CONSTANT Replay replay) {
     constexpr bool flush = Pass == ColorPass::Flush;
     constexpr bool image_only = Pass == ColorPass::ImageOnly;
     __shared__ float values[kRows * 45];
@@ -1460,6 +1484,8 @@ __global__ void color_kernel(int count,
         }
     }
 }
+
+#undef ZSPLAT_GRID_CONSTANT
 
 template<bool Compact>
 __global__ void fused_sh(int count,
@@ -1928,6 +1954,45 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
     }
 }
 
+// Only the tile permutation survives the sort. The not-yet-written
+// warp masks provide at least eight words per tile for keys, ids and CUB.
+static void schedule_tiles(const RenderContext& context,
+                           zt::Tensor& coverage,
+                           int tiles) {
+    const auto stream = zt::cuda::GetStream();
+    const int instances = static_cast<int>(context.point_list.numel());
+    int* order = coverage.data_ptr<int>();
+    if (tiles == 1) {
+        ZT_CUDA_CHECK(cudaMemsetAsync(order, 0, sizeof(int), stream));
+        return;
+    }
+    int* ids = order + tiles;
+    auto* keys = reinterpret_cast<uint32_t*>(ids + tiles);
+    auto* sorted = keys + tiles;
+    tile_costs<<<blocks_for(tiles), kBlockSize, 0, stream>>>(
+        tiles,
+        instances,
+        static_cast<const int2*>(context.tile_ranges.data_ptr()),
+        keys,
+        ids);
+    ZT_CUDA_GET_LAST_ERROR("zsplat tile_costs kernel launch");
+    int bits = 0;
+    for (int n = instances; n; n >>= 1) ++bits;
+    // Align the temporary storage to 256 bytes as for the instance sort.
+    const auto offset = (4LL * tiles + 63) & ~63LL;
+    const auto words = coverage.numel() - offset;
+    stable_radix_sort(coverage.options(),
+                      keys,
+                      sorted,
+                      ids,
+                      order,
+                      tiles,
+                      bits,
+                      stream,
+                      words > 0 ? order + offset : nullptr,
+                      words > 0 ? words * sizeof(int) : 0);
+}
+
 void launch_composite(RenderContext& context,
                       zt::Tensor& image,
                       zt::Tensor& coverage) {
@@ -1936,6 +2001,7 @@ void launch_composite(RenderContext& context,
     const dim3 block(kTileSize, kTileSize);
     const auto tiles =
         static_cast<unsigned>(context.tile_grid_x * context.tile_grid_y);
+    if (coverage.defined()) schedule_tiles(context, coverage, tiles);
     auto kernel = coverage.defined() ? composite<true> : composite<false>;
     kernel<<<tiles, block, 0, zt::cuda::GetStream()>>>(
         static_cast<int>(context.camera.width),
@@ -2080,7 +2146,7 @@ void flush_sh(CompactSH& compact) {
     if (!count || !compact.pending.defined()) return;
     const zt::CUDAScopedDevice guard(compact.parameter.device());
     color_kernel<ColorPass::Flush>
-        <<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+        <<<1 + (count - 1) / kRows, kShThreads, 0, zt::cuda::GetStream()>>>(
             count,
             CameraArgs{},
             nullptr,
@@ -2107,7 +2173,7 @@ void compact_color(CompactSH& compact,
         context.clamped.defined() ? context.clamped.data_ptr<bool>() : nullptr;
     auto kernel = clamped ? color_kernel<ColorPass::Train>
                           : color_kernel<ColorPass::ImageOnly>;
-    kernel<<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+    kernel<<<1 + (count - 1) / kRows, kShThreads, 0, zt::cuda::GetStream()>>>(
         count,
         camera_args(context),
         cloud.means().data_ptr<float>(),
@@ -2138,7 +2204,7 @@ void backward_sh_adam(const RenderContext& context,
     const int count = static_cast<int>(context.size);
     const bool compact = sh.scalar_type() == zt::kHalf;
     auto kernel = compact ? fused_sh<true> : fused_sh<false>;
-    kernel<<<1 + (count - 1) / kRows, kBlockSize, 0, zt::cuda::GetStream()>>>(
+    kernel<<<1 + (count - 1) / kRows, kShThreads, 0, zt::cuda::GetStream()>>>(
         count,
         camera_args(context),
         means.data_ptr<float>(),

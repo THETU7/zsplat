@@ -1041,6 +1041,26 @@ TEST(RasterRender, TrainingMatchesPackedOrderAcrossSubtileEdges) {
     check_training_replay(cloud, camera, options, reference, image);
 }
 
+TEST(RasterBackward, ReplaysLongListsAtTheEndOfALargeTileGrid) {
+    // 33 x 33 tiles, most empty. The longest list is in the partial
+    // bottom-right tile, far from its position in the work queue.
+    const zsplat::PinholeCamera camera({519, 517, 256, 256, 259.5F, 258.5F},
+                                       {});
+    CloudSpec spec{};
+    append_splat(spec, {0, 0, 2}, .01F, {1, 0, 0});
+    for (int i = 0; i < 39; ++i)
+        append_splat(spec, {2, 2, 2}, .006F, {0, 1, 0});
+    const auto cloud = make_cloud(spec, std::vector<float>(40, -2.F));
+    zsplat::RenderOptions options;
+    zsplat::RenderContext reference;
+    zt::Tensor image;
+    zsplat::render(cloud, camera, options, reference, image);
+    const auto ranges = reference.tile_ranges.cpu();
+    const auto* end = ranges.data_ptr<int>() + ranges.numel();
+    ASSERT_EQ(end[-1] - end[-2], 39);
+    check_training_replay(cloud, camera, options, reference, image);
+}
+
 TEST(RasterBackward, MrnfWarpStatisticsMatchFullReplay) {
     // Partial tiles, multiple coverage words, early termination, one
     // below-threshold row and one culled row.

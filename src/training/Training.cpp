@@ -438,6 +438,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                            options_,
                            grads,
                            result);
+    if (appearance) appearance->finish_stats(result);
     result.loss = result.photometric;
     for (auto field : loss_fields) result.loss += result.losses.*field.value;
     ZT_CHECK(std::isfinite(result.loss), "training loss is not finite");

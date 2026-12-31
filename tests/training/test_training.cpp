@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #include "kernel/Appearance.h"
@@ -1198,6 +1199,12 @@ TEST_F(TrainingTest, CorrectionGridEvictionMatchesResidentAndResumedState) {
     };
     for (int i = 0; i < 6; ++i)
         for (int id : {1, 2, 3, 2, 2, 4, 1}) compare(resident, cached, id);
+    // A failed readback validation must not commit the pending eviction,
+    // the frame update, or the Gaussian step. Retry against the control.
+    const auto invalid = target * std::numeric_limits<float>::quiet_NaN();
+    EXPECT_ANY_THROW(cached.step(camera, invalid, 3, 1));
+    EXPECT_EQ(cached.iteration(), resident.iteration());
+    compare(resident, cached, 3);
     auto snapshot = cached;
     cached.save_checkpoint(path_.string());
     setting.set("all");

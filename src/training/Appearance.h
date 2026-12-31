@@ -20,7 +20,8 @@ struct Trainer::AppearancePass {
     // Dense PPISP updates include inactive frames. params holds views of
     // only the active rows for the pixel kernels.
     kernel::AppearanceBuffers tables;
-    zt::Tensor input, target;
+    // Keep the readback source alive until staging drains on errors.
+    zt::Tensor input, target, stats;
     std::shared_ptr<GridStaging> staging;
     zt::Tensor evicted;
     void stage_grid(Trainer&);
@@ -34,6 +35,7 @@ struct Trainer::AppearancePass {
                   zt::Tensor&,
                   const zt::Tensor&,
                   TrainingStep&);
+    void finish_stats(TrainingStep&);
     void commit(Trainer&);
 };
 }  // namespace zsplat

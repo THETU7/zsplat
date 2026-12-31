@@ -156,19 +156,38 @@ zt::Tensor TrainingEvaluation::nearest_response(const Trainer& trainer,
 struct Trainer::GridStaging {
     static constexpr size_t bytes = 3 * grid_size * sizeof(float);
     char* data = nullptr;
+    float* values = nullptr;
+    cudaEvent_t ready = nullptr;
     cudaStream_t stream = nullptr;
     bool pending = false;
 
-    GridStaging() {
-        const auto status = cudaMallocHost(&data, 2 * bytes);
-        if (status == cudaErrorMemoryAllocation)
+    explicit GridStaging(bool cache_grids) {
+        const size_t offset = cache_grids ? 2 * bytes : 0;
+        const auto status = cudaMallocHost(&data, offset + 3 * sizeof(float));
+        if (status == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();  // Fall back to synchronous copies.
-        else
-            ZT_CUDA_CHECK(status);
+            return;
+        }
+        ZT_CUDA_CHECK(status);
+        values = reinterpret_cast<float*>(data + offset);
+    }
+    void read_stats(const zt::Tensor& stats) {
+        if (!ready)
+            ZT_CUDA_CHECK(
+                cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+        stream = zt::cuda::GetStream();
+        pending = true;
+        ZT_CUDA_CHECK(cudaMemcpyAsync(values,
+                                      stats.data_ptr<float>(),
+                                      3 * sizeof(float),
+                                      cudaMemcpyDeviceToHost,
+                                      stream));
+        ZT_CUDA_CHECK(cudaEventRecord(ready, stream));
     }
     ~GridStaging() {
         // Only an exception before the loss readback can leave work queued.
         if (pending) ZT_CUDA_CHECK_SOFT(cudaStreamSynchronize(stream));
+        if (ready) ZT_CUDA_CHECK_SOFT(cudaEventDestroy(ready));
         if (data) ZT_CUDA_CHECK_SOFT(cudaFreeHost(data));
     }
 };
@@ -189,9 +208,6 @@ void Trainer::AppearancePass::stage_grid(Trainer& trainer) {
         recent[1] >= 0 && recent[0] != image_id && recent[1] != image_id;
     if (!upload && !evict) return;
 #ifdef BUILD_CUDA_MODULE
-    staging = std::move(trainer.grid_staging_);
-    if (!staging || staging.use_count() != 1)
-        staging = std::make_shared<GridStaging>();
     auto* data = staging->data;
     if (data) {
         const auto stream = zt::cuda::GetStream();
@@ -251,6 +267,11 @@ Trainer::AppearancePass::AppearancePass(Trainer& trainer,
             params[slot] = zt::zeros({3, size}, input.options());
     };
     if (correction) {
+#ifdef BUILD_CUDA_MODULE
+        staging = std::move(trainer.grid_staging_);
+        if (!staging || staging.use_count() != 1)
+            staging = std::make_shared<GridStaging>(trainer.cache_grids_);
+#endif
         auto select =
             [&](const CorrectionTable& table, int64_t key, int slot, int size) {
                 auto it = table.indices.find(key);
@@ -300,7 +321,6 @@ void Trainer::AppearancePass::backward(const TrainingOptions& options,
     gradient = gradient.contiguous();
     kernel::appearance_cuda(
         input, target, params, combined, gradient, adjoint, correction);
-    zt::Tensor stats;
     if (correction) {
         auto t = result.iteration;
         kernel::CorrectionStep step{
@@ -329,16 +349,11 @@ void Trainer::AppearancePass::backward(const TrainingOptions& options,
         }
         for (size_t i = 0; i < tables.size(); ++i)
             if (tables[i].defined()) next[i] = zt::empty_like(tables[i]);
-        stats = kernel::correction_adam_cuda(tables, next, step, adjoint, loss)
-                    .cpu();
-        // The same-stream scalar readback also completes both grid copies.
-        if (staging && staging->pending) {
-            staging->pending = false;
-            if (evicted.defined())
-                std::memcpy(evicted.data_ptr<float>(),
-                            staging->data + GridStaging::bytes,
-                            GridStaging::bytes);
-        }
+        stats = kernel::correction_adam_cuda(tables, next, step, adjoint, loss);
+        if (staging->values)
+            staging->read_stats(stats);
+        else
+            stats = stats.cpu();
     } else {
         const float lr = schedule(result.iteration, options.total_steps, 500);
         std::array<kernel::common::AdamStep, 3> steps{};
@@ -358,11 +373,6 @@ void Trainer::AppearancePass::backward(const TrainingOptions& options,
                     params, next, steps, combined, adjoint, loss)
                     .cpu();
     }
-    const auto* values = stats.data_ptr<float>();
-    result.photometric = values[0];
-    result.losses.exposure = values[1];
-    result.exposure_gain = values[2];
-    ZT_CHECK(std::isfinite(result.losses.exposure), "invalid PPISP gradient");
     input = {};
     target = {};
     params = {};
@@ -371,11 +381,33 @@ void Trainer::AppearancePass::backward(const TrainingOptions& options,
     ZT_CHECK(false, "appearance training requires CUDA");
 #endif
 }
+void Trainer::AppearancePass::finish_stats(TrainingStep& result) {
+    const float* values = nullptr;
+#ifdef BUILD_CUDA_MODULE
+    if (staging && staging->pending) {
+        // The event covers both grid copies and the statistics, but not
+        // the raster backward work queued after it on the same stream.
+        ZT_CUDA_CHECK(cudaEventSynchronize(staging->ready));
+        staging->pending = false;
+        if (evicted.defined())
+            std::memcpy(evicted.data_ptr<float>(),
+                        staging->data + GridStaging::bytes,
+                        GridStaging::bytes);
+        values = staging->values;
+    }
+#endif
+    if (!values) values = stats.data_ptr<float>();
+    result.photometric = values[0];
+    result.losses.exposure = values[1];
+    result.exposure_gain = values[2];
+    ZT_CHECK(std::isfinite(result.losses.exposure), "invalid PPISP gradient");
+    stats = {};
+}
 void Trainer::AppearancePass::commit(Trainer& trainer) {
     if (correction) {
+        trainer.grid_staging_ = std::move(staging);
         if (trainer.cache_grids_ && next[2].defined()) {
             auto& recent = trainer.resident_grids_;
-            if (staging) trainer.grid_staging_ = std::move(staging);
             if (recent[0] != image_id) {
                 if (evicted.defined())
                     trainer.grids_.at(recent[1]).packed = std::move(evicted);

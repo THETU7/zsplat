@@ -173,6 +173,10 @@ __device__ Channels<N> filter(Tile tile,
     __syncthreads();
     for (int i = t; i < kSide * kSpan; i += kThreads) {
         int x = i % kSide, y = i / kSide;
+        // A warp filters two 16-pixel rows. Spacing the first 16 rows
+        // eight apart shifts their starts by 8 * 26 = 16 (mod 32) words
+        // per channel and reduces shared-memory bank conflicts.
+        if (y < 16) y = (y % 2) * 8 + y / 2;
         horizontal[y][x] =
             convolve<N>(window, [=](int j) { return input[y][x + j]; });
     }
