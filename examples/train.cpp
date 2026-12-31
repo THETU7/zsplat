@@ -68,6 +68,14 @@ void train_synthetic(uint64_t steps) {
               << " -> " << last << '\n';
 }
 
+void print_scores(const zsplat::EvaluationSummary& scores) {
+    if (scores.corrected) std::cout << "corrected ";
+    std::cout << "PSNR " << scores.psnr << " dB, SSIM " << scores.ssim;
+    if (scores.corrected)
+        std::cout << ", raw PSNR " << scores.raw_psnr << " dB, raw SSIM "
+                  << scores.raw_ssim;
+}
+
 void train_scene(const zsplat::ColmapTrainingConfig& config) {
     const auto& output_dir = config.output;
     const auto steps = config.steps;
@@ -154,12 +162,23 @@ void train_scene(const zsplat::ColmapTrainingConfig& config) {
                   << (o.total_steps ? o.log_scales_lr_end : o.log_scales_lr)
                   << '\n';
     };
+    std::optional<zsplat::EvaluationSummary> benchmark;
+    if (config.benchmark)
+        hooks.evaluated = [&](const zsplat::EvaluationSummary& scores) {
+            benchmark = scores;
+        };
     const auto result = zsplat::train_colmap(config, hooks, true);
     const auto& holdout = result.holdout.value();
     zsplat_example::write_ppm(holdout.rgb,
                               (output_dir / "holdout.ppm").string());
-    std::cout << "held-out image " << holdout.image_id << ", PSNR "
-              << holdout.psnr << " dB, edge MSE " << holdout.edge_mse << "\n";
+    std::cout << "held-out image " << holdout.image_id << ", ";
+    print_scores(holdout.scores);
+    std::cout << ", raw edge MSE " << holdout.edge_mse << '\n';
+    if (benchmark) {
+        std::cout << "benchmark mean (" << benchmark->views << " views), ";
+        print_scores(*benchmark);
+        std::cout << '\n';
+    }
     std::cout << "Training throughput: " << result.steps_per_second
               << " steps/s\n";
 }

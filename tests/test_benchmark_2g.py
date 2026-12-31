@@ -8,7 +8,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from benchmark_2g import matrix, select_trials
-from report_2g import curve, measured, pairs, peak, refine
+from report_2g import curve, measured, pairs, peak, refine, summarize
 from score_2g import prediction, split_views
 
 
@@ -64,6 +64,10 @@ class BenchmarkTest(unittest.TestCase):
         (self.root / "views.csv").write_text("step,id,psnr,ssim,edge_mse\n1000,2,30,.9,.1\n")
         with self.assertRaises(ValueError):
             curve(self.root, {"2", "10"})
+        (self.root / "views.csv").write_text(
+            "step,id,psnr,ssim,edge_mse,raw_psnr\n1000,2,30,.9,.1,28\n")
+        with self.assertRaisesRegex(ValueError, "incomplete raw metrics"):
+            curve(self.root, {"2"})
 
     def test_metrics(self):
         (self.root / "pid").write_text("11")
@@ -81,6 +85,35 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(measured(self.root, 7000, {"1"})[0]["edge_mse"], .01)
         with self.assertRaises(ValueError):
             measured(self.root, 7000, {"1", "2"})
+
+    def test_corrected_curve_and_raw_export_scores(self):
+        (self.root / "room.tsv").write_text("set\tid\tname\ntest\t1\ta.jpg\ntrain\t2\tb.jpg\n")
+        run = self.root / "trial"
+        run.mkdir()
+        steps = range(1000, 30001, 1000)
+        (run / "seconds").write_text("31")
+        (run / "refine.csv").write_text("step,limit\n")
+        (run / "curve.csv").write_text("step,seconds,active,capacity,fps\n" + "".join(
+            f"{i},{i / 1000},42,42,30\n" for i in steps))
+        (run / "views.csv").write_text(
+            "step,id,psnr,ssim,edge_mse,camera_psnr,camera_ssim,nearest_psnr,nearest_ssim,"
+            "raw_psnr,raw_ssim\n" + "".join(
+                f"{i},1,27,.9,.1,24,.8,27,.9,23,.7\n" for i in steps))
+        for step in (7000, 30000):
+            out = run / f"score-{step}"
+            (out / "metrics").mkdir(parents=True)
+            (out / "edges.json").write_text('{"1.png": 0.1}')
+            data = {"images": {"1.png": dict(psnr=23.1, ssim=.71, lpips=.2)}}
+            (out / "metrics/compare.json").write_text(json.dumps(data))
+        results, views, history = summarize(self.root, "trial", ("z", "room", "mrnf", 0, 0))
+        first = history[0]
+        self.assertEqual((first["psnr"], first["ssim"], first["edge_mse"]), (27, .9, .1))
+        self.assertEqual((first["raw_psnr"], first["raw_ssim"]), (23, .7))
+        self.assertEqual((first["camera_psnr"], first["nearest_ssim"]), (24, .9))
+        self.assertEqual(results[0]["time_25db"], 1)
+        for row in results + views:
+            self.assertEqual((row["score_source"], row["psnr"], row["ssim"]),
+                             ("raw_rgb", 23.1, .71))
 
     def test_pairs_require_same_cap_and_seed(self):
         def record(backend, seed, cap, psnr):

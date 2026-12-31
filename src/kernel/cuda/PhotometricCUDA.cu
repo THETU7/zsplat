@@ -19,6 +19,10 @@ struct Window {
     float weights[2 * kBlurRadius + 1];
 };
 
+struct EvalWindow {
+    float weights[kBlurRadius + 1];
+};
+
 struct Tile {
     int width, height, left, top, channel;
 
@@ -126,11 +130,36 @@ struct Channels {
     }
 };
 
+template<int N, class Tap>
+__device__ Channels<N> convolve(Window window, Tap tap) {
+    Channels<N> sum{};
+#pragma unroll
+    for (int j = 0; j <= 2 * kBlurRadius; ++j)
+        sum.accumulate(tap(j), window.weights[j]);
+    return sum;
+}
+
+// Evaluate symmetric pairs first and the center last, as in LichtFeld.
+template<int N, class Tap>
+__device__ Channels<N> convolve(EvalWindow window, Tap tap) {
+    Channels<N> sum{};
+#pragma unroll
+    for (int d = 1; d <= kBlurRadius; ++d) {
+        auto pair = tap(kBlurRadius - d);
+        const auto other = tap(kBlurRadius + d);
+#pragma unroll
+        for (int c = 0; c < N; ++c) pair.v[c] += other.v[c];
+        sum.accumulate(pair, window.weights[d]);
+    }
+    sum.accumulate(tap(kBlurRadius), window.weights[0]);
+    return sum;
+}
+
 // Each block handles one RGB plane. The two passes follow the tensor
 // implementation's x-then-y order, including the order of the 11 taps.
-template<int N, class Load>
+template<int N, class Weights, class Load>
 __device__ Channels<N> filter(Tile tile,
-                              Window window,
+                              Weights window,
                               Load load,
                               Channels<N> padding = {}) {
     __shared__ Channels<N> input[kSpan][kSpan];
@@ -144,19 +173,12 @@ __device__ Channels<N> filter(Tile tile,
     __syncthreads();
     for (int i = t; i < kSide * kSpan; i += kThreads) {
         int x = i % kSide, y = i / kSide;
-        Channels<N> sum{};
-#pragma unroll
-        for (int j = 0; j <= 2 * kBlurRadius; ++j)
-            sum.accumulate(input[y][x + j], window.weights[j]);
-        horizontal[y][x] = sum;
+        horizontal[y][x] =
+            convolve<N>(window, [=](int j) { return input[y][x + j]; });
     }
     __syncthreads();
-    Channels<N> result{};
-#pragma unroll
-    for (int j = 0; j <= 2 * kBlurRadius; ++j)
-        result.accumulate(horizontal[t / kSide + j][t % kSide],
-                          window.weights[j]);
-    return result;
+    return convolve<N>(
+        window, [=](int j) { return horizontal[t / kSide + j][t % kSide]; });
 }
 
 // Reduce L1 and SSIM separately so we combine their means only once.
@@ -182,6 +204,34 @@ __device__ float2 block_sum(float2 value) {
         value.y += __shfl_down_sync(0xffffffffu, value.y, stride);
     }
     return value;
+}
+
+__global__ void evaluation_ssim(Image image,
+                                EvalWindow window,
+                                const float* pred,
+                                const float* target,
+                                int dx,
+                                int dy,
+                                float* partial) {
+    const auto tile = image.tile();
+    const auto m = filter<5>(tile, window, [=](int i) {
+        const float x = pred[i], y = target[i];
+        return Channels<5>{{x, y, x * x, y * y, x * y}};
+    });
+    const int col = tile.left + threadIdx.x % kSide;
+    const int row = tile.top + threadIdx.x / kSide;
+    float ssim = 0.F;
+    if (col >= dx && col < image.width - dx && row >= dy &&
+        row < image.height - dy) {
+        const float x = m.v[0], y = m.v[1];
+        const float vx = m.v[2] - x * x, vy = m.v[3] - y * y;
+        const float xy = m.v[4] - x * y;
+        const float num = (2.F * x * y + .0001F) * (2.F * xy + .0009F);
+        const float den = (x * x + y * y + .0001F) * (vx + vy + .0009F);
+        ssim = num / den;
+    }
+    const float sum = block_sum(make_float2(ssim, 0.F)).x;
+    if (!threadIdx.x) partial[blockIdx.x] = sum;
 }
 
 template<class Layout>
@@ -547,6 +597,30 @@ std::array<float, 2> evaluation_mse(const zt::Tensor& image,
     const auto* sums = result.data_ptr<float>();
     return {sums[0] / float(image.numel()),
             sums[1] / (3.F * std::max(1.F, sums[2]))};
+}
+
+zt::Tensor valid_dssim(const zt::Tensor& prediction,
+                       const zt::Tensor& target,
+                       const float* weights,
+                       int dx,
+                       int dy) {
+    const zt::CUDAScopedDevice guard(prediction.device());
+    const int w = int(prediction.size(2)), h = int(prediction.size(1));
+    const Image image{w, h, tiles(w)};
+    EvalWindow window;
+    std::copy_n(weights, kBlurRadius + 1, window.weights);
+    auto partial = zt::empty({image.blocks()}, prediction.options());
+    evaluation_ssim<<<image.blocks(), kThreads, 0, zt::cuda::GetStream()>>>(
+        image,
+        window,
+        prediction.data_ptr<float>(),
+        target.data_ptr<float>(),
+        dx,
+        dy,
+        partial.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("holdout SSIM");
+    const int count = 3 * (w - 2 * dx) * (h - 2 * dy);
+    return .5F * (1.F - partial.sum() / static_cast<float>(count));
 }
 
 zt::Tensor photometric(const zt::Tensor& prediction,

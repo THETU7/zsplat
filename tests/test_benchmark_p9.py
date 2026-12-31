@@ -132,7 +132,12 @@ class BenchmarkP9Test(unittest.TestCase):
             Image.new("RGB", (6, 4)).save(run / "holdout.ppm")
             (run / "100").mkdir()
             (run / "100/2.rgb").write_bytes(b"6 4\n" + bytes(6 * 4 * 12))
+        (runs[1] / "views.csv").write_text(
+            "step,id,psnr,ssim,edge_mse,raw_psnr,raw_ssim\n100,2,32,.95,.1,29,.8\n")
         self.assertFalse(report(self.root, runs))
+        curves = rows(self.root / "curves.csv")
+        self.assertEqual([(r["psnr"], r["raw_psnr"]) for r in curves],
+                         [("30.0", "30.0"), ("32.0", "29.0")])
         self.assertEqual([r["mode"] for r in rows(self.root / "results.csv")],
                          ["regular", "compressed"])
         path = runs[1] / "train.log"

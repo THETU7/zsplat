@@ -168,6 +168,10 @@ void TrainingSession::train(const ColmapTrainingConfig& config,
                 (!published || step.iteration - *published >= publish_every))
                 publish(trainer);
         };
+        hooks.evaluated = [&](const EvaluationSummary& summary) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            progress_.evaluation = summary;
+        };
         hooks.finished = [&](const Trainer& trainer) {
             set_phase(TrainingPhase::PublishingFinal);
             // Intermediate updates can be skipped. Keep trying the final

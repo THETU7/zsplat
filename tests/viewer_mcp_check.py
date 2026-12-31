@@ -2,8 +2,10 @@
 
 import argparse
 import base64
+import csv
 import http.client
 import json
+import math
 from pathlib import Path
 import struct
 import tempfile
@@ -79,6 +81,40 @@ def wait_for_task(client, task_id, phase):
     raise AssertionError(f"Timed out waiting for {phase}: {task}")
 
 
+def check_evaluation(client, state, corrected):
+    evaluation = state["evaluation"]
+    assert evaluation == client.call("viewer.get_state")["training"]["evaluation"]
+    assert evaluation["iteration"] == state["training_iteration"]
+    assert evaluation["views"] == state["held_out"] > 0
+    assert evaluation["corrected"] is corrected
+    for metric in ("psnr", "ssim"):
+        raw = evaluation["raw_" + metric]
+        assert math.isfinite(evaluation[metric]) and math.isfinite(raw)
+        if not corrected:
+            assert evaluation[metric] == raw
+    if state["benchmark"]:
+        with Path(state["artifacts"]["views"]).open(newline="") as stream:
+            rows = [
+                r for r in csv.DictReader(stream)
+                if int(r["step"]) == evaluation["iteration"]
+            ]
+        assert len(rows) == evaluation["views"]
+        metrics = ["psnr", "ssim"]
+        if corrected:
+            metrics.extend(["raw_psnr", "raw_ssim"])
+            assert all(r[key] == r["nearest_" + key] for r in rows
+                       for key in ("psnr", "ssim"))
+            assert any(r["psnr"] != r["raw_psnr"] for r in rows)
+            with Path(state["artifacts"]["curve"]).open(newline="") as stream:
+                summary = list(csv.DictReader(stream))[-1]
+            assert int(summary["step"]) == evaluation["iteration"]
+        for metric in metrics:
+            mean = sum(float(r[metric]) for r in rows) / len(rows)
+            assert math.isclose(evaluation[metric], mean, rel_tol=1e-5, abs_tol=1e-6)
+            if corrected:
+                assert math.isclose(float(summary[metric]), mean, rel_tol=1e-7)
+
+
 def check_training(client, scene, images, output):
     output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="viewer-mcp-", dir=output))
@@ -140,6 +176,7 @@ def check_training(client, scene, images, output):
                   density_policy="topk", abs_gradient=True, max_gaussians=650000,
                   sh_interval=0, densify_interval=0, dssim_weight=0.3, means_lr=0.00012)
     complete = wait_for_task(client, first, "complete")
+    assert complete["evaluation"] is None
     history = client.call("training.get_loss_history")
     assert complete["steps_per_second"] > 0 and complete["eta_seconds"] is None
     assert complete["max_gaussians"] == 650000
@@ -226,6 +263,7 @@ def check_training(client, scene, images, output):
     assert state["preset"] == state["density_policy"] == "mrnf"
     assert state["compact_sh"] and state["sparse_sh"] and not state["compact_adam"]
     assert state["benchmark"] and state["seed"] == 17
+    check_evaluation(client, state, corrected=False)
     for key in ("split", "views", "curve", "refine"):
         assert Path(state["artifacts"][key]).stat().st_size > 0
     split = Path(state["artifacts"]["split"]).read_text().splitlines()[1:]
@@ -260,6 +298,8 @@ def check_training(client, scene, images, output):
         saved = wait_for_task(client, learned, "complete")
         assert saved["exposure_mode"] == mode
         assert saved["loss_weights"]["exposure"] == 0
+        if mode == "exposure_correction":
+            check_evaluation(client, saved, corrected=True)
         checkpoint = saved["artifacts"]["training_checkpoint"]
         client.call("training.start", **args, checkpoint_path=checkpoint,
                     output_path=str(output / "invalid"), exposure_mode="off",
@@ -268,11 +308,20 @@ def check_training(client, scene, images, output):
         result = wait_for_task(client, resumed, "complete")
         assert result["training_iteration"] == 5 and result["exposure_mode"] == mode
         assert result["grid_active"] == (mode == "exposure_correction")
+        if mode == "exposure_correction":
+            check_evaluation(client, result, corrected=True)
         panel = client.call("viewer.get_state")["training_panel"]["parameters"]
         assert panel["exposure_mode"] == mode
         assert panel["grid_start"] == result["grid_start"] == kwargs.get("grid_start", 1000)
+    benchmark = start("corrected", 4, preset="vanilla", total_steps=4, benchmark=True,
+                      exposure_mode="exposure_correction", grid_start=2)
+    evaluated = wait_for_task(client, benchmark, "complete")
+    check_evaluation(client, evaluated, corrected=True)
     disabled = start("disabled", 1, stop_the_pop_binning=False)
-    assert not wait_for_task(client, disabled, "complete")["stop_the_pop_binning"]
+    state = wait_for_task(client, disabled, "complete")
+    assert not state["stop_the_pop_binning"] and state["evaluation"] is None
+    previous = client.call("training.get_status", task_id=benchmark)
+    assert previous["evaluation"] == evaluated["evaluation"]
 
     cancelled = start("cancel", 100000)
     blocked = client.call("scene.open_ply", path=str(output / "unused.ply"),

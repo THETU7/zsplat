@@ -78,6 +78,7 @@ private:
     QLabel* loss_;
     QLabel* gaussians_;
     QLabel* density_;
+    QLabel* evaluation_;
     QPushButton* artifacts_;
     QMap<QString, QPushButton*> sections_;
     QList<QWidget*> forms_;

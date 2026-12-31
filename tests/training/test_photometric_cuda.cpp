@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <random>
 
 #include "kernel/Photometric.h"
@@ -78,6 +80,49 @@ TEST_F(TrainingTest, HoldoutMseMatchesTargetOnlyEdgeMask) {
               0.F);
     EXPECT_ANY_THROW(zsplat::kernel::evaluation_mse(flat, flat[0]));
     EXPECT_ANY_THROW(zsplat::kernel::evaluation_mse(flat, flat.cpu()));
+}
+
+TEST_F(TrainingTest, HoldoutDssimUsesCompleteWindowsPerAxis) {
+    using zsplat::kernel::evaluation_dssim;
+    const zt::Device cuda(zt::kCUDA);
+    // For a unit impulse against black, E[X] and E[X^2] both equal the
+    // Gaussian weight of that pixel. The other two channels match exactly.
+    const auto tap = [](int d) {
+        return std::abs(d) > 5 ? 0. : std::exp(-d * d / 4.5);
+    };
+    double norm = 0.;
+    for (int i = -5; i <= 5; ++i) norm += tap(i);
+    for (int h : {1, 10, 11, 33}) {
+        for (int w : {1, 10, 11, 38}) {
+            SCOPED_TRACE(::testing::Message() << w << "x" << h);
+            const int px = std::min(4, w - 1), py = std::min(3, h - 1);
+            auto image = zt::zeros({3, h, w + 1});
+            image[1][py][px].fill_(1.F);
+            auto x = image.slice(2, 0, w);
+            auto y = zt::zeros_like(x);
+            auto gpu = image.to(cuda).slice(2, 0, w);
+            auto target = y.to(cuda);
+            const int dx = w > 10 ? 5 : 0, dy = h > 10 ? 5 : 0;
+            double error = 0.;
+            for (int row = dy; row < h - dy; ++row) {
+                for (int col = dx; col < w - dx; ++col) {
+                    const double m =
+                        tap(row - py) * tap(col - px) / (norm * norm);
+                    const double den = (m * m + .0001) * (m - m * m + .0009);
+                    error += 1. - .0001 * .0009 / den;
+                }
+            }
+            const double expected =
+                .5 * error / (3 * (w - 2 * dx) * (h - 2 * dy));
+            EXPECT_NEAR(
+                evaluation_dssim(x, y, true).item<float>(), expected, 2e-6);
+            EXPECT_NEAR(evaluation_dssim(gpu, target, true).item<float>(),
+                        expected,
+                        2e-6);
+            EXPECT_NEAR(
+                evaluation_dssim(gpu, gpu, true).item<float>(), 0.F, 2e-6);
+        }
+    }
 }
 
 TEST_F(TrainingTest, FusedPhotometricMatchesTensorPath) {

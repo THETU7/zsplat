@@ -21,9 +21,14 @@ struct TrainingEvaluation {
                                        int64_t right_id,
                                        float fraction,
                                        const zt::Tensor& image);
-    static bool uses_correction(const Trainer& t) { return t.correction(); }
+    // The mode also covers V17 checkpoints, which use the older ISP
+    // transform and store parameters by ID instead of in dense tables.
+    static bool uses_correction(const Trainer& t) {
+        return t.options().exposure_mode == ExposureMode::Correction;
+    }
     static bool has_frame(const Trainer& t, int64_t id) {
-        return t.frame_table_.indices.count(id) != 0;
+        return t.correction() ? t.frame_table_.indices.count(id) != 0
+                              : t.frames_.count(id) != 0;
     }
     static GaussianCloud host_cloud(const Trainer&);
     static int64_t size(const Trainer& t) {

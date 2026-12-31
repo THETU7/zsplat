@@ -254,7 +254,7 @@ MRNF 预设自动开启紧凑和稀疏 SH，其他预设使用 FP32。手动选�
 
 ## 训练预设与调度
 
-**Training seed** 和 **Benchmark** 分别对应 `training.start` 的 `seed`（0 至 2147483647）和 `benchmark`（默认 false）。多视角评测要求新建非 legacy 预设。用任务 ID 调用 `training.get_status` 查看 `seed`、`benchmark`、`held_out` 和训练进度，可用 `training.stop` 取消。完成后 `artifacts` 另含 `split`、`views`、`curve`、`refine` 四个路径。[评测断点](2g/README.md) 用 V14 前缀保存按文件名排序的图像 ID。续训自动恢复划分和种子，拒绝 ID 序列变化。续训不重启评测和行追踪，正式比较使用连续完整训练。
+**Training seed** 和 **Benchmark** 分别对应 `training.start` 的 `seed`（0 至 2147483647）和 `benchmark`（默认 false）。多视角评测要求新建非 legacy 预设。用任务 ID 调用 `training.get_status` 查看 `seed`、`benchmark`、`held_out` 和训练进度，可用 `training.stop` 取消。完成后 `artifacts` 另含 `split`、`views`、`curve`、`refine` 四个路径。[评测断点](2g/README.md) 用 V14 前缀保存按文件名排序的图像 ID。续训自动恢复划分和种子，拒绝 ID 序列变化。续训不重启多视角评测和行追踪，正式比较使用连续完整训练。
 
 训练面板的 **Preset** 对应 `training.start` 的 `preset`，可选
 `legacy`（默认）、`vanilla`、`mrnf`、`mcmc`、`igs+`。后四项支持 **Plan steps**
@@ -315,7 +315,17 @@ Agent 在 `training.set_parameters` 或 `training.start` 中使用 `exposure_mod
 `training.get_status` 返回 `exposure_mode`、`grid_start` 和 `grid_active`。
 训练进程默认将已激活的网格和 Adam 状态保留在显存。大数据集可在启动 Viewer 或
 Agent 服务前设置 `ZSPLAT_GRID_CACHE=2`，只让最近两张训练照片的网格常驻显存。
-续训允许更换缓存策略。新建 Exposure Correction 的评测文件还会提供邻帧校正指标。
+续训允许更换缓存策略。
+
+训练面板显示最近一次评测的 PSNR 和 SSIM。**Corrected** 表示 Exposure Correction 的
+邻帧校正结果，悬停可查看原始值、步数和留出图数量。**Raw** 表示其他模式的原始值。
+Benchmark 每次对全部留出图取算术平均。普通训练和续训在启用 Exposure Correction 时，
+结束后评测第一张留出图。恢复多视角划分时仍保留全部留出图，不把它们用于训练。
+
+`training.get_status` 返回的 `evaluation` 与 `viewer.get_state` 的 `training.evaluation`
+共用同一份数据。未评测时为 `null`，有结果时包含 `iteration`、`views`、`corrected`、
+`psnr`、`ssim`、`raw_psnr` 和 `raw_ssim`。当 `corrected=false` 时两组值相同。
+
 预览和导出的 PLY 不包含逐图校正，详细区别见[曝光实测](EXPOSURE.md#评测口径)。
 
 新建训练时，**Loss weights** 与 `training.start` 的可选字符串 `losses`

@@ -178,6 +178,7 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
       loss_(new QLabel),
       gaussians_(new QLabel),
       density_(new QLabel),
+      evaluation_(new QLabel),
       artifacts_(new QPushButton(tr("Open output folder"))),
       settings_(new QWidget),
       progress_(new QProgressBar),
@@ -229,6 +230,8 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
         metrics->addLayout(column, 1);
     }
     monitoring->addLayout(metrics);
+    monitoring->addWidget(evaluation_);
+    evaluation_->hide();
     monitoring->addWidget(chart_);
     layout->addWidget(density_);
     density_->hide();
@@ -926,6 +929,7 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
     show_panel(true);
     artifacts_->hide();
     density_->hide();
+    evaluation_->hide();
     loss_->setToolTip({});
     monitor_->show();
     chart_->reset();
@@ -1044,6 +1048,28 @@ void TrainingPanel::tick() {
                 tr("Growth ceiling: %1").arg(progress.max_gaussians));
         }
         if (displayed) model_iteration_->setText(QString::number(*displayed));
+        if (progress.evaluation) {
+            const auto& e = *progress.evaluation;
+            auto scores = [](const QString& label, double psnr, double ssim) {
+                return tr("%1   PSNR %2 dB   SSIM %3")
+                    .arg(label)
+                    .arg(psnr, 0, 'f', 2)
+                    .arg(ssim, 0, 'f', 4);
+            };
+            evaluation_->setText(scores(
+                e.corrected ? tr("Corrected") : tr("Raw"), e.psnr, e.ssim));
+            auto details =
+                tr("Step %1 · Held-out views %2").arg(e.iteration).arg(e.views);
+            if (e.corrected) {
+                details += "\n" + scores(tr("Raw"), e.raw_psnr, e.raw_ssim);
+                details +=
+                    tr("\nCorrected scores use RGB8 and complete SSIM "
+                       "windows.\nRaw scores use float RGB and include "
+                       "image borders.");
+            }
+            evaluation_->setToolTip(details);
+            evaluation_->show();
+        }
         if (progress.loss) {
             chart_->append(progress.iteration, *progress.loss);
             density_->show();

@@ -14,6 +14,12 @@
 namespace zsplat {
 namespace {
 using namespace kernel::isp;
+template<class States>
+zt::Tensor lookup(const States& states, int64_t id) {
+    auto it = states.find(id);
+    return it == states.end() ? zt::Tensor{} : it->second.packed;
+}
+
 void forward(const zt::Tensor& input,
              const zt::Tensor& target,
              const kernel::AppearanceBuffers& params,
@@ -98,14 +104,9 @@ zt::Tensor TrainingEvaluation::camera_response(const Trainer& trainer,
                                                int64_t id,
                                                const zt::Tensor& image) {
     kernel::AppearanceBuffers params;
-    if (trainer.correction()) {
-        params[1] = trainer.camera_table_.lookup(id);
-        if (!params[1].defined()) return image;
-    } else {
-        auto camera = trainer.cameras_.find(id);
-        if (camera == trainer.cameras_.end()) return image;
-        params[1] = camera->second.packed;
-    }
+    params[1] = trainer.correction() ? trainer.camera_table_.lookup(id)
+                                     : lookup(trainer.cameras_, id);
+    if (!params[1].defined()) return image;
     params[0] = zt::zeros({frame_size}, image.options());
     params[1] = params[1].to(image.device());
     auto result = zt::empty_like(image);
@@ -124,9 +125,14 @@ zt::Tensor TrainingEvaluation::nearest_response(const Trainer& trainer,
                                                 int64_t right_id,
                                                 float fraction,
                                                 const zt::Tensor& image) {
-    auto left = trainer.frame_table_.lookup(left_id);
-    auto right = trainer.frame_table_.lookup(right_id);
-    auto camera = trainer.camera_table_.lookup(camera_id);
+    auto frame_parameters = [&](int64_t id) {
+        return trainer.correction() ? trainer.frame_table_.lookup(id)
+                                    : lookup(trainer.frames_, id);
+    };
+    auto left = frame_parameters(left_id);
+    auto right = frame_parameters(right_id);
+    auto camera = trainer.correction() ? trainer.camera_table_.lookup(camera_id)
+                                       : lookup(trainer.cameras_, camera_id);
     if (!left.defined() || !right.defined() || !camera.defined())
         return camera_response(trainer, camera_id, image);
     kernel::AppearanceBuffers params;
@@ -136,7 +142,7 @@ zt::Tensor TrainingEvaluation::nearest_response(const Trainer& trainer,
     params[0] = frame.to(image.device());
     params[1] = camera.to(image.device());
     auto result = zt::empty_like(image);
-    forward(image.contiguous(), {}, params, true, result, true);
+    forward(image.contiguous(), {}, params, true, result, trainer.correction());
     return result;
 }
 

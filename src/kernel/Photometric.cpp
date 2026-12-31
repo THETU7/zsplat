@@ -31,13 +31,26 @@ const std::array<float, 2 * kRadius + 1>& gaussian_window() {
     return weights;
 }
 
-zt::Tensor blur_axis(const zt::Tensor& image, int64_t dim, float border) {
+// LichtFeld's normalized Gaussian (sigma 1.5), from center to edge.
+// Keep the training filter's rounding and accumulation order unchanged.
+constexpr std::array<float, kRadius + 1> kEvalWeights{.266011715F,
+                                                      .213005528F,
+                                                      .109360687F,
+                                                      .0360007733F,
+                                                      .00759875821F,
+                                                      .00102838012F};
+
+zt::Tensor pad_axis(const zt::Tensor& image, int64_t dim, float border) {
     const auto sizes = image.sizes();
     std::vector<int64_t> shape(sizes.begin(), sizes.end());
-    const int64_t extent = shape[static_cast<std::size_t>(dim)];
     shape[static_cast<std::size_t>(dim)] = kRadius;
     const auto pad = zt::full(shape, border, image.options());
-    const auto padded = zt::cat({pad, image, pad}, dim);
+    return zt::cat({pad, image, pad}, dim);
+}
+
+zt::Tensor blur_axis(const zt::Tensor& image, int64_t dim, float border) {
+    const int64_t extent = image.size(dim);
+    const auto padded = pad_axis(image, dim, border);
     const auto& weights = gaussian_window();
     auto result = padded.slice(dim, 0, extent) * weights[0];
     for (int64_t i = 1; i <= 2 * kRadius; ++i) {
@@ -45,6 +58,18 @@ zt::Tensor blur_axis(const zt::Tensor& image, int64_t dim, float border) {
                   weights[static_cast<std::size_t>(i)];
     }
     return result;
+}
+
+zt::Tensor valid_blur(const zt::Tensor& image, int64_t dim, int border) {
+    const auto source = border ? image : pad_axis(image, dim, 0.F);
+    const auto extent = source.size(dim) - 2 * kRadius;
+    const auto tap = [&](int64_t i) {
+        return source.slice(dim, kRadius + i, kRadius + i + extent);
+    };
+    auto sum = (tap(-1) + tap(1)) * kEvalWeights[1];
+    for (int64_t d = 2; d <= kRadius; ++d)
+        sum += (tap(-d) + tap(d)) * kEvalWeights[static_cast<size_t>(d)];
+    return sum + tap(0) * kEvalWeights[0];
 }
 
 zt::Tensor blur(const zt::Tensor& image, float border = 0.F) {
@@ -108,8 +133,32 @@ zt::Tensor training_photometric(const zt::Tensor& prediction,
         prediction, target, weight, &gradient, contrast, scratch);
 }
 
-zt::Tensor evaluation_dssim(const zt::Tensor& image, const zt::Tensor& target) {
-    return photometric_impl(image, target, 1.F, nullptr, nullptr);
+zt::Tensor evaluation_dssim(const zt::Tensor& image,
+                            const zt::Tensor& target,
+                            bool valid) {
+    if (!valid) return photometric_impl(image, target, 1.F, nullptr, nullptr);
+    check_images(image, target, 1.F);
+    const int dx = image.size(2) > 2 * kRadius ? kBlurRadius : 0;
+    const int dy = image.size(1) > 2 * kRadius ? kBlurRadius : 0;
+#ifdef BUILD_CUDA_MODULE
+    if (image.device().is_cuda() &&
+        image.numel() <= std::numeric_limits<int>::max())
+        return cuda::valid_dssim(image.contiguous(),
+                                 target.contiguous(),
+                                 kEvalWeights.data(),
+                                 dx,
+                                 dy);
+#endif
+    const auto samples = zt::cat(
+        {image, target, image * image, target * target, image * target}, 0);
+    const auto m = valid_blur(valid_blur(samples, 2, dx), 1, dy);
+    const auto x = m.slice(0, 0, 3), y = m.slice(0, 3, 6);
+    const auto vx = m.slice(0, 6, 9) - x * x;
+    const auto vy = m.slice(0, 9, 12) - y * y;
+    const auto xy = m.slice(0, 12, 15) - x * y;
+    const auto num = (2.F * x * y + .0001F) * (2.F * xy + .0009F);
+    const auto den = (x * x + y * y + .0001F) * (vx + vy + .0009F);
+    return .5F * (1.F - (num / den).mean());
 }
 
 zt::Tensor correction_photometric(const zt::Tensor& corrected,

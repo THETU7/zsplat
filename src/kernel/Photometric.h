@@ -27,11 +27,20 @@ struct CorrectionScale {
 };
 // Clamped RGB prediction and target. Returns global and target-edge MSE.
 std::array<float, 2> evaluation_mse(const zt::Tensor&, const zt::Tensor&);
-zt::Tensor evaluation_dssim(const zt::Tensor&, const zt::Tensor&);
+// With valid=true average only complete 11-tap windows on each axis
+// large enough to contain one. Shorter axes retain zero padding.
+zt::Tensor evaluation_dssim(const zt::Tensor&,
+                            const zt::Tensor&,
+                            bool valid = false);
 
 #ifdef BUILD_CUDA_MODULE
 namespace cuda {
 decltype(kernel::evaluation_mse) evaluation_mse;
+zt::Tensor valid_dssim(const zt::Tensor&,
+                       const zt::Tensor&,
+                       const float* weights,
+                       int border_x,
+                       int border_y);
 zt::Tensor correction_photometric(const zt::Tensor&,
                                   const zt::Tensor&,
                                   const zt::Tensor&,

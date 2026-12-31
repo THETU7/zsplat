@@ -53,7 +53,8 @@ QJsonValue iteration_value(std::optional<uint64_t> iteration) {
 
 #ifdef ZSPLAT_VIEWER_TRAINING
 QJsonObject training_status(const TrainingTask& task) {
-    if (task.id.isEmpty()) return {{"phase", "idle"}};
+    if (task.id.isEmpty())
+        return {{"phase", "idle"}, {"evaluation", QJsonValue::Null}};
     const auto& progress = task.progress;
     QString phase;
     switch (progress.phase) {
@@ -156,6 +157,18 @@ QJsonObject training_status(const TrainingTask& task) {
         {"loss",
          progress.loss ? QJsonValue(*progress.loss)
                        : QJsonValue(QJsonValue::Null)}};
+    result["evaluation"] = QJsonValue::Null;
+    if (progress.evaluation) {
+        const auto& e = *progress.evaluation;
+        result["evaluation"] =
+            QJsonObject{{"iteration", iteration_value(e.iteration)},
+                        {"views", static_cast<qint64>(e.views)},
+                        {"corrected", e.corrected},
+                        {"psnr", e.psnr},
+                        {"ssim", e.ssim},
+                        {"raw_psnr", e.raw_psnr},
+                        {"raw_ssim", e.raw_ssim}};
+    }
     if (progress.target) {
         QJsonObject parameters;
         for (size_t i = 0; i < progress.parameters.size(); ++i)
@@ -1357,8 +1370,9 @@ void ViewerWindow::register_tools(McpServer& server) {
         });
     add(
         "training.get_status",
-        "Read a training task's phase, iterations, "
-        "metrics and saved artifact paths.",
+        "Read a training task's phase, iterations, metrics and saved artifact "
+        "paths. The latest evaluation includes primary and raw PSNR and SSIM, "
+        "or null before evaluation.",
         {task_id},
         [this](const auto& args) {
             return training_status(

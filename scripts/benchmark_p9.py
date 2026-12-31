@@ -23,7 +23,7 @@ from pathlib import Path
 from PIL import Image
 
 from benchmark_2g import STEPS, executable_digest, fp32_flags
-from report_2g import curve, measured, rows, write
+from report_2g import SCORE_SOURCE, curve, measured, rows, write
 from score_2g import score
 
 
@@ -311,10 +311,11 @@ def summarize(run, result, log, evaluator, sequences):
                     split_file.write_text(split)
                 score(run, result["backend"], step, split_file, images, evaluator)
             values, records = measured(run, step, set(names))
-            scores.append(dict(run=result["run"], step=step, **values))
+            identity = dict(run=result["run"], step=step,
+                            score_source=SCORE_SOURCE[result["backend"]])
+            scores.append(dict(**identity, **values))
             for row in records:
-                per_view.append(dict(run=result["run"], step=step, file=names[str(row["id"])],
-                                     **row))
+                per_view.append(dict(**identity, file=names[str(row["id"])], **row))
     return scores, per_view, history
 
 

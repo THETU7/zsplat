@@ -102,7 +102,7 @@ CUDA 渲染和新训练默认开启像素中心剔除和 warp 协作写入。新
 与已有紧致分箱对照，详见[实测与算法](docs/RASTER.md#stopthepop-剔除与负载均衡)。
 
 步数表示本次运行新增的迭代数。输出目录保存完整模型 `model.ply`、留出视图
-`holdout.ppm` 和断点 `training.ckpt`，终端打印留出视图 PSNR。程序每 1000 步
+`holdout.ppm` 和断点 `training.ckpt`，终端打印留出视图的 PSNR 和 SSIM。程序每 1000 步
 及本次运行结束时写入断点。恢复时使用同一场景和图像目录。
 
 库调用入口是 [`zsplat::Trainer`](include/zsplat/Training.h)。默认使用
@@ -147,7 +147,7 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
   --preset vanilla --seed 0 --max-gaussians 500000 --benchmark
 ```
 
-按文件名从第一张开始每八张留出一张。输出含划分、逐图指标、训练曲线、Refine 统计和待评分的渲染图。CLI 最后打印的单图 PSNR 仅供预览。多视角 LPIPS、参考实现和批量汇总见 [2G 对照](docs/2g/README.md)。普通训练仍按最小 ID 留出一张。
+按文件名从第一张开始每八张留出一张。输出含划分、逐图指标、训练曲线、Refine 统计和待评分的渲染图。CLI 打印首张留出图的分数，再用 `benchmark mean` 报告所有留出图的算术平均。多视角 LPIPS、参考实现和批量汇总见 [2G 对照](docs/2g/README.md)。普通训练仍按最小 ID 留出一张。
 
 ### 训练预设与总步数
 
@@ -251,11 +251,15 @@ C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别�
 总数包含留出图，用于网格平滑项归一化。COLMAP 入口自动完成登记。流式输入也可逐步添加照片，
 全局曝光与色度在所有已登记照片上保持零均值。只有一张照片时全局增益固定为 1。
 `trainer.exposure_gain(id)` 只返回全局增益，未登记图像返回 1。
-预览、导出和主评测使用原模型。`views.csv` 的 `camera_psnr` 和 `camera_ssim` 另计共享相机校正效果。
-V18 另有 `nearest_psnr` 和 `nearest_ssim`，使用同相机相邻训练帧的曝光和色度插值。
+
+**Exposure Correction** 默认报告邻帧校正后的 PSNR 和 SSIM，同时保留原始指标。
+`--benchmark` 的 `views.csv` 逐图记录，`curve.csv` 按视角取平均，两者的 `psnr`、`ssim`
+是校正值，`raw_psnr`、`raw_ssim` 沿用原始浮点渲染的评测方式。其他曝光模式仍以原始值为主。
+预览、`holdout.ppm`、`.rgb` 和 PLY 保持原样。校正后的 SSIM 只统计完整窗口，
+与历史原始值的边缘处理不同，详见[评测口径和实测](docs/EXPOSURE.md#评测口径)。
 
 日志中 `loss` 等于 `photometric` 加各项加权贡献。`gain` 为本步前向增益，
-`scale_weight` 为当前尺度权重。留出评估打印 PSNR 和边缘 RGB MSE。
+`scale_weight` 为当前尺度权重。留出评估还打印原始渲染的边缘 RGB MSE。
 详见[公式和双场景消融](docs/DENSIFICATION_ROADMAP.md#2e--曝光损失与正则化)。
 
 ### 致密化策略

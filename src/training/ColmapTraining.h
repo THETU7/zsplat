@@ -187,6 +187,15 @@ struct ColmapTrainingView {
     int64_t camera_id = 0;
 };
 
+// Per-image scores averaged over the evaluated views. Only Exposure
+// Correction changes the primary pair. Raw scores use the original render.
+struct EvaluationSummary {
+    uint64_t iteration;
+    size_t views;
+    double psnr, ssim, raw_psnr, raw_ssim;
+    bool corrected;
+};
+
 struct ColmapTrainingHooks {
     std::function<bool()> stop_requested;
     std::function<void(const std::vector<ColmapTrainingView>&,
@@ -195,11 +204,16 @@ struct ColmapTrainingHooks {
         ready;
     std::function<void(const TrainingStep&, int64_t, const Trainer&)> step;
     std::function<void(const Trainer&)> finished;
+    // All views at each benchmark step. For ordinary runs, the final
+    // holdout when requested by the caller or using Exposure Correction.
+    std::function<void(const EvaluationSummary&)> evaluated;
 };
 
 struct HoldoutResult {
     int64_t image_id;
-    float psnr, edge_mse;
+    EvaluationSummary scores;
+    // Keep the preview and edge diagnostic tied to the raw model.
+    float edge_mse;
     zt::Tensor rgb;
 };
 

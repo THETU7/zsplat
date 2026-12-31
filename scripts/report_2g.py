@@ -10,6 +10,10 @@ from pathlib import Path
 from score_2g import split_views
 
 
+# score_2g compares exported RGB8 images independently of the trainer's metrics.
+SCORE_SOURCE = {"z": "raw_rgb", "lf": "lf_eval_png", "graph": "graph_render_png"}
+
+
 def rows(path):
     with path.open() as stream:
         return list(csv.DictReader(stream))
@@ -26,7 +30,15 @@ def peak(run):
 
 def curve(run, expected):
     by_step = defaultdict(dict)
-    for row in rows(run / "views.csv"):
+    views = rows(run / "views.csv")
+    metrics = ["psnr", "ssim", "edge_mse"]
+    for prefix in ("raw", "camera", "nearest"):
+        pair = [f"{prefix}_psnr", f"{prefix}_ssim"]
+        if views and any(key in views[0] for key in pair):
+            if not all(key in views[0] for key in pair):
+                raise ValueError(f"incomplete {prefix} metrics")
+            metrics.extend(pair)
+    for row in views:
         step, view = int(row["step"]), row["id"]
         if view in by_step[step]:
             raise ValueError("duplicate view")
@@ -39,8 +51,11 @@ def curve(run, expected):
         result[step] = dict(step=step, seconds=float(record["seconds"]),
                             active=int(record["active"]), capacity=int(record["capacity"]),
                             fps=float(record["fps"]))
-        for metric in ("psnr", "ssim", "edge_mse"):
+        for metric in metrics:
             result[step][metric] = stats.mean(float(r[metric]) for r in by_step[step].values())
+        # Older runs reported raw PSNR/SSIM even when nearest_* was present.
+        if "raw_psnr" not in metrics:
+            result[step].update(raw_psnr=result[step]["psnr"], raw_ssim=result[step]["ssim"])
     return result
 
 
@@ -87,7 +102,8 @@ def summarize(root, name, trial):
     elif backend == "lf":
         counts = {int(r["iteration"]): int(r["num_gaussians"]) for r in rows(run / "metrics.csv")}
     result, views, samples = [], [], []
-    identity = dict(backend=backend, scene=scene, preset=preset, cap=cap, seed=seed)
+    identity = dict(backend=backend, scene=scene, preset=preset, cap=cap, seed=seed,
+                    score_source=SCORE_SOURCE[backend])
     if backend == "z":
         samples = [dict(scene=scene, preset=preset, seed=seed, cap=cap, **r)
                    for r in history.values()]
@@ -122,7 +138,8 @@ def by_seed(records):
         groups[r["backend"], r["scene"], r["preset"], r["cap"], r["step"]].append(r)
     for (backend, scene, preset, cap, step), group in groups.items():
         summary = dict(backend=backend, scene=scene, preset=preset, cap=cap, step=step,
-                       seeds=" ".join(str(r["seed"]) for r in group))
+                       seeds=" ".join(str(r["seed"]) for r in group),
+                       score_source=SCORE_SOURCE[backend])
         for key in ("psnr", "ssim", "lpips", "edge_mse", "active", "peak_mib",
                     "wall_s", "seconds", "fps", "median_ms", "p95_ms", "survival"):
             sample = [r[key] for r in group if r.get(key) is not None]
@@ -145,7 +162,8 @@ def pairs(records):
             groups[ref, scene, preset, cap, step].append((current, baseline))
     for (ref, scene, preset, cap, step), group in groups.items():
         summary = dict(reference=ref, scene=scene, preset=preset, cap=cap, step=step,
-                       seeds=" ".join(str(a["seed"]) for a, _ in group))
+                       seeds=" ".join(str(a["seed"]) for a, _ in group),
+                       score_source=SCORE_SOURCE["z"], reference_source=SCORE_SOURCE[ref])
         for key in ("psnr", "ssim", "lpips", "edge_mse", "active", "peak_mib", "wall_s"):
             delta = [a[key] - b[key] for a, b in group
                      if a.get(key) is not None and b.get(key) is not None]

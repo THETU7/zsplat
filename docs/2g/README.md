@@ -61,7 +61,8 @@ python3 scripts/report_2g.py "$OUT"
 ## 指标与限制
 
 - 所有路径均用同一组原始 JPEG 经 Pillow 解码为 RGB8 目标。zsplat 在第 7000 步和末步导出裁剪至 [0,1] 的 float32 CHW，评测时四舍五入至 RGB8。LichtFeld 读取该版本保存的右半幅渲染图，原版用 render.py 从对应 PLY 渲染。逐图验证文件名或相机顺序与尺寸，统一调用 LichtFeld `compare`，按视角等权平均 PSNR、SSIM 和 LPIPS，不使用对齐后指标。边缘掩码取目标 RGB 与左或上邻居的通道平均绝对差大于 0.1 的像素，统计 RGB MSE，空掩码记 0。
-- 每次运行使用一个 30000 步计划。zsplat 的 `views.csv`、`curve.csv` 在每 1000 步、停止增长、停止调整和末步记录。在线指标用 nvJPEG 与 float32，SSIM 使用零填充 11×11 高斯窗，σ=1.5。达标时间取每 1000 步首次平均在线 PSNR ≥25 dB 的累计训练秒数。离线 RGB8 与在线指标分开。核对同一批 RGB8 的 compare 均值与 LichtFeld 原生未对齐均值时容差取 PSNR 0.0001 dB，SSIM、LPIPS 各 0.00001。
+- 每次运行使用一个 30000 步计划。zsplat 的 `views.csv`、`curve.csv` 在每 1000 步、停止增长、停止调整和末步记录。本次实验的在线分数来自 nvJPEG 与 float32，SSIM 使用零填充 11×11 高斯窗，σ=1.5。达标时间取每 1000 步首次平均在线主 PSNR ≥25 dB 的累计训练秒数。离线 RGB8 与在线指标分开。核对同一批 RGB8 的 compare 均值与 LichtFeld 原生未对齐均值时容差取 PSNR 0.0001 dB，SSIM、LPIPS 各 0.00001。
+- 新运行启用 Exposure Correction 时，在线主值改为[邻帧校正分数](../EXPOSURE.md#评测口径)。`curves.csv` 保留 `raw_*` 和可用的 `camera_*`、`nearest_*`，旧文件没有 `raw_*` 时沿用当时的主值。2G、P9 离线报告用 `score_source` 标明输入来源，`raw_rgb` 是 zsplat 的未校正渲染，`lf_eval_png` 和 `graph_render_png` 分别是 LichtFeld 和 Graphdeco 的评测图片。
 - `seconds` 包含 JPEG 解码、训练、行追踪与之前的周期断点写入，扣除评测，采样点同步 CUDA 流。`wall_s` 从创建训练进程到退出，包含加载、内置评测和写盘，不含后续独立渲染和 compare。各引擎评测与落盘频率不同。`peak_mib` 每 100 ms 由 nvidia-smi 按训练 PID 取峰值，可能遗漏瞬时分配。渲染 FPS 在同一有序留出轨迹预热一次后同步计时，不含解码与指标。
 - `refine.csv` 记录每轮同步耗时。P95 取最近秩。以行映射追踪克隆子行、分裂后的两个子行和 MCMC 重定位/追加行，MCMC 供体即使重置动量仍保留身份。两轮后存活比例按出生行数加权，末两轮尚无完整观察期，排除在分母外。诊断只读行映射，不参与更新。参考实现未导出同口径的 Refine、行存活、分配容量与固定轨迹 FPS，留空。
 - 同预算固定上限和初始稀疏点，不强制活跃行数相同。Vanilla 初始尺度乘数/不透明度为 1/0.1，500 起每 100 步调整，15000 截止。MRNF 为 0.1/0.5，每 163 步调整，27500 停止增长、28500 停止调整。MCMC 为 0.1/0.5，使用误差采样、连续噪声，25000 截止。IGS+ 为 0.1/0.1，每 500 步调整，15000 截止。默认上限依次为 100 万、500 万、100 万、400 万。

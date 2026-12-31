@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -38,13 +39,21 @@ GaussianCloud upload(const GaussianCloud& cloud, const zt::Device& device) {
                          cloud.sh_degree());
 }
 
-HoldoutResult score(const zt::Tensor& image,
-                    const zt::Tensor& target,
-                    int64_t id) {
+struct Scores {
+    float psnr, ssim, edge_mse;
+};
+
+Scores score(const zt::Tensor& image,
+             const zt::Tensor& target,
+             bool corrected = false) {
     const auto [mse, edge_mse] = kernel::evaluation_mse(image, target);
-    const float psnr = -10.F * std::log10(mse);
-    return {id, psnr, edge_mse, {}};
+    // LichtFeld limits PSNR to 100 dB and averages complete SSIM windows.
+    const float psnr =
+        -10.F * std::log10(corrected ? std::max(mse, 1e-10F) : mse);
+    const auto dssim = kernel::evaluation_dssim(image, target, corrected);
+    return {psnr, 1.F - 2.F * dssim.item<float>(), edge_mse};
 }
+
 using Clock = std::chrono::steady_clock;
 
 void synchronize() {
@@ -98,8 +107,62 @@ std::vector<std::optional<FrameBlend>> nearest_frames(
     return result;
 }
 
+// Apply the ISP before clamping the render. A missing bracket falls back to
+// the shared camera response, which can alias the raw tensor for a new camera.
+HoldoutResult evaluate_view(const Trainer& trainer,
+                            const ColmapTrainingView& view,
+                            const std::optional<FrameBlend>& blend,
+                            zt::Tensor& image,
+                            const zt::Tensor& target,
+                            Scores* camera_scores = nullptr) {
+    const bool corrected = TrainingEvaluation::uses_correction(trainer);
+    zt::Tensor camera;
+    if ((camera_scores && trainer.options().uses_isp()) ||
+        (corrected && !blend))
+        camera =
+            TrainingEvaluation::camera_response(trainer, view.camera_id, image);
+    zt::Tensor nearest;
+    if (corrected) {
+        nearest = blend ? TrainingEvaluation::nearest_response(trainer,
+                                                               view.camera_id,
+                                                               blend->left,
+                                                               blend->right,
+                                                               blend->fraction,
+                                                               image)
+                        : camera;
+    }
+    image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
+    const auto raw = score(image, target);
+    if (camera_scores) {
+        if (camera.defined()) {
+            camera.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
+            *camera_scores = score(camera, target);
+        } else
+            *camera_scores = raw;
+    }
+    auto primary = raw;
+    if (corrected) {
+        // Match LichtFeld's JPEG precision and valid-window SSIM. Keep
+        // the original floating-point render intact for raw scores and PLY.
+        nearest = nearest.clamp(zt::Scalar(0.F), zt::Scalar(1.F));
+        nearest = nearest.mul(255.F).add(.5F).trunc().div(255.F);
+        primary = score(nearest, target, true);
+    }
+    return {view.id,
+            {trainer.iteration(),
+             1,
+             primary.psnr,
+             primary.ssim,
+             raw.psnr,
+             raw.ssim,
+             corrected},
+            raw.edge_mse,
+            {}};
+}
+
 struct Benchmark {
     std::ofstream curve, rounds, metrics;
+    std::optional<HoldoutResult> preview;
     std::vector<int> birth;
     std::vector<std::optional<FrameBlend>> blends;
     int round = 0;
@@ -120,13 +183,16 @@ struct Benchmark {
         metrics.open(dir / "views.csv");
         ZT_CHECK(split && curve && rounds && metrics,
                  "cannot open benchmark output");
-        curve << "step,seconds,active,capacity,fps\n";
+        curve << "step,seconds,active,capacity,fps";
         rounds << "step,ms,born,eligible,survived,limit\n";
         metrics << "step,id,psnr,ssim,edge_mse,camera_psnr,camera_ssim";
         if (TrainingEvaluation::uses_correction(trainer)) {
             blends = nearest_frames(trainer, views, held);
-            metrics << ",nearest_psnr,nearest_ssim";
+            metrics << ",nearest_psnr,nearest_ssim,raw_psnr,raw_ssim"
+                    << std::setprecision(9);
+            curve << ",psnr,ssim,raw_psnr,raw_ssim" << std::setprecision(9);
         }
+        curve << '\n';
         metrics << '\n';
         birth.resize(static_cast<size_t>(TrainingEvaluation::size(trainer)),
                      -1);
@@ -158,12 +224,13 @@ struct Benchmark {
                << ',' << r.memory.limit << std::endl;
         ZT_CHECK(rounds.good(), "cannot write refine.csv");
     }
-    void evaluate(const ColmapTrainingConfig& c,
-                  const Trainer& t,
-                  const std::vector<ColmapTrainingView>& views,
-                  size_t held,
-                  detail::JpegDecoder& decoder,
-                  double elapsed) {
+    EvaluationSummary evaluate(const ColmapTrainingConfig& c,
+                               const Trainer& t,
+                               const std::vector<ColmapTrainingView>& views,
+                               size_t held,
+                               detail::JpegDecoder& decoder,
+                               double elapsed,
+                               bool keep_preview) {
         auto evaluation = TrainingEvaluation::prepare(t);
         auto step = t.iteration();
         auto render_at = [&](size_t i) {
@@ -179,58 +246,33 @@ struct Benchmark {
         auto dir = c.output / std::to_string(step);
         bool export_images = step == 7000 || step == c.steps;
         if (export_images) std::filesystem::create_directories(dir);
+        EvaluationSummary mean{step, held, 0, 0, 0, 0, !blends.empty()};
         for (size_t i = 0; i < held; ++i) {
             auto& v = views[i];
             // The renderer owns a fresh image. Reuse it for metrics and
             // export, and decode the target after raster scratch retires.
             auto image = render_at(i);
-            auto adjusted =
-                TrainingEvaluation::camera_response(t, v.camera_id, image);
-            zt::Tensor nearest;
-            if (!blends.empty()) {
-                const auto& blend = blends[i];
-                nearest = blend ? TrainingEvaluation::nearest_response(
-                                      t,
-                                      v.camera_id,
-                                      blend->left,
-                                      blend->right,
-                                      blend->fraction,
-                                      image)
-                                : adjusted;
-            }
-            image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
             auto target = decoder.load((c.images / v.name).string(),
                                        v.camera.intrinsics());
-            float ssim =
-                1.F -
-                2.F * kernel::evaluation_dssim(image, target).item<float>();
-            auto scores = score(image, target, v.id);
-            metrics << step << ',' << v.id << ',' << scores.psnr << ',' << ssim
-                    << ',' << scores.edge_mse;
-            if (t.options().uses_isp()) {
-                adjusted.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
-                auto calibrated = score(adjusted, target, v.id);
-                auto calibrated_ssim =
-                    1.F - 2.F * kernel::evaluation_dssim(adjusted, target)
-                                    .item<float>();
-                metrics << ',' << calibrated.psnr << ',' << calibrated_ssim;
-            } else
-                metrics << ',' << scores.psnr << ',' << ssim;
-            if (!blends.empty()) {
-                // Quantize this score alone to the JPEG reference grid. On
-                // fallback the tensor may share storage with the raw image.
-                nearest = nearest.clamp(zt::Scalar(0.F), zt::Scalar(1.F));
-                nearest = nearest.mul(255.F);
-                nearest = nearest.add(.5F);
-                nearest = nearest.trunc();
-                nearest = nearest.div(255.F);
-                auto corrected = score(nearest, target, v.id);
-                auto corrected_ssim =
-                    1.F -
-                    2.F *
-                        kernel::evaluation_dssim(nearest, target).item<float>();
-                metrics << ',' << corrected.psnr << ',' << corrected_ssim;
-            }
+            Scores camera{};
+            auto result =
+                evaluate_view(t,
+                              v,
+                              mean.corrected ? blends[i] : std::nullopt,
+                              image,
+                              target,
+                              &camera);
+            const auto& scores = result.scores;
+            mean.psnr += scores.psnr;
+            mean.ssim += scores.ssim;
+            mean.raw_psnr += scores.raw_psnr;
+            mean.raw_ssim += scores.raw_ssim;
+            metrics << step << ',' << v.id << ',' << scores.psnr << ','
+                    << scores.ssim << ',' << result.edge_mse << ','
+                    << camera.psnr << ',' << camera.ssim;
+            if (mean.corrected)
+                metrics << ',' << scores.psnr << ',' << scores.ssim << ','
+                        << scores.raw_psnr << ',' << scores.raw_ssim;
             metrics << '\n';
             if (export_images) {
                 std::ofstream f(dir / (std::to_string(v.id) + ".rgb"),
@@ -241,12 +283,25 @@ struct Benchmark {
                         cpu.numel() * 4);
                 f.close();
                 ZT_CHECK(f.good(), "cannot write evaluation image");
+                if (keep_preview && i == 0 && step == c.steps) {
+                    result.rgb = std::move(cpu);
+                    preview = std::move(result);
+                }
             }
         }
+        mean.psnr /= held;
+        mean.ssim /= held;
+        mean.raw_psnr /= held;
+        mean.raw_ssim /= held;
         metrics.flush();
         curve << step << ',' << elapsed << ',' << evaluation.cloud.size() << ','
-              << t.capacity() << ',' << fps << std::endl;
+              << t.capacity() << ',' << fps;
+        if (mean.corrected)
+            curve << ',' << mean.psnr << ',' << mean.ssim << ','
+                  << mean.raw_psnr << ',' << mean.raw_ssim;
+        curve << std::endl;
         ZT_CHECK(curve && metrics, "cannot write benchmark metrics");
+        return mean;
     }
 };
 
@@ -416,13 +471,15 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
             if (evaluate) {
                 synchronize();
                 auto now = Clock::now();
-                bench.evaluate(
+                const auto scores = bench.evaluate(
                     config,
                     trainer,
                     views,
                     held,
                     decoder,
-                    std::chrono::duration<double>(now - started).count());
+                    std::chrono::duration<double>(now - started).count(),
+                    evaluate_holdout);
+                if (hooks.evaluated) hooks.evaluated(scores);
                 started += Clock::now() - now;
             }
         }
@@ -446,17 +503,22 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     trainer.save_checkpoint(checkpoint);
     save_gaussian_ply((config.output / "model.ply").string(),
                       TrainingEvaluation::host_cloud(trainer));
-    if (!evaluate_holdout) return {true, {}, rate};
+    if (config.benchmark) return {true, std::move(bench.preview), rate};
+    const bool corrected = TrainingEvaluation::uses_correction(trainer);
+    if (!evaluate_holdout && !(hooks.evaluated && corrected))
+        return {true, {}, rate};
 
     const auto& holdout = views.front();
+    std::optional<FrameBlend> blend;
+    if (corrected) blend = nearest_frames(trainer, views, held).front();
     auto image = TrainingEvaluation::prepare(trainer).render(holdout.camera);
     const auto target = decoder.load((config.images / holdout.name).string(),
                                      holdout.camera.intrinsics());
-    auto preview = image.cpu();
-    image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
-    auto result = score(image, target, holdout.id);
-    result.rgb = std::move(preview);
-    return {true, result, rate};
+    auto result = evaluate_view(trainer, holdout, blend, image, target);
+    if (hooks.evaluated) hooks.evaluated(result.scores);
+    if (!evaluate_holdout) return {true, {}, rate};
+    result.rgb = image.cpu();
+    return {true, std::move(result), rate};
 }
 
 }  // namespace zsplat

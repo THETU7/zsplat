@@ -54,6 +54,7 @@ struct TrainingProgress {
     uint64_t target = 0;
     int64_t gaussians = 0;
     std::optional<float> loss;
+    std::optional<EvaluationSummary> evaluation;
     LossWeights weights{}, terms{};
     float gain = 1, photometric = 0, scale_weight = 0;
     int64_t image_id = -1;
