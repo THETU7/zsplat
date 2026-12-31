@@ -245,7 +245,8 @@ void RasterBackward::run(const RenderContext& context,
                          const zt::Tensor& maps,
                          zt::Tensor* sh_factors,
                          Mode mode,
-                         RasterWorkspace* work) {
+                         RasterWorkspace* work,
+                         bool recover_color) {
     const bool collect_density = density != Density::None;
     ZT_CHECK(density != Density::Mrnf || maps.defined(),
              "MRNF statistics require density maps");
@@ -356,7 +357,8 @@ void RasterBackward::run(const RenderContext& context,
                                 context.warp_coverage_,
                                 density,
                                 deferred,
-                                work);
+                                work,
+                                recover_color);
     }
     out_grads = std::move(next);
 }

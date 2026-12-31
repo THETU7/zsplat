@@ -43,7 +43,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& coverage,
                      RasterBackward::Density density,
                      bool deferred,
-                     RasterWorkspace* work);
+                     RasterWorkspace* work,
+                     bool recover_color);
 // Finish DeferredSH before any other parameter changes. This consumes
 // the RGB scratch in grads.sh_dc and updates packed SH and moments in place.
 void backward_sh_adam(const RenderContext& context,

@@ -1218,7 +1218,6 @@ __device__ void world_covariance_backward(const float (&sigma_grad)[3][3],
 __device__ float3 sh_backward(int rest_width,
                               float3 direction,
                               float length,
-                              const bool* clamped,
                               const float* rgb_grad,
                               const float* sh_rest,
                               float* sh_dc_grad,
@@ -1228,9 +1227,8 @@ __device__ float3 sh_backward(int rest_width,
     float basis[16];
     common::SHGradient basis_grad[16];
     common::sh_basis(direction.x, direction.y, direction.z, basis, basis_grad);
-    const float dcolor[3] = {clamped[0] ? 0.0F : rgb_grad[0],
-                             clamped[1] ? 0.0F : rgb_grad[1],
-                             clamped[2] ? 0.0F : rgb_grad[2]};
+    // The fused kernel reuses rgb_grad for sh_dc_grad.
+    const float dcolor[3] = {rgb_grad[0], rgb_grad[1], rgb_grad[2]};
     for (int c = 0; c < 3; ++c) {
         sh_dc_grad[c] = basis[0] * dcolor[c];
     }
@@ -1296,7 +1294,8 @@ __global__ void preprocess_backward(int count,
                                     const float4* mip_state,
                                     const bool* clamped,
                                     CompositeGradients screen_grads,
-                                    ParameterGradients grads) {
+                                    ParameterGradients grads,
+                                    bool recover_color) {
     const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count || radii[idx] == 0) {
         return;
@@ -1337,11 +1336,15 @@ __global__ void preprocess_backward(int count,
     float3 sh_mean_grad{};
     float rgb[3]{};
     if (row >= 0) {
-        for (int k = 0; k < 3; ++k) rgb[k] = screen_grads.rgb[3 * row + k];
+        for (int k = 0; k < 3; ++k) {
+            // Apply the same rule before both SH paths. MRNF lets a negative
+            // channel recover only when gradient descent would brighten it.
+            const float g = screen_grads.rgb[3 * row + k];
+            if (!clamped[3 * idx + k] || (recover_color && g < 0.F)) rgb[k] = g;
+        }
     }
     if constexpr (Deferred) {
-        if (screen_grads.index)
-            for (int k = 0; k < 3; ++k) grads.sh_dc[3 * idx + k] = rgb[k];
+        for (int k = 0; k < 3; ++k) grads.sh_dc[3 * idx + k] = rgb[k];
     } else {
         float3 direction;
         const float length =
@@ -1352,7 +1355,6 @@ __global__ void preprocess_backward(int count,
             sh_backward(rest_width,
                         direction,
                         length,
-                        clamped + 3 * idx,
                         rgb,
                         rest_width == 0 ? nullptr : sh_rest + idx * rest_stride,
                         grads.sh_dc + 3 * idx,
@@ -1464,7 +1466,6 @@ __global__ void fused_sh(int count,
                          CameraArgs cam,
                          const float* means,
                          const int* radii,
-                         const bool* clamped,
                          float* dc,
                          float* means_grad,
                          float* sh,
@@ -1498,7 +1499,6 @@ __global__ void fused_sh(int count,
             const auto grad = sh_backward(15,
                                           direction,
                                           length,
-                                          clamped + idx * 3,
                                           dc + idx * 3,
                                           old + lane * 45,
                                           dc + idx * 3,
@@ -1969,7 +1969,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& coverage,
                      Density density,
                      bool deferred,
-                     RasterWorkspace* work) {
+                     RasterWorkspace* work,
+                     bool recover_color) {
     const zt::CUDAScopedDevice guard(means.device());
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
@@ -2044,7 +2045,7 @@ void launch_backward(const RenderContext& context,
         grads.log_scales.data_ptr<float>(),
         grads.rotations.data_ptr<float>(),
         grads.opacity_logits.data_ptr<float>(),
-        deferred && !work ? nullptr : grads.sh_dc.data_ptr<float>(),
+        grads.sh_dc.data_ptr<float>(),
         rest_width == 0 || sh_factors || deferred
             ? nullptr
             : grads.sh_rest.data_ptr<float>(),
@@ -2069,7 +2070,8 @@ void launch_backward(const RenderContext& context,
             : nullptr,
         context.clamped.data_ptr<bool>(),
         screen_grads,
-        param_grads);
+        param_grads,
+        recover_color);
     ZT_CUDA_GET_LAST_ERROR("zsplat preprocess_backward kernel launch");
 }
 
@@ -2141,7 +2143,6 @@ void backward_sh_adam(const RenderContext& context,
         camera_args(context),
         means.data_ptr<float>(),
         context.radii.data_ptr<int>(),
-        context.clamped.data_ptr<bool>(),
         grads.sh_dc.data_ptr<float>(),
         grads.means.data_ptr<float>(),
         compact ? nullptr : sh.data_ptr<float>(),

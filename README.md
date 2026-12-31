@@ -86,6 +86,8 @@ COLMAP 训练默认使用[单张异步预取](docs/JPEG_PREFETCH.md)。独立 CU
 提前解码下一张 JPEG，两个 RGB 字节缓冲区交替使用。启动 CLI、Viewer 或 MCP
 服务前可设置 `ZSPLAT_JPEG_PREFETCH=0` 切回同步解码，设为 `1` 或不设置时启用。
 此开关独立于压缩缓存，不写入断点，续训可切换。预取不可用时记录警告并回退。
+支持色度插值的 nvJPEG 版本在训练和评测时都会启用插值。旧工程在同一模型上的
+分数也可能因此变化，[Room 复测](docs/EXPOSURE.md#mrnf-画质复测)单独计算了这部分影响。
 
 [Mip-Splatting 抗混叠](docs/RASTER.md#mip-splatting-抗混叠) 的两项滤波默认都关闭。
 新训练可单独添加 `--mip-variance 0.1` 或 `--smooth-3d`，也可一起使用。
@@ -172,9 +174,13 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 
 截止步不包含在对应阶段中。新预设按总步数相对 30000 的比例缩放事件时间和间隔，
 正数四舍五入后至少为 1。调整发生在间隔的整数倍。新计划超过剩余步数会报错。
-续训传断点和本次追加量，可另设本次显存预算。V9 保存已解析的调度。新 MRNF 预设使用 V10 保存跨窗口贡献和容量历史，旧断点保留原行为。
+续训传断点和本次追加量，可另设本次显存预算。V9 保存已解析的调度。
 
 `--preset mrnf` 启用结构误差评分、持续位置扰动和接近满额时的贡献淘汰与交换。
+新任务使用两近邻距离初始化尺度，默认的 `init_scale=0.1` 对应两段距离之和的
+四分之一，再按场景范围限幅。将该参数加倍会让初始尺度也加倍。训练每轮打乱
+视角并逐一遍历，允许被截到黑色的球谐通道向亮处恢复。V19 断点按种子和步数
+重建视角顺序。V10 断点继续使用有放回的视角抽样、原有的颜色梯度和 Adam 参数。
 单独传 `--density-policy mrnf` 保留旧版评分和满额交换。日志中 `retired` 已计入 `pruned`。
 直接使用 C++ MRNF 预设时请将 `training_views` 设为实际训练视角数，COLMAP 入口自动计算。
 详见 [2B 实现和验证](docs/DENSIFICATION_ROADMAP.md#2b--mrnf)。
@@ -193,7 +199,9 @@ V11 保存采样方式、噪声开关和误差峰值。单独传 `--density-poli
 
 C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配置，
 用 `training_schedule(options, iteration, max_sh_degree)` 查看从 1 开始的绝对步调度。
-从稀疏点初始化时将配置中的 `init_scale`、`init_opacity` 传给 `init_from_points`。
+新 MRNF 任务用 `mrnf_scene_extent(points, camera_extent)` 估计位置学习率所需的场景尺度。
+从稀疏点初始化时将配置中的 `init_scale`、`init_opacity` 传给
+`init_mrnf_from_points`（新 MRNF）或 `init_from_points`（其他预设）。
 直接构造 Trainer 时会保留传入高斯的初值。
 
 ### 曝光和可选损失

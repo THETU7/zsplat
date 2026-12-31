@@ -22,9 +22,6 @@ inline int64_t moment_savings(const TrainingOptions& o, int64_t higher) {
            (o.compact_adam ? 56 + 6 * higher : 0);
 }
 
-std::size_t sample_view(uint64_t seed,
-                        uint64_t iteration,
-                        std::size_t view_count);
 void validate_options(const TrainingOptions&);
 }  // namespace detail
 }  // namespace zsplat

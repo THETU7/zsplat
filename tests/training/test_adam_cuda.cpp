@@ -20,6 +20,48 @@ void expect_same(const zt::Tensor& actual, const zt::Tensor& expected) {
     }
 }
 
+TEST_F(TrainingTest, MrnfRecoversOnlyClampedChannelsThatNeedBrightening) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    auto target = zt::zeros({3, 1, 1}, zt::TensorOptions().device(cuda));
+    target[0].fill_(1.F);
+    for (int degree : {0, 3}) {
+        // The first splat is clamped to black. A second splat behind it
+        // makes the pixel too dark in red and too bright in green and blue.
+        auto initial = test_cloud(cuda, degree);
+        initial.sh_dc()[0].fill_(-2.F);
+        initial.means()[1][2].fill_(3.1F);
+        for (bool legacy : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << degree << " " << legacy);
+            auto o = training_preset(Preset::Mrnf, 1, 100, 300);
+            o.densify_interval = o.sh_interval = 0;
+            o.dssim_weight = 0.F;
+            o.legacy_mrnf_updates = legacy;
+            zsplat::Trainer trainer(initial, o);
+            trainer.step(camera, target);
+            const auto dc = trainer.cloud().sh_dc()[0].cpu();
+            if (legacy)
+                EXPECT_EQ(dc[0].item<float>(), -2.F);
+            else
+                EXPECT_GT(dc[0].item<float>(), -2.F);
+            EXPECT_EQ(dc[1].item<float>(), -2.F);
+            EXPECT_EQ(dc[2].item<float>(), -2.F);
+        }
+    }
+}
+
+TEST_F(TrainingTest, AdamResolvesSmallGradientsWithMrnfEpsilon) {
+    const auto opts = zt::TensorOptions().device(zt::Device(zt::kCUDA));
+    auto grad = zt::full({1, 3}, 1e-10F, opts);
+    for (auto dtype : {zt::kFloat, zt::kBFloat16}) {
+        auto p = zt::zeros_like(grad);
+        auto m = zt::zeros_like(grad).to(dtype);
+        auto v = zt::zeros_like(grad).to(dtype);
+        zsplat::kernel::adam(p, m, v, grad, 1.F, 1, false, nullptr, 1e-15F);
+        EXPECT_NEAR(p[0][0].item<float>(), -1.F / 1.00001F, 1e-6F);
+    }
+}
+
 TEST_F(TrainingTest, AdamMatchesTensorOperationsAndPreservesInactiveSH) {
     const zt::Device cuda(zt::kCUDA);
     constexpr int rows = 37;

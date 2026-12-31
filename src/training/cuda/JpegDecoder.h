@@ -71,7 +71,18 @@ public:
     JpegDecoder(JpegCache& cache, const zt::Device& device, bool prefetch)
         : cache_(cache), device_(device) {
         nvjpegHandle_t handle = nullptr;
+#ifdef NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION
+        // Reconstruct subsampled chroma at RGB pixel centers, as in the
+        // libjpeg decoder used by LichtFeld for compact 8-bit datasets.
+        check_jpeg(nvjpegCreateEx(NVJPEG_BACKEND_DEFAULT,
+                                  nullptr,
+                                  nullptr,
+                                  NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION,
+                                  &handle),
+                   "decoder initialization");
+#else
         check_jpeg(nvjpegCreateSimple(&handle), "decoder initialization");
+#endif
         handle_.reset(handle);
         nvjpegJpegState_t state = nullptr;
         check_jpeg(nvjpegJpegStateCreate(handle, &state), "decoder state");

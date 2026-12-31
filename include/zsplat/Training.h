@@ -68,6 +68,12 @@ struct TrainingOptions : LossWeights {
         return preset == TrainingPreset::Mrnf &&
                density_policy == DensityPolicy::Mrnf && training_views > 0;
     }
+    // V10 checkpoints retain their original sampling, SH gradient and Adam
+    // rules.
+    bool legacy_mrnf_updates = false;
+    bool use_mrnf_updates() const {
+        return adaptive_mrnf() && !legacy_mrnf_updates;
+    }
     McmcSampling mcmc_sampling = McmcSampling::Legacy;
     bool multi_mcmc() const {
         return preset == TrainingPreset::Mcmc &&
@@ -198,9 +204,11 @@ public:
     uint64_t iteration() const { return state_.iteration; }
     int active_sh_degree() const { return state_.active_sh_degree; }
 
-    // Samples uniformly using seed and completed iteration count. Preserve
-    // the ordering of views across a resume to repeat the same sequence.
-    std::size_t sample_view(std::size_t view_count) const;
+    // New MRNF runs shuffle once per epoch. Preserve view ordering across
+    // resumes. A lookahead of one lets JPEG prefetch use the same sequence
+    // without advancing the trainer.
+    std::size_t sample_view(std::size_t view_count,
+                            uint64_t lookahead = 0) const;
 
     // Target is float32 RGB [3,H,W] on the cloud's device. Same trainer
     // operations must be serialized on the caller's current zt CUDA stream.
@@ -261,6 +269,9 @@ private:
         int active_sh_degree = 0;
     };
 
+    // Derived entirely from seed, epoch and view count. Never serialized.
+    mutable std::vector<std::size_t> view_order_;
+    mutable uint64_t view_epoch_ = 0;
     void flush_sh() const;
     zt::Tensor pending_sh_;
     Trainer(TrainingOptions options, int max_sh_degree, State state);

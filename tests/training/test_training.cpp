@@ -541,6 +541,46 @@ TEST(TrainingSchedule, ScalesOnceAndSeparatesGrowthFromPruning) {
     EXPECT_ANY_THROW(zsplat::training_preset(Preset::Mrnf, -1));
 }
 
+TEST_F(TrainingTest, MrnfShuffleCoversEveryViewAndRebuildsAfterResume) {
+    const zt::Device cpu(zt::kCPU);
+    auto options = zsplat::training_preset(Preset::Mrnf);
+    options.training_views = 17;
+    options.seed = 42;
+    const auto cloud = test_cloud(cpu, 3);
+    const zsplat::Trainer trainer(cloud, options);
+    EXPECT_ANY_THROW(trainer.sample_view(0));
+    auto epoch = [](const zsplat::Trainer& t, uint64_t offset) {
+        std::vector<std::size_t> order;
+        for (uint64_t i = 0; i < 17; ++i)
+            order.push_back(t.sample_view(17, offset + i));
+        return order;
+    };
+    const auto first = epoch(trainer, 0);
+    const auto second = epoch(trainer, 17);
+    EXPECT_NE(first, second);
+    for (auto order : {first, second}) {
+        std::sort(order.begin(), order.end());
+        for (std::size_t i = 0; i < order.size(); ++i) EXPECT_EQ(order[i], i);
+    }
+    EXPECT_EQ(trainer.sample_view(1, 17), 0u);
+    EXPECT_EQ(trainer.sample_view(17), first.front());
+    trainer.save_checkpoint(path_.string());
+    const auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_TRUE(restored.options().use_mrnf_updates());
+    EXPECT_EQ(epoch(restored, 17), second);
+    EXPECT_EQ(epoch(restored, 0), first);
+
+    // The V10 policy uses independent draws with replacement, like Vanilla.
+    options.legacy_mrnf_updates = true;
+    zsplat::Trainer(cloud, options).save_checkpoint(path_.string());
+    const auto old = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+    EXPECT_FALSE(old.options().use_mrnf_updates());
+    auto vanilla = zsplat::training_preset(Preset::Vanilla);
+    vanilla.seed = options.seed;
+    EXPECT_EQ(epoch(old, 0), epoch(zsplat::Trainer(cloud, vanilla), 0));
+    EXPECT_NE(epoch(old, 0), first);
+}
+
 TEST_F(TrainingTest, BenchmarkSplitAndSeed) {
     const zt::Device cpu(zt::kCPU);
     zsplat::ColmapTrainingConfig config;

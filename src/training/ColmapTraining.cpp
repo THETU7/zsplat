@@ -386,7 +386,11 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         return hooks.stop_requested && hooks.stop_requested();
     };
     if (stopped()) return {};
-    auto settings = resolve_training(config, camera_extent(views, held));
+    auto extent = camera_extent(views, held);
+    if (config.preset == "mrnf" &&
+        (config.density_policy.empty() || config.density_policy == "mrnf"))
+        extent = mrnf_scene_extent(scene.points, extent);
+    auto settings = resolve_training(config, extent);
     ZT_CHECK(config.checkpoint.empty() ||
                  (config.mip_variance == 0 && !config.smooth_3d &&
                   !config.stop_the_pop_binning.has_value()),
@@ -400,11 +404,13 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         for (size_t i = held; i < views.size(); ++i)
             settings.smoothing_views.push_back(views[i].camera);
     }
+    const auto initialize =
+        settings.use_mrnf_updates() ? init_mrnf_from_points : init_from_points;
     auto trainer = config.checkpoint.empty()
-                       ? Trainer(upload(init_from_points(scene.points,
-                                                         3,
-                                                         settings.init_scale,
-                                                         settings.init_opacity),
+                       ? Trainer(upload(initialize(scene.points,
+                                                   3,
+                                                   settings.init_scale,
+                                                   settings.init_opacity),
                                         config.device),
                                  settings)
                        : std::move(*restored);
@@ -453,8 +459,7 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
             (step % 1000 == 0 || step == settings.grow_until ||
              step == settings.densify_until || step == config.steps);
         if (decoder.enabled() && !evaluate && i + 1 < config.steps) {
-            const auto next = detail::sample_view(
-                trainer.options().seed, step, views.size() - held);
+            const auto next = trainer.sample_view(views.size() - held, 1);
             const auto& upcoming = views[held + next];
             decoder.prefetch((config.images / upcoming.name).string(),
                              upcoming.camera.intrinsics());

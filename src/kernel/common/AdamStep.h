@@ -21,11 +21,15 @@ inline AdamStep adam_step(float rate, uint64_t iteration) {
 }
 
 // The rasterizer permits contraction; preserve each FP32 rounding of Adam.
-ZSPLAT_HOST_DEVICE inline float adam_update(
-    float parameter, float& m, float& v, float grad, AdamStep step) {
+ZSPLAT_HOST_DEVICE inline float adam_update(float parameter,
+                                            float& m,
+                                            float& v,
+                                            float grad,
+                                            AdamStep step,
+                                            float epsilon = 1e-8F) {
     m = add_rn(mul_rn(kBeta1, m), mul_rn(1.F - kBeta1, grad));
     v = add_rn(mul_rn(kBeta2, v), mul_rn(1.F - kBeta2, mul_rn(grad, grad)));
     return parameter -
-           mul_rn(step.step_size, m) / (sqrtf(v / step.correction2) + 1e-8F);
+           mul_rn(step.step_size, m) / (sqrtf(v / step.correction2) + epsilon);
 }
 }  // namespace zsplat::kernel::common

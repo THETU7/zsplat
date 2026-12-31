@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <utility>
@@ -13,6 +14,7 @@
 #include "Appearance.h"
 #include "density/Density.h"
 #include "kernel/Adam.h"
+#include "kernel/common/Sampling.h"
 #include "kernel/Density.h"
 #include "kernel/Photometric.h"
 #include "kernel/Raster.h"
@@ -156,17 +158,34 @@ GaussianCloud TrainingEvaluation::host_cloud(const Trainer& t) {
                          t.max_sh_degree_);
 }
 
-std::size_t Trainer::sample_view(std::size_t view_count) const {
-    return detail::sample_view(options_.seed, state_.iteration, view_count);
-}
-
-std::size_t detail::sample_view(uint64_t seed,
-                                uint64_t iteration,
-                                std::size_t view_count) {
+std::size_t Trainer::sample_view(std::size_t view_count,
+                                 uint64_t lookahead) const {
     ZT_CHECK(view_count != 0, "training requires at least one view");
-    std::mt19937_64 random(seed + iteration);
-    return std::uniform_int_distribution<std::size_t>(0,
-                                                      view_count - 1)(random);
+    ZT_CHECK(lookahead <= std::numeric_limits<uint64_t>::max() - iteration(),
+             "view sampling would overflow");
+    const auto step = iteration() + lookahead;
+    if (!options_.use_mrnf_updates()) {
+        std::mt19937_64 random(options_.seed + step);
+        return std::uniform_int_distribution<std::size_t>(
+            0, view_count - 1)(random);
+    }
+    const auto epoch = step / view_count;
+    if (view_order_.size() != view_count || view_epoch_ != epoch) {
+        view_order_.resize(view_count);
+        std::iota(view_order_.begin(), view_order_.end(), std::size_t{0});
+        // Match LichtFeld's seeded Fisher-Yates draws. Reject the incomplete
+        // last bucket so that modulo reduction cannot favour early views.
+        std::mt19937_64 random(
+            kernel::common::sample_seed(options_.seed, epoch));
+        for (auto n = view_count; n > 1; --n) {
+            const auto limit = random.max() / n * n;
+            auto value = random();
+            while (value >= limit) value = random();
+            std::swap(view_order_[n - 1], view_order_[value % n]);
+        }
+        view_epoch_ = epoch;
+    }
+    return view_order_[step % view_count];
 }
 
 float Trainer::exposure_gain(int64_t id) const {
@@ -372,7 +391,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         maps,
                         factor_sh && !fused_sh ? &sh_factors : nullptr,
                         fused_sh ? Mode::DeferredSH : fallback,
-                        work);
+                        work,
+                        options_.use_mrnf_updates());
     image_gradient = {};
     maps = {};
     const bool mrnf = control.maps && options_.adaptive_mrnf();
@@ -484,6 +504,10 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                             radii);
             continue;
         }
+        // Avoid damping small MRNF geometry and base color gradients.
+        // Higher SH bands keep the same epsilon as packed SH replay.
+        const float epsilon =
+            options_.use_mrnf_updates() && i != kShRest ? 1e-15F : 1e-8F;
         kernel::adam(next.parameters[i],
                      next.first[i],
                      next.second[i],
@@ -491,7 +515,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                      schedule.rates[i],
                      next.iteration,
                      detach,
-                     radii);
+                     radii,
+                     epsilon);
     }
     const auto seed = options_.seed + next.iteration;
     if (mrnf) {

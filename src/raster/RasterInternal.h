@@ -72,7 +72,8 @@ struct RasterForward {
 struct RasterBackward {
     // When requested, replace sh_rest with [N,6] factors for Adam.
     // Each row holds dRGB followed by the view direction.
-    // DeferredSH stores dRGB in sh_dc and only geometry in means.
+    // DeferredSH stores dRGB after the clamp derivative in sh_dc and only
+    // geometry in means. Training can allow recovery of negative channels.
     // Finish both with backward_sh_adam before updating any other group.
     enum class Mode { Dense, Masked, DeferredSH };
     // With a workspace, means2D, density_scores and density_stats use
@@ -90,7 +91,8 @@ struct RasterBackward {
                     const zt::Tensor& maps,
                     zt::Tensor* sh_factors,
                     Mode mode = Mode::Dense,
-                    RasterWorkspace* work = nullptr);
+                    RasterWorkspace* work = nullptr,
+                    bool recover_color = false);
 };
 
 }  // namespace zsplat

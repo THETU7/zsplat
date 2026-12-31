@@ -24,7 +24,8 @@ void adam(zt::Tensor& parameter,
           float rate,
           uint64_t iteration,
           bool stage,
-          const zt::Tensor* radii = nullptr);
+          const zt::Tensor* radii = nullptr,
+          float epsilon = 1e-8F);
 
 // Degree-three storage, with active coefficients in {3, 8, 15}.
 // Each [N, 6] row holds the RGB derivative and view direction.

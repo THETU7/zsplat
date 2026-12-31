@@ -102,20 +102,12 @@ public:
         }
     }
 
-    // Mean squared distance from original point `index` to its nearest
-    // `k <= 3` other points, or to all others when fewer exist.
-    double mean_squared_distance(int64_t index, int k) const {
+    template<bool Mrnf>
+    Nearest3 neighbors(int64_t index) const {
         const int64_t slot = positions_[static_cast<size_t>(index)];
-        const float* q =
-            xyz_ + 3 * static_cast<size_t>(slots_[static_cast<size_t>(slot)]);
         Nearest3 nearest;
-        collect(1, q, slot, nearest);
-        const int found = std::min(k, nearest.found);
-        double sum = 0.0;
-        for (int i = 0; i < found; ++i) {
-            sum += nearest.d2[static_cast<size_t>(i)];
-        }
-        return found == 0 ? 0.0 : sum / found;
+        collect<Mrnf>(1, point(slot), slot, nearest);
+        return nearest;
     }
 
 private:
@@ -171,6 +163,7 @@ private:
         }
     }
 
+    template<bool Mrnf>
     void collect(int64_t node,
                  const float* q,
                  int64_t self_slot,
@@ -187,15 +180,19 @@ private:
             const float dx = q[0] - p[0];
             const float dy = q[1] - p[1];
             const float dz = q[2] - p[2];
-            nearest.offer(dx * dx + dy * dy + dz * dz);
+            // Match the fused squared-distance accumulation of MRNF seeds.
+            if constexpr (Mrnf)
+                nearest.offer(std::fma(dz, dz, std::fma(dy, dy, dx * dx)));
+            else
+                nearest.offer(dx * dx + dy * dy + dz * dz);
         }
         const float diff =
             q[static_cast<size_t>(n.axis)] - p[static_cast<size_t>(n.axis)];
         const int64_t near_child = diff < 0 ? n.left : n.right;
         const int64_t far_child = diff < 0 ? n.right : n.left;
-        collect(near_child, q, self_slot, nearest);
+        collect<Mrnf>(near_child, q, self_slot, nearest);
         if (diff * diff <= nearest.worst()) {
-            collect(far_child, q, self_slot, nearest);
+            collect<Mrnf>(far_child, q, self_slot, nearest);
         }
     }
 
@@ -205,12 +202,32 @@ private:
     std::vector<Node> nodes_;
 };
 
-}  // namespace
+// Order statistics are computed on a copy, preserving the input row IDs.
+std::array<float, 3> sorted_spans(const float* xyz,
+                                  int64_t count,
+                                  int64_t low,
+                                  int64_t high) {
+    std::vector<float> values(static_cast<size_t>(count));
+    std::array<float, 3> spans{};
+    for (size_t axis = 0; axis < 3; ++axis) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = xyz[3 * i + axis];
+            ZT_CHECK(std::isfinite(values[i]), "nonfinite MRNF seed position");
+        }
+        auto lo = values.begin() + low, hi = values.begin() + high;
+        std::nth_element(values.begin(), hi, values.end());
+        std::nth_element(values.begin(), lo, hi);
+        spans[axis] = *hi - *lo;
+    }
+    std::sort(spans.begin(), spans.end());
+    return spans;
+}
 
-GaussianCloud init_from_points(const SparsePoints& points,
-                               int sh_degree,
-                               float scale_multiplier,
-                               float opacity) {
+GaussianCloud initialize(const SparsePoints& points,
+                         int sh_degree,
+                         float scale_multiplier,
+                         float opacity,
+                         bool mrnf) {
     ZT_CHECK(std::isfinite(scale_multiplier) && scale_multiplier > 0 &&
                  opacity > 0 && opacity < 1,
              "invalid initial scale or opacity");
@@ -245,13 +262,29 @@ GaussianCloud init_from_points(const SparsePoints& points,
         rotation_ptr[4 * n] = 1.0F;  // Identity quaternion, wxyz.
     }
 
-    // Log scales come from the mean squared distance to the 3 nearest
-    // points; a lone point falls back to the reference's 1e-7 clamp.
-    if (count > 1) {
+    if (mrnf && count >= 3) {
+        const auto spans = sorted_spans(xyz, count, count / 8, count * 7 / 8);
+        const auto cap = std::max(.001F, .1F * spans[1]);
         const KdTree tree(xyz, count);
         for (int64_t n = 0; n < count; ++n) {
-            const double dist2 =
-                std::max(tree.mean_squared_distance(n, 3), 1e-7);
+            const auto nearest = tree.neighbors<true>(n);
+            const auto last = static_cast<size_t>(nearest.found - 1);
+            const float distance = .25F * (std::sqrt(nearest.d2[last]) +
+                                           std::sqrt(nearest.d2[last - 1]));
+            const auto scale = std::clamp(distance, .001F, cap);
+            std::fill_n(scale_ptr + 3 * n,
+                        3,
+                        static_cast<float>(std::log(double(scale))));
+        }
+        scale_multiplier /= .1F;
+    } else if (count > 1) {
+        // Reference initialization uses the RMS of up to three neighbours.
+        const KdTree tree(xyz, count);
+        for (int64_t n = 0; n < count; ++n) {
+            const auto nearest = tree.neighbors<false>(n);
+            const double sum = std::accumulate(
+                nearest.d2.begin(), nearest.d2.begin() + nearest.found, 0.0);
+            const double dist2 = std::max(sum / nearest.found, 1e-7);
             const float log_scale = static_cast<float>(0.5 * std::log(dist2));
             scale_ptr[3 * n] = log_scale;
             scale_ptr[3 * n + 1] = log_scale;
@@ -275,6 +308,37 @@ GaussianCloud init_from_points(const SparsePoints& points,
                          sh_dc,
                          sh_rest,
                          sh_degree);
+}
+
+}  // namespace
+
+GaussianCloud init_from_points(const SparsePoints& points,
+                               int sh_degree,
+                               float scale_multiplier,
+                               float opacity) {
+    return initialize(points, sh_degree, scale_multiplier, opacity, false);
+}
+
+GaussianCloud init_mrnf_from_points(const SparsePoints& points,
+                                    int sh_degree,
+                                    float scale_multiplier,
+                                    float opacity) {
+    return initialize(points, sh_degree, scale_multiplier, opacity, true);
+}
+
+float mrnf_scene_extent(const SparsePoints& points, float fallback) {
+    check_points(points);
+    ZT_CHECK(std::isfinite(fallback) && fallback > 0,
+             "invalid fallback extent");
+    const auto count = points.xyz.size(0);
+    if (count < 3) return fallback;
+    // Position updates use 10th and 90th percentiles of the initial cloud.
+    // The scale cap above uses a different (75%) interval.
+    const auto last = count - 1;
+    const auto spans = sorted_spans(
+        points.xyz.data_ptr<float>(), count, last / 10, last * 9 / 10);
+    const auto extent = spans[1] > 0 ? spans[1] : spans[2];
+    return std::isfinite(extent) && extent > 0 ? extent : fallback;
 }
 
 }  // namespace zsplat

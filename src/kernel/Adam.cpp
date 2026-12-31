@@ -36,11 +36,19 @@ void adam(zt::Tensor& parameter,
           float rate,
           uint64_t iteration,
           bool stage,
-          const zt::Tensor* radii) {
+          const zt::Tensor* radii,
+          float epsilon) {
 #ifdef BUILD_CUDA_MODULE
     if (parameter.device().is_cuda())
-        return cuda::adam(
-            parameter, first, second, gradient, rate, iteration, stage, radii);
+        return cuda::adam(parameter,
+                          first,
+                          second,
+                          gradient,
+                          rate,
+                          iteration,
+                          stage,
+                          radii,
+                          epsilon);
 #endif
     ZT_LOG_ERROR("adam: unsupported device {}", parameter.device().string());
 }

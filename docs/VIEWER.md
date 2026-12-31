@@ -288,7 +288,10 @@ MRNF 默认 5,000,000，IGS+ 默认 4,000,000，其他预设默认 1,000,000。
 `densify_interval` 和 `opacity_reset_interval` 为 0 时分别关闭增密调整和不透明度重置。
 `grow_fraction` 取 (0, 1]，用于 MRNF 和 MCMC 增长。裁剪阈值 `min_opacity`
 须小于 `reset_opacity`。位置学习率 `means_lr` 和 `means_lr_end` 按场景尺度归一化，
-训练时乘以场景尺度。legacy 不支持初始化参数、`grow_until`、`grow_fraction`、
+训练时乘以场景尺度。新 MRNF 任务取稀疏点云各轴第 10 到第 90 百分位跨度的中位数。
+共线时取最大跨度，退化或少于三个点时回退到相机范围。其他预设仍按相机范围计算。
+MRNF 的 `init_scale` 默认为 0.1，此时初始尺度由两近邻距离决定。
+legacy 不支持初始化参数、`grow_until`、`grow_fraction`、
 终值学习率和 `late_factor`。
 
 空闲时可用 `training.set_parameters` 修改新训练面板，例如

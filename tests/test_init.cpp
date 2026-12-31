@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -35,6 +36,65 @@ TEST(InitTest, AppliesPresetScaleAndOpacity) {
     EXPECT_FLOAT_EQ(cloud.opacity_logits().data_ptr<float>()[0], 0);
     EXPECT_ANY_THROW(zsplat::init_from_points(points, 3, 0, .5F));
     EXPECT_ANY_THROW(zsplat::init_from_points(points, 3, 1, 1));
+}
+
+TEST(InitTest, MrnfUsesTwoNearestDistancesAndRobustBounds) {
+    // The central 75% spans ranks 1..8 on each axis. Its median span is
+    // 50, so the distant last point cannot start with a scale above 5.
+    const auto points =
+        make_points({0,  0,  0, 1,  0,  0, 3,  0,  0, 10, 5,  0, 20,  10,  0,
+                     30, 20, 0, 40, 30, 0, 50, 40, 0, 60, 50, 0, 990, 990, 0},
+                    std::vector<uint8_t>(30, 128));
+    for (float multiplier : {.1F, .2F}) {
+        auto cloud = zsplat::init_mrnf_from_points(points, 2, multiplier, .5F);
+        EXPECT_EQ(cloud.sh_degree(), 2);
+        EXPECT_FLOAT_EQ(cloud.opacity_logits().data_ptr<float>()[0], 0);
+        const auto scales = cloud.log_scales().exp();
+        const auto* s = scales.data_ptr<float>();
+        const auto ratio = multiplier / .1F;
+        for (int axis = 0; axis < 3; ++axis) {
+            EXPECT_NEAR(s[axis], ratio, 1e-6);
+            EXPECT_NEAR(s[3 + axis], .75F * ratio, 1e-6);
+            EXPECT_NEAR(s[6 + axis], 1.25F * ratio, 1e-6);
+            EXPECT_NEAR(s[27 + axis], 5.F * ratio, 2e-6);
+        }
+    }
+}
+
+TEST(InitTest, MrnfLearningRatesUsePointSpanWithoutOutliers) {
+    std::vector<float> xyz;
+    for (int i = -5; i <= 5; ++i) {
+        const float x = std::abs(i) < 5 ? float(i) : 1000.F * float(i);
+        xyz.insert(xyz.end(), {x, 3.F * x, 2.F * x});
+    }
+    auto points = make_points(xyz, std::vector<uint8_t>(33));
+    EXPECT_FLOAT_EQ(zsplat::mrnf_scene_extent(points), 16.F);
+    points.xyz.slice(1, 1, 3).fill_(0.F);
+    EXPECT_FLOAT_EQ(zsplat::mrnf_scene_extent(points), 8.F);
+    points.xyz.fill_(0.F);
+    EXPECT_FLOAT_EQ(zsplat::mrnf_scene_extent(points, 7.F), 7.F);
+    EXPECT_ANY_THROW(zsplat::mrnf_scene_extent(points, 0.F));
+}
+
+TEST(InitTest, MrnfHandlesTinyAndDegenerateSeeds) {
+    using zsplat::init_mrnf_from_points;
+    for (int n : {0, 1, 2}) {
+        auto points =
+            make_points(std::vector<float>(3 * n), std::vector<uint8_t>(3 * n));
+        auto actual = init_mrnf_from_points(points, 0, .1F, .5F);
+        auto expected = zsplat::init_from_points(points, 0, .1F, .5F);
+        ASSERT_EQ(actual.size(), n);
+        for (int i = 0; i < 3 * n; ++i)
+            EXPECT_FLOAT_EQ(actual.log_scales().data_ptr<float>()[i],
+                            expected.log_scales().data_ptr<float>()[i]);
+    }
+    auto points = make_points(std::vector<float>(9), std::vector<uint8_t>(9));
+    auto cloud = init_mrnf_from_points(points, 0, .1F, .5F);
+    for (int i = 0; i < 9; ++i)
+        EXPECT_FLOAT_EQ(cloud.log_scales().data_ptr<float>()[i],
+                        std::log(.001F));
+    points.xyz.data_ptr<float>()[0] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_ANY_THROW(init_mrnf_from_points(points, 0, .1F, .5F));
 }
 
 TEST(InitTest, CopiesCentersAndConvertsColors) {

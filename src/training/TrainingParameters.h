@@ -171,7 +171,8 @@ inline constexpr TrainingParameter training_parameters[] = {
      "Initial scale",
      ParameterGroup::Initialization,
      &TrainingOptions::init_scale,
-     "Positive multiplier for initial Gaussian scales.",
+     "Initial scale multiplier. MRNF uses 0.1 for the default two-neighbor "
+     "scales.",
      true},
     {"init_opacity",
      "Initial opacity",

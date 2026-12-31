@@ -118,7 +118,8 @@ void launch_backward(const RenderContext& context,
                      const zt::Tensor& coverage,
                      RasterBackward::Density density,
                      bool deferred,
-                     RasterWorkspace* work) {
+                     RasterWorkspace* work,
+                     bool recover_color) {
 #ifdef BUILD_CUDA_MODULE
     if (means.device().is_cuda())
         return cuda::launch_backward(context,
@@ -133,7 +134,8 @@ void launch_backward(const RenderContext& context,
                                      coverage,
                                      density,
                                      deferred,
-                                     work);
+                                     work,
+                                     recover_color);
 #endif
     ZT_LOG_ERROR("launch_backward: unsupported device {}",
                  means.device().string());

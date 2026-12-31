@@ -31,11 +31,11 @@ __device__ void apply(Buffers src,
                       Buffers dst,
                       int64_t i,
                       float grad,
-                      float step_size,
-                      float correction2) {
+                      common::AdamStep step,
+                      float epsilon) {
     float m = src.first[i], v = src.second[i];
-    dst.parameter[i] = common::adam_update(
-        src.parameter[i], m, v, grad, {step_size, correction2});
+    dst.parameter[i] =
+        common::adam_update(src.parameter[i], m, v, grad, step, epsilon);
     dst.first[i] = m;
     dst.second[i] = v;
 }
@@ -52,6 +52,7 @@ __global__ void update_bf16(const float* in,
                             int64_t count,
                             int width,
                             common::AdamStep step,
+                            float epsilon,
                             uint64_t iteration,
                             const int* radii) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -59,7 +60,7 @@ __global__ void update_bf16(const float* in,
     const float g = radii && !radii[i / width] ? 0.F : gradient[i];
     float m = __uint_as_float(unsigned(first[i]) << 16);
     float v = __uint_as_float(unsigned(second[i]) << 16);
-    out[i] = common::adam_update(in[i], m, v, g, step);
+    out[i] = common::adam_update(in[i], m, v, g, step, epsilon);
     const unsigned noise = sh_noise(i, iteration);
     m_out[i] = uint16_t((__float_as_uint(m) + (noise & 65535U)) >> 16);
     v_out[i] = uint16_t((__float_as_uint(v) + (noise >> 16)) >> 16);
@@ -71,8 +72,8 @@ __global__ void update(Buffers src,
                        int64_t count,
                        int width,
                        int active,
-                       float step_size,
-                       float correction2,
+                       common::AdamStep step,
+                       float epsilon,
                        const int* radii) {
     const int64_t i =
         static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -90,7 +91,7 @@ __global__ void update(Buffers src,
 
     const auto row = width == 3 ? i / 3 : width == 4 ? i / 4 : i;
     const float grad = radii && radii[row] == 0 ? 0.F : gradient[g];
-    apply(src, dst, i, grad, step_size, correction2);
+    apply(src, dst, i, grad, step, epsilon);
 }
 
 // One warp reconstructs the basis for a tile of rows. The entire block
@@ -101,8 +102,7 @@ __global__ void update_sh(Buffers src,
                           const float* factors,
                           int64_t rows,
                           int active,
-                          float step_size,
-                          float correction2,
+                          common::AdamStep step,
                           const int* radii) {
     __shared__ float tile[kRows][18];
     const int thread = static_cast<int>(threadIdx.x);
@@ -140,7 +140,7 @@ __global__ void update_sh(Buffers src,
         // still decay their moments and apply the residual update.
         const float grad =
             __fmul_rn(tile[row][3 + col / 3], tile[row][col % 3]);
-        apply(src, dst, i, grad, step_size, correction2);
+        apply(src, dst, i, grad, step, 1e-8F);
     }
 }
 
@@ -181,7 +181,8 @@ void adam_impl(zt::Tensor& parameter,
                float rate,
                uint64_t iteration,
                bool stage,
-               const zt::Tensor* radii) {
+               const zt::Tensor* radii,
+               float epsilon = 1e-8F) {
     if (rate == 0.F || !gradient.numel()) return;
     const zt::CUDAScopedDevice guard(parameter.device());
     const auto rows = parameter.size(0);
@@ -231,6 +232,7 @@ void adam_impl(zt::Tensor& parameter,
             parameter.numel(),
             width,
             step,
+            epsilon,
             iteration,
             radii ? radii->data_ptr<int>() : nullptr);
     } else {
@@ -248,8 +250,7 @@ void adam_impl(zt::Tensor& parameter,
                 gradient.data_ptr<float>(),
                 rows,
                 active,
-                step.step_size,
-                step.correction2,
+                step,
                 radii ? radii->data_ptr<int>() : nullptr);
         } else {
             const auto blocks = static_cast<unsigned>(
@@ -261,8 +262,8 @@ void adam_impl(zt::Tensor& parameter,
                 parameter.numel(),
                 width,
                 active,
-                step.step_size,
-                step.correction2,
+                step,
+                epsilon,
                 radii ? radii->data_ptr<int>() : nullptr);
         }
     }
@@ -318,9 +319,18 @@ void adam(zt::Tensor& parameter,
           float rate,
           uint64_t iteration,
           bool stage,
-          const zt::Tensor* radii) {
-    adam_impl(
-        parameter, first, second, gradient, 0, rate, iteration, stage, radii);
+          const zt::Tensor* radii,
+          float epsilon) {
+    adam_impl(parameter,
+              first,
+              second,
+              gradient,
+              0,
+              rate,
+              iteration,
+              stage,
+              radii,
+              epsilon);
 }
 
 void adam_sh(zt::Tensor& parameter,

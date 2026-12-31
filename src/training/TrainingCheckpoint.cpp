@@ -34,6 +34,9 @@ constexpr std::array<char, 8> kMagicV16{'Z', 'S', 'T', 'R', 'A', 'I', '1', '6'};
 constexpr std::array<char, 8> kMagicV15{'Z', 'S', 'T', 'R', 'A', 'I', '1', '5'};
 constexpr std::array<char, 8> kMagicV17{'Z', 'S', 'T', 'R', 'A', 'I', '1', '7'};
 constexpr std::array<char, 8> kMagicV18{'Z', 'S', 'T', 'R', 'A', 'I', '1', '8'};
+// Same payload as V10. The tag selects the sampling, SH gradient and Adam
+// rules.
+constexpr std::array<char, 8> kMagicV19{'Z', 'S', 'T', 'R', 'A', 'I', '1', '9'};
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -224,10 +227,11 @@ void Trainer::save_checkpoint(const std::string& path) const {
         }
     }
     write_value(stream,
-                options_.scheduled_igs()   ? kMagicV12
-                : options_.multi_mcmc()    ? kMagicV11
-                : options_.adaptive_mrnf() ? kMagicV10
-                                           : magic);
+                options_.scheduled_igs()      ? kMagicV12
+                : options_.multi_mcmc()       ? kMagicV11
+                : options_.use_mrnf_updates() ? kMagicV19
+                : options_.adaptive_mrnf()    ? kMagicV10
+                                              : magic);
     write_value(stream, state_.iteration);
     write_value(stream, static_cast<int32_t>(max_sh_degree_));
     write_value(stream, static_cast<int32_t>(state_.active_sh_degree));
@@ -445,7 +449,8 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         }
         read_value(stream, magic);
     }
-    const bool adaptive = magic == kMagicV10;
+    options.legacy_mrnf_updates = magic == kMagicV10;
+    const bool adaptive = options.legacy_mrnf_updates || magic == kMagicV19;
     const bool multi = magic == kMagicV11;
     const bool igs = magic == kMagicV12;
     if (adaptive || multi || igs) magic = kMagicV9;

@@ -13,6 +13,11 @@ CLI、Viewer、MCP 共用 [train_colmap](../src/training/ColmapTraining.cpp)。
 时启用，`0` 使用同步路径，其他值报错。只有一步的任务无需预取。
 压缩缓存独立控制，`ZSPLAT_JPEG_CACHE_MIB=0` 时仍可预取。
 
+编译时若 nvJPEG 提供 `NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION`，同步读取、
+预取和留出评测统一在恢复子采样色度时插值。4:2:0 图像的彩色边缘因此更接近
+LichtFeld 使用的 libjpeg 解码结果。较老的 CUDA 工具包沿用默认解码。
+该设置也适用于续训，旧分数的对比见 [Room 与 Bicycle 复测](EXPOSURE.md#mrnf-画质复测)。
+
 ```sh
 ZSPLAT_JPEG_PREFETCH=0 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_4" build-cuda/sync 600
 ZSPLAT_JPEG_PREFETCH=1 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_4" build-cuda/resume 200 build-cuda/sync/training.ckpt

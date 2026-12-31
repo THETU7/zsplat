@@ -69,6 +69,16 @@ protected:
     std::string image(const char* name,
                       const zsplat::PinholeIntrinsics& d,
                       int color) const {
+        auto pixels =
+            zt::full({3, d.height, d.width},
+                     color,
+                     zt::TensorOptions().dtype(zt::kByte).device(device));
+        return encode(name, pixels, NVJPEG_CSS_444);
+    }
+
+    std::string encode(const char* name,
+                       zt::Tensor pixels,
+                       nvjpegChromaSubsampling_t subsampling) const {
         using zsplat::detail::check_jpeg;
         nvjpegHandle_t handle{};
         check_jpeg(nvjpegCreateSimple(&handle), name);
@@ -85,26 +95,23 @@ protected:
         std::unique_ptr<nvjpegEncoderParams,
                         decltype(&nvjpegEncoderParamsDestroy)>
             settings(params, nvjpegEncoderParamsDestroy);
-        check_jpeg(nvjpegEncoderParamsSetSamplingFactors(
-                       params, NVJPEG_CSS_444, stream),
-                   name);
-        auto pixels =
-            zt::full({3, d.height, d.width},
-                     color,
-                     zt::TensorOptions().dtype(zt::kByte).device(device));
+        check_jpeg(
+            nvjpegEncoderParamsSetSamplingFactors(params, subsampling, stream),
+            name);
+        const auto height = pixels.size(1), width = pixels.size(2);
         nvjpegImage_t input{};
         for (int c = 0; c < 3; ++c) {
             input.channel[c] =
-                pixels.data_ptr<uint8_t>() + (c * d.width * d.height);
-            input.pitch[c] = static_cast<size_t>(d.width);
+                pixels.data_ptr<uint8_t>() + (c * width * height);
+            input.pitch[c] = static_cast<size_t>(width);
         }
         check_jpeg(nvjpegEncodeImage(handle,
                                      state,
                                      params,
                                      &input,
                                      NVJPEG_INPUT_RGB,
-                                     static_cast<int>(d.width),
-                                     static_cast<int>(d.height),
+                                     static_cast<int>(width),
+                                     static_cast<int>(height),
                                      stream),
                    name);
         size_t n = 0;
@@ -123,6 +130,30 @@ protected:
         return path;
     }
 };
+
+#ifdef NVJPEG_FLAGS_UPSAMPLING_WITH_INTERPOLATION
+TEST_F(JpegPrefetchTest, InterpolatesSubsampledChromaAcrossColorEdges) {
+    // Equal luminance on both sides of a chroma block boundary. With
+    // nearest upsampling the two middle pixels copy their outer neighbors.
+    auto rgb = zt::full({3, small.height, small.width},
+                        80,
+                        zt::TensorOptions().dtype(zt::kByte).device(device));
+    rgb[0].slice(1, 0, 16).fill_(160);
+    rgb[1].slice(1, 16, small.width).fill_(121);
+    const auto path = encode("edge.jpg", rgb, NVJPEG_CSS_420);
+    zsplat::JpegCache cache(4096);
+    JpegDecoder decoder(cache, device, true);
+    auto image = decoder.load(path, small);
+    decoder.prefetch(path, small);
+    auto prefetched = decoder.load(path, small);
+    EXPECT_EQ((image - prefetched).abs().max().item<float>(), 0.F);
+    const auto red = image[0][8].cpu();
+    const float* row = red.data_ptr<float>();
+    EXPECT_GT(row[14] - row[15], .04F);
+    EXPECT_GT(row[15] - row[16], .08F);
+    EXPECT_GT(row[16] - row[17], .04F);
+}
+#endif
 
 TEST_F(JpegPrefetchTest, ReusesAndResizesSlotsOnCallerStream) {
     auto a = image("a.jpg", small, 30);

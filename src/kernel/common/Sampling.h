@@ -8,13 +8,17 @@
 namespace zsplat::kernel::common {
 constexpr double kPi = 3.1415926535897931;
 
+ZSPLAT_HOST_DEVICE inline uint64_t sample_seed(uint64_t seed, uint64_t index) {
+    uint64_t x = seed + 0x9e3779b97f4a7c15ULL * index;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
 // Exponential races give weighted sampling without replacement. The draw
 // depends only on the checkpointed seed, iteration and source row.
 ZSPLAT_HOST_DEVICE inline double race(int i, uint64_t seed, float score) {
-    uint64_t x = seed + 0x9e3779b97f4a7c15ULL * (i + 1ULL);
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    x ^= x >> 31;
+    const auto x = sample_seed(seed, i + 1ULL);
     return -log((static_cast<double>(x >> 12) + 0.5) * 0x1p-52) / score;
 }
 ZSPLAT_HOST_DEVICE inline double normal_draw(int i, int axis, uint64_t seed) {
