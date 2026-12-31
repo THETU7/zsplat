@@ -26,6 +26,7 @@ namespace zsplat {
 Trainer::Trainer(const GaussianCloud& initial, TrainingOptions options)
     : options_(options), max_sh_degree_(initial.sh_degree()) {
     detail::validate_options(options_);
+    cache_grids_ = correction() && use_grid_cache();
     state_.initial_rows = initial.size();
     state_.parameters = {initial.means().clone(),
                          initial.log_scales().clone(),
@@ -169,9 +170,18 @@ std::size_t detail::sample_view(uint64_t seed,
 }
 
 float Trainer::exposure_gain(int64_t id) const {
+    if (correction()) {
+        auto row = frame_table_.lookup(id);
+        return row.defined()
+                   ? std::exp2(row.slice(0, 0, 1).slice(1, 0, 1).item<float>())
+                   : 1.F;
+    }
     if (options_.uses_isp()) {
         auto it = frames_.find(id);
-        return it == frames_.end() ? 1.F : std::exp2(it->second.values[0]);
+        return it == frames_.end() ? 1.F
+                                   : std::exp2(it->second.packed.slice(0, 0, 1)
+                                                   .slice(1, 0, 1)
+                                                   .item<float>());
     }
     auto it = exposures_.find(id);
     return it == exposures_.end() ? 1.F : std::exp(it->second.log_gain);
@@ -282,14 +292,24 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                             context.size > 0;
     const auto control = density_step(options_, next.iteration, collecting);
     detail::training_phase("loss");
+    zt::Tensor raw_gradient;
+    auto* error = control.contrast ? &contrast : nullptr;
     const auto loss =
-        kernel::training_photometric(image,
-                                     target,
-                                     options_.dssim_weight,
-                                     image_gradient,
-                                     control.contrast ? &contrast : nullptr,
-                                     workspace.scratch);
-    result.photometric = loss.item<float>();
+        correction() ? kernel::correction_photometric(image,
+                                                      appearance->input,
+                                                      target,
+                                                      options_.dssim_weight,
+                                                      image_gradient,
+                                                      raw_gradient,
+                                                      error,
+                                                      workspace.scratch)
+                     : kernel::training_photometric(image,
+                                                    target,
+                                                    options_.dssim_weight,
+                                                    image_gradient,
+                                                    error,
+                                                    workspace.scratch);
+    if (!appearance) result.photometric = loss.item<float>();
     if (options_.gradient || options_.fine)
         detail::structure_loss(
             image - target, options_, image_gradient, result);
@@ -310,7 +330,12 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         exposure.log_gain = std::clamp(
             static_cast<float>(exposure.log_gain - delta), -4.F, 4.F);
     }
-    if (appearance) appearance->backward(options_, image_gradient, result);
+    if (appearance)
+        appearance->backward(options_, image_gradient, loss, result);
+    if (raw_gradient.defined()) {
+        image_gradient += raw_gradient;
+        raw_gradient = {};
+    }
     RenderGradients grads;
     zt::Tensor maps;
     if (control.maps) {

@@ -79,12 +79,12 @@ struct Strip {
 // Backward needs five rows/columns of adjoints on either side. Round each
 // halo up to a whole tile so overlapping forward blocks overwrite identical
 // map values and partial sums in their original slots on the same stream.
-template<class Run>
+template<int Adjoints = 3, class Run>
 void for_each_strip(int w, int h, int64_t elements, Run run) {
     static_assert(kBlurRadius <= kSide);
     const bool split_x = w >= h;
     const int size = std::max(w, h);
-    const int fit = int(elements / (3 * std::min(w, h)));
+    const int fit = int(elements / (Adjoints * std::min(w, h)));
     const int step = fit >= size ? size : (fit / kSide - 2) * kSide;
     ZT_CHECK(step > 0, "photometric scratch cannot hold one strip");
     for (int c = 0; c < 3; ++c) {
@@ -129,14 +129,17 @@ struct Channels {
 // Each block handles one RGB plane. The two passes follow the tensor
 // implementation's x-then-y order, including the order of the 11 taps.
 template<int N, class Load>
-__device__ Channels<N> filter(Tile tile, Window window, Load load) {
+__device__ Channels<N> filter(Tile tile,
+                              Window window,
+                              Load load,
+                              Channels<N> padding = {}) {
     __shared__ Channels<N> input[kSpan][kSpan];
     __shared__ Channels<N> horizontal[kSpan][kSide];
     const int t = threadIdx.x;
     for (int i = t; i < kSpan * kSpan; i += kThreads) {
         int x = i % kSpan, y = i / kSpan;
         int p = tile.index(x - kBlurRadius, y - kBlurRadius);
-        input[y][x] = p < 0 ? Channels<N>{} : load(p);
+        input[y][x] = p < 0 ? padding : load(p);
     }
     __syncthreads();
     for (int i = t; i < kSide * kSpan; i += kThreads) {
@@ -255,6 +258,131 @@ __global__ void finish(
         *loss = (1.F - weight) * (total.x * inv) +
                 .5F * weight * (1.F - total.y * inv);
 }
+
+__device__ float smooth(float t) {
+    t = fminf(1.F, fmaxf(0.F, t));
+    return t * t * (3.F - 2.F * t);
+}
+
+// One read of each RGB triplet provides the shared window mask, the
+// one-sided clipping penalty and the corrected image's L1 derivative.
+__global__ void correction_l1(const float* corrected,
+                              const float* target,
+                              int pixels,
+                              CorrectionScale scale,
+                              float* mask,
+                              float* grad,
+                              float* zero_raw,
+                              float* partial) {
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    float loss = 0.F;
+    if (p < pixels) {
+        const float r = target[p], g = target[p + pixels],
+                    b = target[p + 2 * pixels];
+        const float shadow =
+            smooth((14.F - 255.F * fmaxf(r, fmaxf(g, b))) / 8.F);
+        const float highlight =
+            smooth((255.F * fminf(r, fminf(g, b)) - 246.F) / 6.F);
+        const float support = 1.F - shadow - highlight;
+        if (mask) mask[p] = support;
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const int i = p + c * pixels;
+            const float delta = corrected[i] - target[i];
+            const float hinge = delta > 0.F ? .12F * shadow : .15F * highlight;
+            const float sign = (delta > 0.F) - (delta < 0.F);
+            const float derivative =
+                sign * (scale.l1 * support + scale.hinge * hinge);
+            grad[i] = derivative;
+            if (zero_raw) zero_raw[i] = 0.F;
+            loss += derivative * delta;
+        }
+    }
+    const float sum = block_sum(make_float2(loss, 0.F)).x;
+    if (!threadIdx.x) partial[blockIdx.x] = sum;
+}
+
+template<class Layout>
+__global__ void correction_forward(Layout layout,
+                                   Window window,
+                                   const float* corrected,
+                                   const float* raw,
+                                   const float* target,
+                                   const float* mask,
+                                   float scale,
+                                   float* adjoints,
+                                   float* contrast,
+                                   float* partial) {
+    const auto tile = layout.tile();
+    const int offset = tile.channel * tile.width * tile.height;
+    const auto moments = filter<7>(
+        tile,
+        window,
+        [=](int i) {
+            const float m = mask[i - offset];
+            const float r = raw[i], y = target[i];
+            return Channels<7>{{m,
+                                m * corrected[i],
+                                m * r,
+                                m * y,
+                                m * (r * r),
+                                m * (y * y),
+                                m * (r * y)}};
+        },
+        Channels<7>{{1.F}});
+    const int tx = threadIdx.x % kSide, ty = threadIdx.x / kSide;
+    const int p = tile.index(tx, ty);
+    float loss = 0.F;
+    if (p >= 0) {
+        const float support = mask[p - offset];
+        const float inv = 1.F / fmaxf(1e-30F, moments.v[0]);
+        const float x = moments.v[1] * inv, r = moments.v[2] * inv;
+        const float y = moments.v[3] * inv;
+        const float a = x * x + y * y + .0001F;
+        const float b = (moments.v[4] * inv - r * r) +
+                        (moments.v[5] * inv - y * y) + .0009F;
+        const float lum = (2.F * x * y + .0001F) / a;
+        const float cs = (2.F * (moments.v[6] * inv - r * y) + .0009F) / b;
+        if (contrast)
+            contrast[p] =
+                support > 0.F ? fminf(2.F, fmaxf(0.F, 1.F - cs)) : 0.F;
+        loss = scale * support * (1.F - lum * cs);
+        if (adjoints) {
+            const int i = layout.local(tile).index(tx, ty);
+            const float f = support * inv;
+            const float gain = f * (2.F * lum / b);
+            adjoints[4LL * i] = f * (2.F * cs * (y - x * lum) / a);
+            adjoints[4LL * i + 1] = gain * (r * cs - y);
+            adjoints[4LL * i + 2] = -.5F * gain * cs;
+            adjoints[4LL * i + 3] = gain;
+        }
+    }
+    const float sum = block_sum(make_float2(loss, 0.F)).x;
+    if (!threadIdx.x) partial[layout.sum_index(tile)] = sum;
+}
+
+template<class Layout>
+__global__ void correction_backward(Layout layout,
+                                    Window window,
+                                    const float* raw,
+                                    const float* target,
+                                    const float* mask,
+                                    float scale,
+                                    const float* adjoints,
+                                    float* grad,
+                                    float* raw_grad) {
+    const auto tile = layout.tile();
+    const auto m = filter<4>(layout.local(tile), window, [=](int i) {
+        const float* v = adjoints + 4LL * i;
+        return Channels<4>{{v[0], v[1], v[2], v[3]}};
+    });
+    const int p = tile.index(threadIdx.x % kSide, threadIdx.x / kSide);
+    if (p < 0) return;
+    const float f = -scale * mask[p - tile.channel * tile.width * tile.height];
+    grad[p] += f * m.v[0];
+    raw_grad[p] = f * (m.v[1] + 2.F * raw[p] * m.v[2] + target[p] * m.v[3]);
+}
+
 // Each pixel belongs to the edge mask at most once. Compare against
 // the left and upper neighbours only, as in the tensor reference.
 __global__ void errors(const float* image,
@@ -286,7 +414,111 @@ __global__ void errors(const float* image,
         partial[3 * blockIdx.x + 2] = float(count);
     }
 }
+zt::Tensor photometric_workspace(const zt::Tensor& image,
+                                 const zt::Tensor& scratch) {
+    const auto required =
+        RasterWorkspace::photometric_scratch(image.numel() / 3);
+    if (!scratch.defined()) return zt::empty({required}, image.options());
+    ZT_CHECK(scratch.is_contiguous() && scratch.scalar_type() == zt::kFloat &&
+                 scratch.device() == image.device() &&
+                 scratch.numel() >= required,
+             "invalid photometric scratch");
+    return scratch;
+}
 }  // namespace
+
+zt::Tensor correction_photometric(const zt::Tensor& corrected,
+                                  const zt::Tensor& raw,
+                                  const zt::Tensor& target,
+                                  CorrectionScale scale,
+                                  zt::Tensor& corrected_gradient,
+                                  zt::Tensor& raw_gradient,
+                                  zt::Tensor* contrast,
+                                  const float* weights,
+                                  const zt::Tensor& scratch) {
+    const zt::CUDAScopedDevice guard(raw.device());
+    const auto stream = zt::cuda::GetStream();
+    const int h = int(raw.size(1)), w = int(raw.size(2));
+    const int pixels = h * w;
+    const Image image{w, h, tiles(w)};
+    const auto* x = corrected.data_ptr<float>();
+    const auto* r = raw.data_ptr<float>();
+    const auto* y = target.data_ptr<float>();
+    auto grad = zt::empty_like(raw);
+    auto raw_grad = zt::empty_like(raw);
+    const int blocks = (pixels + kThreads - 1) / kThreads;
+    const bool backward_ssim = scale.dssim != 0.F;
+    const bool forward_ssim = backward_ssim || contrast;
+    auto partial = zt::empty({blocks + (forward_ssim ? image.blocks() : 0)},
+                             raw.options());
+    auto* sums = partial.data_ptr<float>();
+    auto workspace =
+        backward_ssim ? photometric_workspace(raw, scratch) : zt::Tensor{};
+    auto* coeff = backward_ssim ? workspace.data_ptr<float>() : nullptr;
+    // A strip covering a whole colour plane needs just 4HW floats. The
+    // usual 9HW raster scratch has ample room for the shared mask too.
+    const int64_t capacity = backward_ssim ? workspace.numel() : 0;
+    const bool full = capacity >= 4 * raw.numel();
+    const int64_t used = full ? 4 * raw.numel() : 4LL * pixels;
+    zt::Tensor support;
+    float* mask = nullptr;
+    if (capacity >= used + pixels) {
+        mask = coeff + used;
+    } else if (forward_ssim) {
+        support = zt::empty({pixels}, raw.options());
+        mask = support.data_ptr<float>();
+    }
+    correction_l1<<<blocks, kThreads, 0, stream>>>(
+        x,
+        y,
+        pixels,
+        scale,
+        mask,
+        grad.data_ptr<float>(),
+        backward_ssim ? nullptr : raw_grad.data_ptr<float>(),
+        sums);
+    ZT_CUDA_GET_LAST_ERROR("correction clipping and L1");
+    if (forward_ssim) {
+        Window window;
+        std::copy_n(weights, 2 * kBlurRadius + 1, window.weights);
+        auto cs = contrast ? zt::empty_like(raw) : zt::Tensor{};
+        auto* error = contrast ? cs.data_ptr<float>() : nullptr;
+        auto run = [&](auto front, auto back) {
+            correction_forward<<<front.blocks(), kThreads, 0, stream>>>(
+                front,
+                window,
+                x,
+                r,
+                y,
+                mask,
+                scale.dssim,
+                coeff,
+                error,
+                sums + blocks);
+            ZT_CUDA_GET_LAST_ERROR("correction SSIM forward");
+            if (!backward_ssim) return;
+            correction_backward<<<back.blocks(), kThreads, 0, stream>>>(
+                back,
+                window,
+                r,
+                y,
+                mask,
+                scale.dssim,
+                coeff,
+                grad.data_ptr<float>(),
+                raw_grad.data_ptr<float>());
+            ZT_CUDA_GET_LAST_ERROR("correction SSIM backward");
+        };
+        if (!backward_ssim || full)
+            run(image, image);
+        else
+            for_each_strip<4>(w, h, std::min(used, capacity), run);
+        if (contrast) *contrast = std::move(cs);
+    }
+    corrected_gradient = std::move(grad);
+    raw_gradient = std::move(raw_grad);
+    return partial.sum();
+}
 
 std::array<float, 2> evaluation_mse(const zt::Tensor& image,
                                     const zt::Tensor& target) {
@@ -334,20 +566,8 @@ zt::Tensor photometric(const zt::Tensor& prediction,
     std::copy_n(weights, 2 * kBlurRadius + 1, window.weights);
     const auto options = prediction.options();
     auto partial = zt::empty({blocks, 2}, options);
-    zt::Tensor adjoints;
-    if (gradient) {
-        const auto required =
-            RasterWorkspace::photometric_scratch(int64_t(w) * h);
-        if (scratch.defined()) {
-            ZT_CHECK(scratch.is_contiguous() &&
-                         scratch.scalar_type() == zt::kFloat &&
-                         scratch.device() == prediction.device() &&
-                         scratch.numel() >= required,
-                     "invalid photometric scratch");
-            adjoints = scratch;
-        } else
-            adjoints = zt::empty({required}, options);
-    }
+    auto adjoints =
+        gradient ? photometric_workspace(prediction, scratch) : zt::Tensor{};
     auto loss = zt::empty({}, options);
     auto cs = contrast ? zt::empty_like(prediction) : zt::Tensor{};
     const auto* x = prediction.data_ptr<float>();

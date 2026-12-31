@@ -5,9 +5,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <optional>
+#include <tuple>
 
 #include "ztensor/zt/cuda/Guard.h"
 #include "ztensor/zt/cuda/Stream.h"
@@ -48,16 +52,63 @@ void synchronize() {
              "benchmark synchronization failed");
 }
 
+struct FrameBlend {
+    int64_t left, right;
+    float fraction;
+};
+
+// Without capture times, LichtFeld brackets a photo by filename within
+// its camera and folder. Held-out photos count towards the spacing too.
+std::vector<std::optional<FrameBlend>> nearest_frames(
+    const Trainer& trainer,
+    const std::vector<ColmapTrainingView>& views,
+    size_t held) {
+    using Group = std::pair<int64_t, std::filesystem::path>;
+    std::map<Group, std::vector<size_t>> groups;
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto& view = views[i];
+        if (i >= held && !TrainingEvaluation::has_frame(trainer, view.id))
+            continue;
+        auto folder = std::filesystem::path(view.name).parent_path();
+        groups[{view.camera_id, folder.lexically_normal()}].push_back(i);
+    }
+    std::vector<std::optional<FrameBlend>> result(held);
+    for (auto& entry : groups) {
+        auto& group = entry.second;
+        std::sort(group.begin(), group.end(), [&](size_t a, size_t b) {
+            return std::tie(views[a].name, views[a].id) <
+                   std::tie(views[b].name, views[b].id);
+        });
+        std::vector<size_t> train;
+        for (size_t i = 0; i < group.size(); ++i)
+            if (group[i] >= held) train.push_back(i);
+        if (train.empty()) continue;
+        for (size_t i = 0; i < group.size(); ++i) {
+            if (group[i] >= held) continue;
+            auto next = std::lower_bound(train.begin(), train.end(), i);
+            auto left = next == train.begin() ? *next : *std::prev(next);
+            auto right = next == train.end() ? left : *next;
+            float weight = left == right ? 0.F
+                                         : static_cast<float>(i - left) /
+                                               static_cast<float>(right - left);
+            result[group[i]] = FrameBlend{
+                views[group[left]].id, views[group[right]].id, weight};
+        }
+    }
+    return result;
+}
+
 struct Benchmark {
     std::ofstream curve, rounds, metrics;
     std::vector<int> birth;
+    std::vector<std::optional<FrameBlend>> blends;
     int round = 0;
     std::array<int64_t, 3> counts{};
 
     void start(const std::filesystem::path& dir,
                const std::vector<ColmapTrainingView>& views,
                size_t held,
-               int64_t initial) {
+               const Trainer& trainer) {
         std::ofstream split(dir / "split.tsv");
         split << "set\tid\tname\n";
         for (size_t i = 0; i < views.size(); ++i)
@@ -71,8 +122,14 @@ struct Benchmark {
                  "cannot open benchmark output");
         curve << "step,seconds,active,capacity,fps\n";
         rounds << "step,ms,born,eligible,survived,limit\n";
-        metrics << "step,id,psnr,ssim,edge_mse,camera_psnr,camera_ssim\n";
-        birth.resize(static_cast<size_t>(initial), -1);
+        metrics << "step,id,psnr,ssim,edge_mse,camera_psnr,camera_ssim";
+        if (TrainingEvaluation::uses_correction(trainer)) {
+            blends = nearest_frames(trainer, views, held);
+            metrics << ",nearest_psnr,nearest_ssim";
+        }
+        metrics << '\n';
+        birth.resize(static_cast<size_t>(TrainingEvaluation::size(trainer)),
+                     -1);
     }
     void trace(const TrainingStep& r, bool mcmc) {
         ++round;
@@ -129,6 +186,18 @@ struct Benchmark {
             auto image = render_at(i);
             auto adjusted =
                 TrainingEvaluation::camera_response(t, v.camera_id, image);
+            zt::Tensor nearest;
+            if (!blends.empty()) {
+                const auto& blend = blends[i];
+                nearest = blend ? TrainingEvaluation::nearest_response(
+                                      t,
+                                      v.camera_id,
+                                      blend->left,
+                                      blend->right,
+                                      blend->fraction,
+                                      image)
+                                : adjusted;
+            }
             image.clamp_(zt::Scalar(0.F), zt::Scalar(1.F));
             auto target = decoder.load((c.images / v.name).string(),
                                        v.camera.intrinsics());
@@ -147,6 +216,21 @@ struct Benchmark {
                 metrics << ',' << calibrated.psnr << ',' << calibrated_ssim;
             } else
                 metrics << ',' << scores.psnr << ',' << ssim;
+            if (!blends.empty()) {
+                // Quantize this score alone to the JPEG reference grid. On
+                // fallback the tensor may share storage with the raw image.
+                nearest = nearest.clamp(zt::Scalar(0.F), zt::Scalar(1.F));
+                nearest = nearest.mul(255.F);
+                nearest = nearest.add(.5F);
+                nearest = nearest.trunc();
+                nearest = nearest.div(255.F);
+                auto corrected = score(nearest, target, v.id);
+                auto corrected_ssim =
+                    1.F -
+                    2.F *
+                        kernel::evaluation_dssim(nearest, target).item<float>();
+                metrics << ',' << corrected.psnr << ',' << corrected_ssim;
+            }
             metrics << '\n';
             if (export_images) {
                 std::ofstream f(dir / (std::to_string(v.id) + ".rgb"),
@@ -269,6 +353,15 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
                                         config.device),
                                  settings)
                        : std::move(*restored);
+    if (trainer.options().exposure_mode == ExposureMode::Correction &&
+        config.checkpoint.empty()) {
+        std::vector<int64_t> images, cameras;
+        for (size_t i = held; i < views.size(); ++i) {
+            images.push_back(views[i].id);
+            cameras.push_back(views[i].camera_id);
+        }
+        trainer.register_exposure_views(images, cameras, views.size());
+    }
     ZT_CHECK(config.steps <=
                  std::numeric_limits<uint64_t>::max() - trainer.iteration(),
              "training iteration would overflow");
@@ -287,8 +380,7 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     Benchmark bench;
     if (config.benchmark) {
         trainer.trace_refine(true);
-        bench.start(
-            config.output, views, held, TrainingEvaluation::size(trainer));
+        bench.start(config.output, views, held, trainer);
         synchronize();
     }
     auto started = Clock::now();

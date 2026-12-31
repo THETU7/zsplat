@@ -13,6 +13,18 @@ struct TrainingEvaluation {
     static zt::Tensor camera_response(const Trainer&,
                                       int64_t camera_id,
                                       const zt::Tensor& image);
+    // Interpolate the two frames' PPISP parameters before applying the
+    // shared camera response. A held-out image has no local residual grid.
+    static zt::Tensor nearest_response(const Trainer&,
+                                       int64_t camera_id,
+                                       int64_t left_id,
+                                       int64_t right_id,
+                                       float fraction,
+                                       const zt::Tensor& image);
+    static bool uses_correction(const Trainer& t) { return t.correction(); }
+    static bool has_frame(const Trainer& t, int64_t id) {
+        return t.frame_table_.indices.count(id) != 0;
+    }
     static GaussianCloud host_cloud(const Trainer&);
     static int64_t size(const Trainer& t) {
         return t.state_.parameters[0].size(0);

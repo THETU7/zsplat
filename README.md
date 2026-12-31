@@ -216,7 +216,10 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 
 `--grid-start` 仅用于 Exposure Correction，默认从第 1000 步起启用网格。
 计划短于该步数时不会训练网格。显式模式优先于 `--losses` 的 `exposure`，其他损失照常保留。
-两种新模式使用 V17 前缀保存相机、帧、已激活网格的参数及 Adam 状态。
+新建 Exposure Correction 使用 V18 保存逐图和逐相机参数、Adam 状态、网格和上次更新步。
+旧 V17 工程保留原算法，独立 PPISP 继续写入 V17。默认将已激活网格常驻显存。
+显存有限时，在启动 CLI、Viewer 或 Agent 服务前设置 `ZSPLAT_GRID_CACHE=2`，
+让 GPU 仅保留最近两张照片的网格及 Adam 状态，其余放在主存。`all` 恢复默认。
 续训时省略模式及网格参数。[实现和双场景实测](docs/EXPOSURE.md)说明了与参考实现的区别。
 
 新任务可用 `--losses` 传逗号分隔的 `名称=权重`。省略时所有新增项关闭。
@@ -243,8 +246,13 @@ C++ 可给 `TrainingOptions` 的同名字段赋值（`scale`、`opacity` 分别�
 使用新模式时将 `TrainingOptions::exposure_mode` 设为 `ExposureMode::PPISP` 或
 `ExposureMode::Correction`，保持 `exposure=0`。使用 Simple 时保留默认模式并设正权重。
 调用 `trainer.step(camera, target, image_id, camera_id)`，跨续训保持两种非负 ID 稳定。
-单相机可省略 `camera_id`。每张图的 `trainer.exposure_gain(id)` 只返回全局增益，未见图像返回 1。
+单相机可省略 `camera_id`。新建 Exposure Correction 时建议在第一步前调用
+`trainer.register_exposure_views(image_ids, camera_ids, total_views)`，两个 ID 列表只包含训练图，
+总数包含留出图，用于网格平滑项归一化。COLMAP 入口自动完成登记。流式输入也可逐步添加照片，
+全局曝光与色度在所有已登记照片上保持零均值。只有一张照片时全局增益固定为 1。
+`trainer.exposure_gain(id)` 只返回全局增益，未登记图像返回 1。
 预览、导出和主评测使用原模型。`views.csv` 的 `camera_psnr` 和 `camera_ssim` 另计共享相机校正效果。
+V18 另有 `nearest_psnr` 和 `nearest_ssim`，使用同相机相邻训练帧的曝光和色度插值。
 
 日志中 `loss` 等于 `photometric` 加各项加权贡献。`gain` 为本步前向增益，
 `scale_weight` 为当前尺度权重。留出评估打印 PSNR 和边缘 RGB MSE。

@@ -213,6 +213,14 @@ public:
                       int64_t camera_id = 0);
     float exposure_gain(int64_t image_id) const;
 
+    // For Exposure Correction, register training IDs before the first step
+    // so the zero-mean constraint includes even the not-yet-sampled frames.
+    // Only the total view count (TV normalization) includes held-out views.
+    // Streaming callers can omit this and grow the tables on first use.
+    void register_exposure_views(const std::vector<int64_t>& images,
+                                 const std::vector<int64_t>& cameras,
+                                 int64_t total_views);
+
     // Opt in to the per-step source_rows and retained tensors. This does
     // not alter the training trajectory and is not saved with checkpoints.
     void trace_refine(bool enable) { trace_refine_ = enable; }
@@ -270,9 +278,26 @@ private:
     struct AppearancePass;
     struct AppearanceAdam {
         uint64_t updates = 0;
-        std::vector<float> values, first, second;
+        // [3, N] parameters, first and second moments on the training device.
+        // Steps write new storage so Trainer copies can share past states.
+        zt::Tensor packed;
     };
     std::map<int64_t, AppearanceAdam> frames_, cameras_, grids_;
+    struct CorrectionTable {
+        std::map<int64_t, int> indices;
+        zt::Tensor packed;  // [views, 3, parameters], including both moments
+        zt::Tensor lookup(int64_t id) const;
+    };
+    CorrectionTable frame_table_, camera_table_;
+    int grid_views_ = 0;
+    bool legacy_correction_ = false;
+    bool correction() const {
+        return options_.exposure_mode == ExposureMode::Correction &&
+               !legacy_correction_;
+    }
+    static bool use_grid_cache();
+    bool cache_grids_ = false;
+    std::array<int64_t, 2> resident_grids_{{-1, -1}};
     struct Exposure {
         uint64_t updates = 0;
         float log_gain = 0, first = 0, second = 0;

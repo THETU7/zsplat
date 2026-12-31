@@ -2,27 +2,29 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 
 #include "ztensor/zt/TensorFactories.h"
 
-#include "kernel/Appearance.h"
-#include "kernel/common/AdamStep.h"
 #include "kernel/common/Appearance.h"
 #include "TrainingEvaluation.h"
 
 namespace zsplat {
 namespace {
 using namespace kernel::isp;
-void transform(const zt::Tensor& input,
-               const zt::Tensor& target,
-               const zt::Tensor& params,
-               bool combined,
-               zt::Tensor& data,
-               zt::Tensor& adjoint) {
+void forward(const zt::Tensor& input,
+             const zt::Tensor& target,
+             const kernel::AppearanceBuffers& params,
+             bool combined,
+             zt::Tensor& data,
+             bool correction = false) {
 #ifdef BUILD_CUDA_MODULE
     if (input.device().is_cuda()) {
-        kernel::appearance_cuda(input, target, params, combined, data, adjoint);
+        zt::Tensor none;
+        kernel::appearance_cuda(
+            input, target, params, combined, data, none, correction);
         return;
     }
 #endif
@@ -31,62 +33,110 @@ void transform(const zt::Tensor& input,
                 static_cast<int>(input.size(1)),
                 input.data_ptr<float>(),
                 target.defined() ? target.data_ptr<float>() : nullptr,
-                params.data_ptr<float>(),
-                combined,
-                params.numel() > base};
-    for (int i = 0; i < input.numel() / 3; i++) {
-        if (!adjoint.defined()) {
+                params[0].data_ptr<float>(),
+                params[1].data_ptr<float>(),
+                params[2].defined() ? params[2].data_ptr<float>() : nullptr,
+                combined};
+    for (int i = 0; i < input.numel() / 3; i++)
+        if (correction)
+            pixel.run<false, false, true>(
+                i, data.data_ptr<float>(), nullptr, nullptr);
+        else
             pixel.run<false>(i, data.data_ptr<float>(), nullptr, nullptr);
-            continue;
-        }
-        float partial[base]{};
-        auto g = adjoint.data_ptr<float>();
-        pixel.run<true>(i, data.data_ptr<float>(), partial, g + base);
-        for (int j = 0; j < base; j++) g[j] += partial[j];
-    }
 }
+#ifdef BUILD_CUDA_MODULE
 float schedule(uint64_t step, uint64_t plan, uint64_t warmup) {
     if (step <= warmup) return .002F * (.01F + .99F * step / warmup);
     if (!plan || plan <= warmup) return .002F;
     return .002F *
            std::pow(.01F, static_cast<float>(step - warmup) / (plan - warmup));
 }
-
-// Squared total variation across the three axes, counting each edge once.
-float smooth_grid(const std::vector<float>& v, float* g) {
-    float energy = 0;
-    constexpr float weight = 10.F / grid_size;
-    for (int i = 0; i < grid_size; i++) {
-        auto edge = [&](int stride) {
-            float d = v[i] - v[i - stride];
-            energy += d * d;
-            g[i] += 2 * weight * d;
-            g[i - stride] -= 2 * weight * d;
-        };
-        if (i / 9 % side) edge(9);
-        if (i / (9 * side) % side) edge(9 * side);
-        if (i >= 9 * side * side) edge(9 * side * side);
-    }
-    return energy * weight;
-}
+#endif
 }  // namespace
+bool Trainer::use_grid_cache() {
+    const char* setting = std::getenv("ZSPLAT_GRID_CACHE");
+    if (!setting || std::string_view(setting) == "all") return false;
+    ZT_CHECK(std::string_view(setting) == "2",
+             "ZSPLAT_GRID_CACHE must be all or 2");
+    return true;
+}
+
+zt::Tensor Trainer::CorrectionTable::lookup(int64_t id) const {
+    auto it = indices.find(id);
+    if (it == indices.end()) return {};
+    return packed.slice(0, it->second, it->second + 1).squeeze(0);
+}
+
+void Trainer::register_exposure_views(const std::vector<int64_t>& images,
+                                      const std::vector<int64_t>& cameras,
+                                      int64_t total_views) {
+    ZT_CHECK(correction() && !iteration() && frame_table_.indices.empty(),
+             "register Exposure Correction views once before training");
+    ZT_CHECK(
+        !images.empty() && images.size() == cameras.size() &&
+            total_views >= static_cast<int64_t>(images.size()) &&
+            total_views <= std::numeric_limits<int>::max() / (3 * camera_size),
+        "invalid exposure view counts");
+    CorrectionTable frames, lenses;
+    for (size_t i = 0; i < images.size(); ++i) {
+        const bool added = frames.indices.emplace(images[i], i).second;
+        ZT_CHECK(images[i] >= 0 && cameras[i] >= 0 && added,
+                 "invalid or duplicate exposure image");
+        lenses.indices.emplace(cameras[i], lenses.indices.size());
+    }
+    auto options = state_.parameters[0].options();
+    frames.packed = zt::zeros(
+        {static_cast<int64_t>(frames.indices.size()), 3, frame_size}, options);
+    lenses.packed = zt::zeros(
+        {static_cast<int64_t>(lenses.indices.size()), 3, camera_size}, options);
+    frame_table_ = std::move(frames);
+    camera_table_ = std::move(lenses);
+    grid_views_ = static_cast<int>(total_views);
+}
+
 zt::Tensor TrainingEvaluation::camera_response(const Trainer& trainer,
                                                int64_t id,
                                                const zt::Tensor& image) {
-    auto camera = trainer.cameras_.find(id);
-    if (camera == trainer.cameras_.end()) return image;
-    auto host = zt::zeros({base}, zt::TensorOptions().dtype(zt::kFloat));
-    auto& values = camera->second.values;
-    std::copy(
-        values.begin(), values.end(), host.data_ptr<float>() + frame_size);
+    kernel::AppearanceBuffers params;
+    if (trainer.correction()) {
+        params[1] = trainer.camera_table_.lookup(id);
+        if (!params[1].defined()) return image;
+    } else {
+        auto camera = trainer.cameras_.find(id);
+        if (camera == trainer.cameras_.end()) return image;
+        params[1] = camera->second.packed;
+    }
+    params[0] = zt::zeros({frame_size}, image.options());
+    params[1] = params[1].to(image.device());
     auto result = zt::empty_like(image);
-    zt::Tensor none;
-    transform(image.contiguous(),
-              {},
-              host.to(image.device()),
-              trainer.options_.exposure_mode == ExposureMode::Correction,
-              result,
-              none);
+    forward(image.contiguous(),
+            {},
+            params,
+            trainer.options_.exposure_mode == ExposureMode::Correction,
+            result,
+            trainer.correction());
+    return result;
+}
+
+zt::Tensor TrainingEvaluation::nearest_response(const Trainer& trainer,
+                                                int64_t camera_id,
+                                                int64_t left_id,
+                                                int64_t right_id,
+                                                float fraction,
+                                                const zt::Tensor& image) {
+    auto left = trainer.frame_table_.lookup(left_id);
+    auto right = trainer.frame_table_.lookup(right_id);
+    auto camera = trainer.camera_table_.lookup(camera_id);
+    if (!left.defined() || !right.defined() || !camera.defined())
+        return camera_response(trainer, camera_id, image);
+    kernel::AppearanceBuffers params;
+    auto frame = left.slice(0, 0, 1);
+    if (left_id != right_id)
+        frame = frame * (1 - fraction) + right.slice(0, 0, 1) * fraction;
+    params[0] = frame.to(image.device());
+    params[1] = camera.to(image.device());
+    auto result = zt::empty_like(image);
+    forward(image.contiguous(), {}, params, true, result, true);
     return result;
 }
 
@@ -99,105 +149,150 @@ Trainer::AppearancePass::AppearancePass(const Trainer& trainer,
     : image_id(id),
       camera_id(cid),
       combined(trainer.options_.exposure_mode == ExposureMode::Correction),
+      correction(trainer.correction()),
       input(image.contiguous()),
       target(gt.contiguous()) {
     ZT_CHECK(input.numel() / 3 <= std::numeric_limits<int>::max() / 3,
              "image too large for PPISP");
-    bool active = combined && result.iteration >= trainer.options_.grid_start;
-    auto host = zt::empty({base + (active ? grid_size : 0)},
-                          zt::TensorOptions().dtype(zt::kFloat));
-    auto load = [&](const auto& table,
-                    int64_t key,
-                    AppearanceAdam& state,
-                    int size,
-                    int offset) {
-        auto it = table.find(key);
-        if (it != table.end())
-            state = it->second;
-        else {
-            state.values.resize(size);
-            state.first.resize(size);
-            state.second.resize(size);
-        }
-        std::copy(state.values.begin(),
-                  state.values.end(),
-                  host.data_ptr<float>() + offset);
+    auto load = [&](const auto& table, int64_t key, size_t slot, int size) {
+        const auto it = table.find(key);
+        if (it != table.end()) {
+            params[slot] = it->second.packed.to(input.device());
+            updates[slot] = it->second.updates;
+        } else
+            params[slot] = zt::zeros({3, size}, input.options());
     };
-    load(trainer.frames_, id, frame, frame_size, 0);
-    load(trainer.cameras_, cid, camera, camera_size, frame_size);
-    if (active) load(trainer.grids_, id, grid, grid_size, base);
-    result.exposure_gain = std::exp2(frame.values[0]);
-    params = host.to(input.device());
+    if (correction) {
+        auto select =
+            [&](const CorrectionTable& table, int64_t key, int slot, int size) {
+                auto it = table.indices.find(key);
+                tables[slot] = table.packed;
+                int row;
+                if (it == table.indices.end()) {
+                    ZT_CHECK(
+                        table.indices.size() <
+                            std::numeric_limits<int>::max() / (3 * camera_size),
+                        "too many exposure views");
+                    row = static_cast<int>(table.indices.size());
+                    auto zeros = zt::zeros({1, 3, size}, input.options());
+                    tables[slot] =
+                        row ? zt::cat({table.packed, zeros}, 0) : zeros;
+                } else
+                    row = it->second;
+                params[slot] = tables[slot].slice(0, row, row + 1).squeeze(0);
+                return row;
+            };
+        frame = select(trainer.frame_table_, id, 0, frame_size);
+        camera = select(trainer.camera_table_, cid, 1, camera_size);
+        views = std::max({trainer.grid_views_,
+                          static_cast<int>(tables[0].size(0)),
+                          static_cast<int>(tables[1].size(0))});
+    } else {
+        load(trainer.frames_, id, 0, frame_size);
+        load(trainer.cameras_, cid, 1, camera_size);
+    }
+    if (combined && result.iteration >= trainer.options_.grid_start)
+        load(trainer.grids_, id, 2, grid_size);
     image = zt::empty_like(input);
-    zt::Tensor none;
-    transform(input, target, params, combined, image, none);
+    forward(input, target, params, combined, image, correction);
 }
 
 void Trainer::AppearancePass::backward(const TrainingOptions& options,
                                        zt::Tensor& gradient,
+                                       const zt::Tensor& loss,
                                        TrainingStep& result) {
-    auto adjoint = zt::zeros_like(params);
+#ifdef BUILD_CUDA_MODULE
+    const bool active = params[2].defined();
+    auto adjoint =
+        zt::zeros({base + (active ? grid_size : 0)}, input.options());
     gradient = gradient.contiguous();
-    transform(input, target, params, combined, gradient, adjoint);
-    auto host = adjoint.cpu();
-    auto g = host.data_ptr<float>();
-    float reg = 0;
-    auto prior = [&](float value, int index, float weight) {
-        reg += weight * value * value;
-        g[index] += 2 * weight * value;
-    };
-    // Identity anchors keep the uncorrected radiance useful at novel views.
-    for (int j = 0; j < frame_size; j++) prior(frame.values[j], j, .001F);
-    for (int c = 0; c < 3; c++) {
-        for (int j = 0; j < 5; j++) {
-            int i = 5 * c + j;
-            prior(camera.values[i], frame_size + i, j < 2 ? .02F : .03F);
-            if (c > 0) {
-                float diff = camera.values[i] - camera.values[j];
-                prior(diff, frame_size + i, .01F);
-                g[frame_size + j] -= .02F * diff;
-            }
+    kernel::appearance_cuda(
+        input, target, params, combined, gradient, adjoint, correction);
+    zt::Tensor stats;
+    if (correction) {
+        auto t = result.iteration;
+        kernel::CorrectionStep step{
+            frame,
+            camera,
+            views,
+            kernel::common::adam_step(schedule(t - 1, options.total_steps, 500),
+                                      t),
+            {},
+            0,
+            0};
+        if (active) {
+            auto elapsed = t - options.grid_start;
+            auto plan = options.total_steps
+                            ? options.total_steps - options.grid_start
+                            : 0;
+            step.grid = kernel::common::adam_step(schedule(elapsed, plan, 1000),
+                                                  elapsed + 1);
+            // Inactive grids skip parameter updates, but their moments still
+            // decay once per intervening step on the global grid clock.
+            auto gap = elapsed + 1 - updates[2];
+            step.decay1 = static_cast<float>(std::pow(.9, gap));
+            step.decay2 = static_cast<float>(std::pow(.999, gap));
+            updates[2] = elapsed + 1;
+            tables[2] = params[2];
         }
-        if (!combined)
-            for (int j = 0; j < 4; j++) {
-                int i = 15 + 4 * c + j;
-                prior(camera.values[i], frame_size + i, .05F);
-            }
-    }
-    auto update = [&](AppearanceAdam& state, int offset, float rate) {
-        auto step = kernel::common::adam_step(rate, ++state.updates);
-        for (size_t i = 0; i < state.values.size(); i++) {
-            float maximum = limit(offset, static_cast<int>(i));
-            auto value = kernel::common::adam_update(state.values[i],
-                                                     state.first[i],
-                                                     state.second[i],
-                                                     g[offset + i],
-                                                     step);
-            ZT_CHECK(std::isfinite(value) && std::isfinite(state.second[i]),
-                     "invalid PPISP gradient");
-            state.values[i] = std::clamp(value, -maximum, maximum);
+        for (size_t i = 0; i < tables.size(); ++i)
+            if (tables[i].defined()) next[i] = zt::empty_like(tables[i]);
+        stats = kernel::correction_adam_cuda(tables, next, step, adjoint, loss)
+                    .cpu();
+    } else {
+        const float lr = schedule(result.iteration, options.total_steps, 500);
+        std::array<kernel::common::AdamStep, 3> steps{};
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (!params[i].defined()) continue;
+            next[i] = zt::empty_like(params[i]);
+            auto start = options.grid_start - 1;
+            auto rate = i == 2 ? schedule(result.iteration - start,
+                                          options.total_steps
+                                              ? options.total_steps - start
+                                              : 0,
+                                          1000)
+                               : lr;
+            steps[i] = kernel::common::adam_step(rate, ++updates[i]);
         }
-    };
-    auto lr = schedule(result.iteration, options.total_steps, 500);
-    update(frame, 0, lr);
-    update(camera, frame_size, lr);
-    if (!grid.values.empty()) {
-        reg += smooth_grid(grid.values, g + base);
-        auto start = options.grid_start - 1;
-        update(grid,
-               base,
-               schedule(result.iteration - start,
-                        options.total_steps ? options.total_steps - start : 0,
-                        1000));
+        stats = kernel::appearance_adam_cuda(
+                    params, next, steps, combined, adjoint, loss)
+                    .cpu();
     }
-    result.losses.exposure = reg;
+    const auto* values = stats.data_ptr<float>();
+    result.photometric = values[0];
+    result.losses.exposure = values[1];
+    result.exposure_gain = values[2];
+    ZT_CHECK(std::isfinite(result.losses.exposure), "invalid PPISP gradient");
     input = {};
     target = {};
     params = {};
+    tables = {};
+#else
+    ZT_CHECK(false, "appearance training requires CUDA");
+#endif
 }
 void Trainer::AppearancePass::commit(Trainer& trainer) {
-    trainer.frames_[image_id] = std::move(frame);
-    trainer.cameras_[camera_id] = std::move(camera);
-    if (!grid.values.empty()) trainer.grids_[image_id] = std::move(grid);
+    if (correction) {
+        if (trainer.cache_grids_ && next[2].defined()) {
+            auto& recent = trainer.resident_grids_;
+            if (recent[0] != image_id) {
+                if (recent[1] >= 0 && recent[1] != image_id) {
+                    auto& previous = trainer.grids_.at(recent[1]).packed;
+                    previous = previous.cpu();
+                }
+                recent = {image_id, recent[0]};
+            }
+        }
+        trainer.frame_table_.indices.try_emplace(image_id, frame);
+        trainer.camera_table_.indices.try_emplace(camera_id, camera);
+        trainer.frame_table_.packed = std::move(next[0]);
+        trainer.camera_table_.packed = std::move(next[1]);
+        trainer.grid_views_ = views;
+    } else {
+        trainer.frames_[image_id] = {updates[0], std::move(next[0])};
+        trainer.cameras_[camera_id] = {updates[1], std::move(next[1])};
+    }
+    if (next[2].defined())
+        trainer.grids_[image_id] = {updates[2], std::move(next[2])};
 }
 }  // namespace zsplat

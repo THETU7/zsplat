@@ -12,6 +12,19 @@ zt::Tensor training_photometric(const zt::Tensor&,
                                 zt::Tensor&,
                                 zt::Tensor*,
                                 const zt::Tensor&);
+// Pass the clamped corrected image and the original render. Propagate
+// corrected_gradient through the ISP, then add raw_gradient to its result.
+zt::Tensor correction_photometric(const zt::Tensor& corrected,
+                                  const zt::Tensor& raw,
+                                  const zt::Tensor& target,
+                                  float dssim_weight,
+                                  zt::Tensor& corrected_gradient,
+                                  zt::Tensor& raw_gradient,
+                                  zt::Tensor* contrast,
+                                  const zt::Tensor& scratch);
+struct CorrectionScale {
+    float l1, dssim, hinge;
+};
 // Clamped RGB prediction and target. Returns global and target-edge MSE.
 std::array<float, 2> evaluation_mse(const zt::Tensor&, const zt::Tensor&);
 zt::Tensor evaluation_dssim(const zt::Tensor&, const zt::Tensor&);
@@ -19,6 +32,15 @@ zt::Tensor evaluation_dssim(const zt::Tensor&, const zt::Tensor&);
 #ifdef BUILD_CUDA_MODULE
 namespace cuda {
 decltype(kernel::evaluation_mse) evaluation_mse;
+zt::Tensor correction_photometric(const zt::Tensor&,
+                                  const zt::Tensor&,
+                                  const zt::Tensor&,
+                                  CorrectionScale,
+                                  zt::Tensor&,
+                                  zt::Tensor&,
+                                  zt::Tensor*,
+                                  const float*,
+                                  const zt::Tensor&);
 zt::Tensor photometric(const zt::Tensor& prediction,
                        const zt::Tensor& target,
                        float weight,

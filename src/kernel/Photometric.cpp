@@ -31,12 +31,12 @@ const std::array<float, 2 * kRadius + 1>& gaussian_window() {
     return weights;
 }
 
-zt::Tensor blur_axis(const zt::Tensor& image, int64_t dim) {
+zt::Tensor blur_axis(const zt::Tensor& image, int64_t dim, float border) {
     const auto sizes = image.sizes();
     std::vector<int64_t> shape(sizes.begin(), sizes.end());
     const int64_t extent = shape[static_cast<std::size_t>(dim)];
     shape[static_cast<std::size_t>(dim)] = kRadius;
-    const auto pad = zt::zeros(shape, image.options());
+    const auto pad = zt::full(shape, border, image.options());
     const auto padded = zt::cat({pad, image, pad}, dim);
     const auto& weights = gaussian_window();
     auto result = padded.slice(dim, 0, extent) * weights[0];
@@ -47,16 +47,13 @@ zt::Tensor blur_axis(const zt::Tensor& image, int64_t dim) {
     return result;
 }
 
-zt::Tensor blur(const zt::Tensor& image) {
-    return blur_axis(blur_axis(image, 2), 1);
+zt::Tensor blur(const zt::Tensor& image, float border = 0.F) {
+    return blur_axis(blur_axis(image, 2, border), 1, border);
 }
 
-zt::Tensor photometric_impl(const zt::Tensor& prediction,
-                            const zt::Tensor& target,
-                            float dssim_weight,
-                            zt::Tensor* image_gradient,
-                            zt::Tensor* contrast_error,
-                            [[maybe_unused]] const zt::Tensor& scratch = {}) {
+void check_images(const zt::Tensor& prediction,
+                  const zt::Tensor& target,
+                  float dssim_weight) {
     ZT_CHECK(prediction.defined() && target.defined() &&
                  prediction.scalar_type() == zt::kFloat &&
                  target.scalar_type() == zt::kFloat && prediction.dim() == 3 &&
@@ -68,7 +65,15 @@ zt::Tensor photometric_impl(const zt::Tensor& prediction,
              "with positive dimensions on the same device");
     ZT_CHECK(dssim_weight >= 0.0F && dssim_weight <= 1.0F,
              "D-SSIM weight must be in [0,1]");
+}
 
+zt::Tensor photometric_impl(const zt::Tensor& prediction,
+                            const zt::Tensor& target,
+                            float dssim_weight,
+                            zt::Tensor* image_gradient,
+                            zt::Tensor* contrast_error,
+                            [[maybe_unused]] const zt::Tensor& scratch = {}) {
+    check_images(prediction, target, dssim_weight);
 #ifdef BUILD_CUDA_MODULE
     if (prediction.device().is_cuda() && prediction.is_contiguous() &&
         target.is_contiguous() &&
@@ -105,6 +110,107 @@ zt::Tensor training_photometric(const zt::Tensor& prediction,
 
 zt::Tensor evaluation_dssim(const zt::Tensor& image, const zt::Tensor& target) {
     return photometric_impl(image, target, 1.F, nullptr, nullptr);
+}
+
+zt::Tensor correction_photometric(const zt::Tensor& corrected,
+                                  const zt::Tensor& raw,
+                                  const zt::Tensor& target,
+                                  float weight,
+                                  zt::Tensor& corrected_gradient,
+                                  zt::Tensor& raw_gradient,
+                                  zt::Tensor* contrast,
+                                  [[maybe_unused]] const zt::Tensor& scratch) {
+    check_images(corrected, target, weight);
+    ZT_CHECK(raw.defined() && raw.sizes() == target.sizes() &&
+                 raw.scalar_type() == zt::kFloat &&
+                 raw.device() == target.device(),
+             "raw render must match the corrected image");
+    // Keep a fixed denominator even in severely clipped frames. The main
+    // terms use the valid SSIM area, the hinge uses the full image.
+    const auto h = raw.size(1), w = raw.size(2);
+    constexpr int pad = 2 * kBlurRadius;
+    const auto count = weight > 0 && h > pad && w > pad
+                           ? 3 * (h - pad) * (w - pad)
+                           : raw.numel();
+    const auto inv = 1.F / static_cast<float>(count);
+    const CorrectionScale scale{
+        (1.F - weight) * inv,
+        weight * inv,
+        (1.F - weight) / static_cast<float>(raw.numel())};
+#ifdef BUILD_CUDA_MODULE
+    if (raw.device().is_cuda() &&
+        raw.numel() <= std::numeric_limits<int>::max())
+        return cuda::correction_photometric(corrected.contiguous(),
+                                            raw.contiguous(),
+                                            target.contiguous(),
+                                            scale,
+                                            corrected_gradient,
+                                            raw_gradient,
+                                            contrast,
+                                            gaussian_window().data(),
+                                            scratch);
+#endif
+    // Only censor pixels when all three channels approach black or white.
+    const auto smooth = [](const zt::Tensor& input) {
+        const auto t = input.clamp(zt::Scalar(0.F), zt::Scalar(1.F));
+        return t * t * (3.F - 2.F * t);
+    };
+    const auto hi = target[0].maximum(target[1]).maximum(target[2]);
+    const auto lo = target[0].minimum(target[1]).minimum(target[2]);
+    const auto shadow = smooth((14.F - 255.F * hi) / 8.F);
+    const auto highlight = smooth((255.F * lo - 246.F) / 6.F);
+    const auto mask = (1.F - shadow - highlight).unsqueeze(0);
+    const auto diff = corrected - target;
+    const auto hinge = .12F * shadow * (diff > 0.F).to(zt::kFloat) +
+                       .15F * highlight * (diff < 0.F).to(zt::kFloat);
+    auto gradient = diff.sign() * (scale.l1 * mask + scale.hinge * hinge);
+    auto loss = (gradient * diff).sum();
+    if (!contrast && weight == 0.F) {
+        corrected_gradient = std::move(gradient);
+        raw_gradient = zt::zeros_like(raw);
+        return loss;
+    }
+
+    // Exclude clipped samples from every neighbouring window. Outside
+    // the image we retain the ordinary SSIM zero padding with unit weight.
+    const auto mass = blur(mask, 1.F).maximum(1e-30F);
+    const auto moments = blur(mask * zt::cat({corrected,
+                                              raw,
+                                              target,
+                                              raw * raw,
+                                              target * target,
+                                              raw * target},
+                                             0)) /
+                         mass;
+    const auto x = moments.slice(0, 0, 3);
+    const auto r = moments.slice(0, 3, 6);
+    const auto y = moments.slice(0, 6, 9);
+    const auto rr = moments.slice(0, 9, 12);
+    const auto yy = moments.slice(0, 12, 15);
+    const auto ry = moments.slice(0, 15, 18);
+    const auto a = x * x + y * y + .0001F;
+    const auto b = (rr - r * r) + (yy - y * y) + .0009F;
+    const auto lum = (2.F * x * y + .0001F) / a;
+    const auto cs = (2.F * (ry - r * y) + .0009F) / b;
+    if (contrast)
+        *contrast = (1.F - cs).clamp(zt::Scalar(0.F), zt::Scalar(2.F)) *
+                    (mask > 0.F).to(zt::kFloat);
+    loss += scale.dssim * (mask * (1.F - lum * cs)).sum();
+
+    // Differentiate SSIM w.r.t. E[corrected], E[raw], E[raw²], E[raw·GT].
+    const auto gain = 2.F * lum / b;
+    const auto adjoints =
+        blur((mask / mass) * zt::cat({2.F * cs * (y - x * lum) / a,
+                                      gain * (r * cs - y),
+                                      -.5F * gain * cs,
+                                      gain},
+                                     0));
+    const auto factor = -scale.dssim * mask;
+    corrected_gradient = gradient + factor * adjoints.slice(0, 0, 3);
+    raw_gradient = factor * (adjoints.slice(0, 3, 6) +
+                             2.F * raw * adjoints.slice(0, 6, 9) +
+                             target * adjoints.slice(0, 9, 12));
+    return loss;
 }
 
 zt::Tensor photometric_tensor(const zt::Tensor& prediction,

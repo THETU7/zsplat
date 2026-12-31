@@ -3,6 +3,7 @@
 #include <fstream>
 #include <vector>
 
+#include "kernel/Appearance.h"
 #include "kernel/common/Appearance.h"
 #include "training/ColmapTraining.h"
 #include "training/TrainingEvaluation.h"
@@ -26,7 +27,14 @@ TEST(Appearance, PixelGradientsIncludeCameraAndGridGuidance) {
         for (int j = 0; j < base + grid_size; j++)
             p[j] = .026F * std::sin(j * .23F);
         for (int c = 0; c < 3; c++) p[frame_size + c * 5 + 2] = -.13F;
-        Pixel pixel{3, 3, image, target, p.data(), combined, combined};
+        Pixel pixel{3,
+                    3,
+                    image,
+                    target,
+                    p.data(),
+                    p.data() + frame_size,
+                    combined ? p.data() + base : nullptr,
+                    combined};
         auto objective = [&] {
             float data[n * 3]{};
             pixel.run<false>(i, data, nullptr, nullptr);
@@ -62,7 +70,8 @@ TEST(Appearance, ClippedTargetsImposeOneSidedBounds) {
     using namespace zsplat::kernel::isp;
     float params[base]{}, dp[base]{}, input[] = {.998F, .002F, .45F},
                                       target[] = {1, 0, 1}, data[3]{};
-    Pixel pixel{1, 1, input, target, params, true, false};
+    Pixel pixel{
+        1, 1, input, target, params, params + frame_size, nullptr, true};
     pixel.run<false>(0, data, nullptr, nullptr);
     EXPECT_FLOAT_EQ(data[0], 1);
     EXPECT_FLOAT_EQ(data[1], 0);
@@ -845,6 +854,172 @@ TEST_F(TrainingTest, CompactSHBandsSnapshotsAndRefine) {
     EXPECT_GT(trainer.cloud().sh_rest().abs().max().item<float>(), 0);
 }
 
+TEST(Appearance, DeviceAdamMatchesGridEdgeReference) {
+    using namespace zsplat::kernel;
+    using namespace zsplat::kernel::isp;
+    const zt::Device cuda(zt::kCUDA);
+    const auto options = zt::TensorOptions().device(cuda);
+    AppearanceBuffers previous, next;
+    auto grid = zt::zeros({3, grid_size});
+    auto* x = grid.data_ptr<float>();
+    auto adjoint = zt::zeros({base + grid_size});
+    auto* g = adjoint.data_ptr<float>() + base;
+    for (int i = 0; i < grid_size; ++i) {
+        x[i] = .1F * std::sin(.31F * i);
+        x[i + grid_size] = .0001F;
+        x[i + 2 * grid_size] = .00001F;
+        g[i] = .0003F * std::cos(.11F * i);
+    }
+    previous[0] = zt::zeros({3, frame_size}, options);
+    previous[1] = zt::zeros({3, camera_size}, options);
+    previous[2] = grid.to(cuda);
+    for (size_t i = 0; i < 3; ++i) next[i] = zt::empty_like(previous[i]);
+    auto step = common::adam_step(.001F, 13);
+    auto stats = appearance_adam_cuda(previous,
+                                      next,
+                                      {step, step, step},
+                                      true,
+                                      adjoint.to(cuda),
+                                      zt::full({1}, .5F, options))
+                     .cpu();
+    // CPU reference visits every undirected edge once, updating both endpoints.
+    constexpr float weight = 10.F / grid_size;
+    double energy = 0;
+    for (int i = 0; i < grid_size; i++) {
+        auto edge = [&](int stride) {
+            float d = x[i] - x[i - stride];
+            energy += weight * d * d;
+            g[i] += 2 * weight * d;
+            g[i - stride] -= 2 * weight * d;
+        };
+        if (i / 9 % side) edge(9);
+        if (i / (9 * side) % side) edge(9 * side);
+        if (i >= 9 * side * side) edge(9 * side * side);
+    }
+    EXPECT_FLOAT_EQ(stats.data_ptr<float>()[0], .5F);
+    EXPECT_NEAR(stats.data_ptr<float>()[1], energy, 1e-6);
+    EXPECT_FLOAT_EQ(stats.data_ptr<float>()[2], 1.F);
+    EXPECT_EQ((previous[2].cpu() - grid).abs().max().item<float>(), 0);
+    for (int i = 0; i < grid_size; i++) {
+        x[i] = common::adam_update(
+            x[i], x[i + grid_size], x[i + 2 * grid_size], g[i], step);
+    }
+    EXPECT_LT((next[2].cpu() - grid).abs().max().item<float>(), 1e-7F);
+}
+
+TEST(Appearance, GridGradientMatchesSerialAtPartialTileEdges) {
+    using namespace zsplat::kernel;
+    using namespace zsplat::kernel::isp;
+    const zt::Device cuda(zt::kCUDA);
+    constexpr int w = 267, h = 131, n = w * h;
+    auto input = zt::zeros({3, h, w});
+    auto gradient = zt::zeros_like(input);
+    auto pixels = input.data_ptr<float>();
+    auto d = gradient.data_ptr<float>();
+    for (int i = 0; i < 3 * n; i++) {
+        pixels[i] = .02F + .96F * ((i % 53) / 52.F);
+        d[i] = std::sin(.071F * i) / n;
+    }
+    AppearanceBuffers states;
+    auto options = zt::TensorOptions().device(cuda);
+    states[0] = zt::zeros({3, frame_size}, options);
+    states[1] = zt::zeros({3, camera_size}, options);
+    states[2] = zt::zeros({3, grid_size}, options);
+    for (bool correction : {false, true}) {
+        auto serial_gradient = gradient.clone();
+        auto gpu_gradient = gradient.to(cuda);
+        auto adjoint = zt::zeros({base + grid_size}, options);
+        if (correction) {
+            auto values = zt::zeros({3, grid_size});
+            for (int i = 0; i < grid_size; i++)
+                values.data_ptr<float>()[i] = .02F * std::sin(i * .013F);
+            states[2] = values.to(cuda);
+        }
+        appearance_cuda(input.to(cuda),
+                        {},
+                        states,
+                        true,
+                        gpu_gradient,
+                        adjoint,
+                        correction);
+        auto reference = zt::zeros({base + grid_size});
+        float* sums = reference.data_ptr<float>();
+        std::vector<float> params(base + grid_size);
+        auto grid = states[2].cpu();
+        std::copy_n(grid.data_ptr<float>(), grid_size, params.data() + base);
+        float* buffer = serial_gradient.data_ptr<float>();
+        Pixel pixel{w,
+                    h,
+                    pixels,
+                    nullptr,
+                    params.data(),
+                    params.data() + frame_size,
+                    params.data() + base,
+                    true};
+        for (int i = 0; i < n; ++i) {
+            float partial[base]{};
+            if (correction)
+                pixel.run<true, false, true>(i, buffer, partial, sums + base);
+            else
+                pixel.run<true>(i, buffer, partial, sums + base);
+            for (int j = 0; j < base; j++) sums[j] += partial[j];
+        }
+        EXPECT_LT(
+            (gpu_gradient.cpu() - serial_gradient).abs().max().item<float>(),
+            1e-8F);
+        EXPECT_LT((adjoint.cpu() - reference).abs().max().item<float>(), 1e-6F);
+    }
+}
+
+TEST(Appearance, DenseFrameAdamAndSkippedGridSteps) {
+    using namespace zsplat::kernel;
+    using namespace zsplat::kernel::isp;
+    const zt::Device cuda(zt::kCUDA);
+    auto options = zt::TensorOptions().device(cuda);
+    auto frames = zt::zeros({2, 3, frame_size});
+    frames.data_ptr<float>()[frame_size] = .25F;
+    frames.data_ptr<float>()[2 * frame_size] = .0625F;
+    auto grid = zt::zeros({3, grid_size});
+    float* x = grid.data_ptr<float>();
+    x[0] = .1F;
+    x[grid_size] = .003F;
+    x[2 * grid_size] = .00004F;
+    AppearanceBuffers previous{frames.to(cuda),
+                               zt::zeros({1, 3, camera_size}, options),
+                               grid.to(cuda)},
+        next;
+    for (int i = 0; i < 3; ++i) next[i] = zt::empty_like(previous[i]);
+    auto adam = common::adam_step(.001F, 21);
+    CorrectionStep step{
+        1, 0, 3, adam, adam, std::pow(.9F, 12.F), std::pow(.999F, 12.F)};
+    auto stats = correction_adam_cuda(previous,
+                                      next,
+                                      step,
+                                      zt::zeros({base + grid_size}, options),
+                                      zt::full({1}, .4F, options))
+                     .cpu();
+    const auto updated = next[0].cpu();
+    const float* f = updated.data_ptr<float>();
+    // The unsampled frame still follows its momentum. Projection redistributes
+    // the exposure shift to the second frame without changing either moment.
+    EXPECT_FLOAT_EQ(f[frame_size], .225F);
+    EXPECT_LT(f[0], 0);
+    EXPECT_FLOAT_EQ(f[0], -f[3 * frame_size]);
+    EXPECT_FLOAT_EQ(f[4 * frame_size], 0);
+    constexpr float weight =
+        10.F / (9 * 3) * (2.F / (8 * 16 * 15) + 1.F / (7 * 16 * 16));
+    EXPECT_NEAR(stats.data_ptr<float>()[1], .01F * weight, 1e-10);
+    auto result = next[2].cpu();
+    const auto* p = result.data_ptr<float>();
+    EXPECT_NEAR(p[grid_size], .003F * step.decay1 + .1F * .2F * weight, 1e-9);
+    EXPECT_NEAR(p[2 * grid_size],
+                .00004F * step.decay2 + .001F * .04F * weight * weight,
+                1e-10);
+    double sum = 0;
+    for (int i = 0; i < grid_size; i += 9) sum += p[i];
+    EXPECT_NEAR(sum, 0, 1e-6);
+}
+
 TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
@@ -865,9 +1040,18 @@ TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
         auto dark = image * .8F;
         EXPECT_ANY_THROW(trainer.step(camera, dark));
         EXPECT_ANY_THROW(trainer.step(camera, dark, 2, -1));
+        if (mode == zsplat::ExposureMode::Correction) {
+            EXPECT_ANY_THROW(
+                trainer.register_exposure_views({19, 19}, {5, 5}, 2));
+            trainer.register_exposure_views({19, 7}, {5, 5}, 3);
+        }
         auto first = trainer.step(camera, dark, 19, 5);
         for (int i = 0; i < 70; i++) trainer.step(camera, dark, 19, 5);
         EXPECT_LT(trainer.exposure_gain(19), 1);
+        if (mode == zsplat::ExposureMode::Correction)
+            EXPECT_NEAR(trainer.exposure_gain(19) * trainer.exposure_gain(7),
+                        1.F,
+                        1e-6);
         EXPECT_EQ(trainer.exposure_gain(20), 1);
         EXPECT_LT(trainer.step(camera, dark, 19, 5).photometric,
                   first.photometric);
@@ -877,8 +1061,20 @@ TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
         auto known =
             zsplat::TrainingEvaluation::camera_response(trainer, 5, image);
         EXPECT_GT((known - image).abs().max().item<float>(), 0);
+        if (mode == zsplat::ExposureMode::Correction) {
+            // Two centered frames interpolate exactly to a neutral frame.
+            auto middle = zsplat::TrainingEvaluation::nearest_response(
+                trainer, 5, 19, 7, .5F, image);
+            auto left = zsplat::TrainingEvaluation::nearest_response(
+                trainer, 5, 19, 19, 0.F, image);
+            EXPECT_LT((middle - known).abs().max().item<float>(), 1e-6F);
+            EXPECT_GT((middle - left).abs().max().item<float>(), 1e-6F);
+            EXPECT_ANY_THROW(trainer.register_exposure_views({4}, {5}, 1));
+        }
         trainer.save_checkpoint(path_.string());
         auto other = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        auto snapshot = trainer;
+        auto saved_gain = snapshot.exposure_gain(19);
         EXPECT_EQ(other.options().exposure_mode, mode);
         EXPECT_EQ(other.options().grid_start, 3U);
         for (int i = 0; i < 4; i++) {
@@ -887,9 +1083,41 @@ TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
             EXPECT_NEAR(a.loss, b.loss, 1e-6);
             EXPECT_NEAR(a.exposure_gain, b.exposure_gain, 1e-6);
         }
+        EXPECT_FLOAT_EQ(snapshot.exposure_gain(19), saved_gain);
+        auto cpu = zsplat::Trainer::load_checkpoint(path_.string(),
+                                                    zt::Device(zt::kCPU));
+        EXPECT_NEAR(cpu.exposure_gain(19), saved_gain, 1e-6);
+        cpu.save_checkpoint(path_.string());
+        auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        EXPECT_NEAR(snapshot.step(camera, dark, 19, 5).loss,
+                    restored.step(camera, dark, 19, 5).loss,
+                    1e-6);
         std::filesystem::resize_file(path_, 50);
         EXPECT_ANY_THROW(
             zsplat::Trainer::load_checkpoint(path_.string(), cuda));
+    }
+}
+
+TEST_F(TrainingTest, CorrectionAcceptsStreamingViewsAndRetainsGridClock) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
+    zsplat::TrainingOptions options;
+    options.exposure_mode = zsplat::ExposureMode::Correction;
+    options.grid_start = 1;
+    options.densify_interval = 0;
+    zsplat::Trainer trainer(test_cloud(cuda, 0), options);
+    const auto target =
+        zt::full({3, 3, 3}, .45F, zt::TensorOptions().device(cuda));
+    trainer.step(camera, target, 31, 2);
+    EXPECT_EQ(trainer.exposure_gain(31), 1.F);
+    for (int i = 0; i < 6; ++i) trainer.step(camera, target, 100 + i, i % 2);
+    trainer.save_checkpoint(path_.string());
+    auto resumed = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    for (int i = 0; i < 3; ++i) {
+        auto step = trainer.step(camera, target, 31, 2);
+        auto other = resumed.step(camera, target, 31, 2);
+        EXPECT_NEAR(step.exposure_gain, other.exposure_gain, 1e-6F);
+        EXPECT_NEAR(step.loss, other.loss, 1e-6F);
     }
 }
 

@@ -1,30 +1,9 @@
 #pragma once
-#include "Platform.h"
+#include <type_traits>
+
+#include "ExposureChroma.h"
 
 namespace zsplat::kernel::isp {
-// Frame: EV + eight projective chromaticity coordinates. Camera: three
-// independent optical centers, radial polynomials and response curves.
-constexpr int frame_size = 9, camera_size = 27;
-constexpr int base = frame_size + camera_size;
-constexpr int side = 16, levels = 8, grid_size = side * side * levels * 9;
-constexpr float ln2 = .69314718056F;
-// The same limits are enforced during Adam updates and checkpoint import.
-inline float limit(int group, int i) {
-    if (group != frame_size) return i % 9 == 0 ? 4.F : .25F;
-    if (i < 15) return i % 5 < 2 ? .25F : 2.F;
-    return i % 4 == 3 ? .35F : 1.F;
-}
-
-struct RGB {
-    float v[3];
-    ZSPLAT_HOST_DEVICE float& operator[](int i) { return v[i]; }
-    ZSPLAT_HOST_DEVICE float sum() const { return v[0] + v[1] + v[2]; }
-};
-
-ZSPLAT_HOST_DEVICE inline float bound(float x, float low, float high) {
-    return fminf(high, fmaxf(low, x));
-}
-
 // Each primary has two off-axis components. The three columns have
 // relative intensities (R,G,1). Normalizing preserves total intensity and
 // leaves eight degrees of freedom, including a movable neutral point.
@@ -120,19 +99,28 @@ struct Grid {
         }
         return color.apply(x, sample);
     }
-    ZSPLAT_HOST_DEVICE RGB backward(RGB g, const float* grid, float* dg) {
+    template<bool tiled>
+    ZSPLAT_HOST_DEVICE RGB
+    backward(RGB g, const float* grid, float* dg, int origin) {
         float ds[9];
         auto dx = color.backward(g, sample, ds);
         float dl = 0;
         for (int a = 0; a < 8; a++) {
+            int offset = index[a];
+            if constexpr (tiled) {
+                // A tile touches at most three nodes along either spatial axis.
+                int node = index[a] / 9 - origin;
+                offset = 9 * ((node / (side * side)) * 9 +
+                              (node / side % side) * 3 + node % side);
+            }
             float dot = 0;
             for (int b = 0; b < 9; b++) {
                 int pos = index[a] + b;
                 dot += ds[b] * grid[pos];
 #ifdef __CUDA_ARCH__
-                atomicAdd(dg + pos, w[a] * ds[b]);
+                atomicAdd(dg + offset + b, w[a] * ds[b]);
 #else
-                dg[pos] += w[a] * ds[b];
+                dg[offset + b] += w[a] * ds[b];
 #endif
             }
             dl += dw[a] * dot;
@@ -146,36 +134,54 @@ struct Grid {
 
 struct Pixel {
     int width, height;
-    const float *image, *target, *p;
-    bool combined, grid;
+    const float *image, *target, *p, *camera, *grid;
+    bool combined;
     // Recompute the local chain on backward instead of retaining per-pixel
     // intermediates. The backward pass replaces the incoming RGB gradient.
-    template<bool backward>
+    template<bool backward, bool tiled = false, bool correction = false>
     ZSPLAT_HOST_DEVICE void run(int idx,
                                 float* data,
                                 float* dp,
-                                float* dg) const {
+                                float* dg,
+                                int origin = 0,
+                                SliceGradient* slice = nullptr) const {
         int n = width * height;
         float x = idx % width + .5F, y = idx / width + .5F;
         float size = width > height ? width : height;
         float u = (x - width * .5F) / size, v = (y - height * .5F) / size;
         RGB rgb{}, falloff{}, r2{};
         for (int c = 0; c < 3; c++) {
-            auto q = p + frame_size + 5 * c;
+            auto q = camera + 5 * c;
             float a = u - q[0], b = v - q[1], r = a * a + b * b;
             r2[c] = r;
             falloff[c] = 1 + r * (q[2] + r * (q[3] + r * q[4]));
             rgb[c] = fmaxf(0, image[idx + c * n]) * bound(falloff[c], 0, 1);
         }
-        Color color;
-        RGB out = color.apply(rgb, p);
-        Grid residual;
-        if (grid) out = residual.apply(out, x / width, y / height, p + base);
+        std::conditional_t<correction, Chroma, Color> color;
+        const RGB global = color.apply(rgb, p);
+        RGB out = global;
+        std::conditional_t<correction, ChromaGrid, Grid> residual;
+        if constexpr (correction) {
+            // Fixed identity CRF bounds PPISP output before grid slicing.
+            for (int c = 0; c < 3; c++) out[c] = bound(out[c], 0, 1);
+            if (grid)
+                out = residual.apply(
+                    out,
+                    width > 1 ? float(idx % width) / (width - 1) : 0,
+                    height > 1 ? float(idx / width) / (height - 1) : 0,
+                    grid);
+        } else if (grid)
+            out = residual.apply(out, x / width, y / height, grid);
         RGB grad{};
         for (int c = 0; c < 3; c++) {
             int pos = idx + c * n, off = frame_size + 15 + c * 4;
             float t = target ? target[pos] : .5F, value = out[c];
-            if (combined) {
+            if constexpr (correction) {
+                if (backward)
+                    grad[c] = data[pos];
+                else
+                    data[pos] = bound(value, 0, 1);
+            } else if (combined) {
                 // Censored measurements constrain only one side of the
                 // response. Feed the remaining hinge residual to L1/SSIM.
                 constexpr float e = 1.F / 255;
@@ -189,17 +195,31 @@ struct Pixel {
                 else
                     data[pos] = satisfied ? t : bound(shifted, 0, 1);
             } else if (backward)
-                grad[c] = response(value, p + off, dp + off, data[pos]);
+                grad[c] = response(
+                    value, camera + (off - frame_size), dp + off, data[pos]);
             else
-                data[pos] = response(value, p + off, nullptr, 0);
+                data[pos] =
+                    response(value, camera + (off - frame_size), nullptr, 0);
         }
         if (!backward) return;
-        if (grid) grad = residual.backward(grad, p + base, dg);
+        if constexpr (correction && tiled)
+            grad = residual.defer(grad, *slice);
+        else if (grid)
+            grad = residual.template backward<tiled>(grad, grid, dg, origin);
+        if constexpr (correction) {
+            // Pass restoring gradients for out-of-range highlights/shadows.
+            for (int c = 0; c < 3; ++c) {
+                float val = global.v[c];
+                if (!((val > 0 && val < 1) || (val > 1 && grad[c] > 0) ||
+                      (val < 0 && grad[c] < 0)))
+                    grad[c] = 0;
+            }
+        }
         grad = color.backward(grad, p, dp);
         for (int c = 0; c < 3; c++) {
             int pos = idx + c * n, off = frame_size + c * 5;
             float raw = image[pos], r = r2[c], f = falloff[c];
-            auto q = p + off;
+            auto q = camera + 5 * c;
             float df = (f >= 0 && f <= 1) ? grad[c] * fmaxf(raw, 0) : 0;
             float dr = df * (q[2] + r * (2 * q[3] + 3 * r * q[4]));
             dp[off] = -2 * (u - q[0]) * dr;
@@ -207,7 +227,9 @@ struct Pixel {
             dp[off + 2] = df * r;
             dp[off + 3] = df * r * r;
             dp[off + 4] = df * r * r * r;
-            data[pos] = raw > 0 ? grad[c] * bound(f, 0, 1) : 0;
+            data[pos] = (correction ? raw >= 0 : raw > 0)
+                            ? grad[c] * bound(f, 0, 1)
+                            : 0;
         }
     }
 };
