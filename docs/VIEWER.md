@@ -316,9 +316,9 @@ Agent 在 `training.set_parameters` 或 `training.start` 中使用 `exposure_mod
 只有最后一种接受 `grid_start`。显式模式覆盖损失串中的曝光开关。
 旧配置省略模式时，正曝光权重选择 Simple，零权重选择 Off。续训自动恢复这些设置。
 `training.get_status` 返回 `exposure_mode`、`grid_start` 和 `grid_active`。
-训练进程默认将已激活的网格和 Adam 状态保留在显存。大数据集可在启动 Viewer 或
-Agent 服务前设置 `ZSPLAT_GRID_CACHE=2`，只让最近两张训练照片的网格常驻显存。
-续训允许更换缓存策略。
+新版 Exposure Correction 默认让最近两张训练照片的网格和 Adam 状态常驻显存。
+在启动 Viewer 或 Agent 服务前设置 `ZSPLAT_GRID_CACHE=all` 可切换为全显存驻留。
+续训允许更换[缓存策略](EXPOSURE.md#显存和检查点)。
 
 训练面板显示最近一次评测的 PSNR 和 SSIM。**Corrected** 表示 Exposure Correction 的
 邻帧校正结果，悬停可查看原始值、步数和留出图数量。**Raw** 表示其他模式的原始值。

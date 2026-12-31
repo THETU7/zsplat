@@ -495,7 +495,6 @@ zt::Tensor correction_photometric(const zt::Tensor& corrected,
     const auto* r = raw.data_ptr<float>();
     const auto* y = target.data_ptr<float>();
     auto grad = zt::empty_like(raw);
-    auto raw_grad = zt::empty_like(raw);
     const int blocks = (pixels + kThreads - 1) / kThreads;
     const bool backward_ssim = scale.dssim != 0.F;
     const bool forward_ssim = backward_ssim || contrast;
@@ -518,6 +517,16 @@ zt::Tensor correction_photometric(const zt::Tensor& corrected,
         support = zt::empty({pixels}, raw.options());
         mask = support.data_ptr<float>();
     }
+    // Both consumers finish before raster backward reuses the scratch.
+    // The corrected gradient itself must survive that reuse.
+    auto offset = used + pixels;
+    auto temporary_rgb = [&] {
+        if (capacity - offset < raw.numel()) return zt::empty_like(raw);
+        auto rgb = workspace.view({capacity}).narrow(0, offset, raw.numel());
+        offset += raw.numel();
+        return rgb.view(raw.sizes());
+    };
+    auto raw_grad = temporary_rgb();
     correction_l1<<<blocks, kThreads, 0, stream>>>(
         x,
         y,
@@ -531,7 +540,7 @@ zt::Tensor correction_photometric(const zt::Tensor& corrected,
     if (forward_ssim) {
         Window window;
         std::copy_n(weights, 2 * kBlurRadius + 1, window.weights);
-        auto cs = contrast ? zt::empty_like(raw) : zt::Tensor{};
+        auto cs = contrast ? temporary_rgb() : zt::Tensor{};
         auto* error = contrast ? cs.data_ptr<float>() : nullptr;
         auto run = [&](auto front, auto back) {
             correction_forward<<<front.blocks(), kThreads, 0, stream>>>(

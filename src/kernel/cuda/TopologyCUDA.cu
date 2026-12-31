@@ -198,6 +198,12 @@ void Workspace::ordinary_holes() {
     sort(victims);
 }
 zt::Tensor Workspace::slots(int holes, int births) {
+    // Ranking is complete. Reuse its two double buffers for the int64
+    // slots and scan before materializing the rest of the density plan.
+    ids = {};
+    keys = {};
+    sorted = {};
+    counts = {};
     auto slots = zt::empty({n}, opt.dtype(zt::kLong));
     mark_slots<<<blocks_for(n), kBlockSize, 0, zt::cuda::GetStream()>>>(
         n,
@@ -209,6 +215,7 @@ zt::Tensor Workspace::slots(int holes, int births) {
         order.data_ptr<int>(),
         dead.data_ptr<int>());
     ZT_CUDA_GET_LAST_ERROR("mark slots");
+    order = {};
     return slots.cumsum(0);
 }
 

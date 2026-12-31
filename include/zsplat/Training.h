@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -289,7 +290,7 @@ private:
     struct AppearancePass;
     struct AppearanceAdam {
         uint64_t updates = 0;
-        // [3, N] parameters, first and second moments on the training device.
+        // [3, N] parameters and both moments. Cold grids can live on CPU.
         // Steps write new storage so Trainer copies can share past states.
         zt::Tensor packed;
     };
@@ -309,6 +310,8 @@ private:
     static bool use_grid_cache();
     bool cache_grids_ = false;
     std::array<int64_t, 2> resident_grids_{{-1, -1}};
+    struct GridStaging;
+    std::shared_ptr<GridStaging> grid_staging_;
     struct Exposure {
         uint64_t updates = 0;
         float log_gain = 0, first = 0, second = 0;

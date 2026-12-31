@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string_view>
 
+#include "ztensor/zt/cuda/Exception.h"
+#include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
 #include "kernel/common/Appearance.h"
@@ -61,7 +64,8 @@ float schedule(uint64_t step, uint64_t plan, uint64_t warmup) {
 }  // namespace
 bool Trainer::use_grid_cache() {
     const char* setting = std::getenv("ZSPLAT_GRID_CACHE");
-    if (!setting || std::string_view(setting) == "all") return false;
+    if (!setting) return true;
+    if (std::string_view(setting) == "all") return false;
     ZT_CHECK(std::string_view(setting) == "2",
              "ZSPLAT_GRID_CACHE must be all or 2");
     return true;
@@ -146,13 +150,91 @@ zt::Tensor TrainingEvaluation::nearest_response(const Trainer& trainer,
     return result;
 }
 
-Trainer::AppearancePass::AppearancePass(const Trainer& trainer,
+// Only the transfer buffers are pinned. The per-view host copies are
+// ordinary CPU tensors and remain immutable across Trainer snapshots.
+#ifdef BUILD_CUDA_MODULE
+struct Trainer::GridStaging {
+    static constexpr size_t bytes = 3 * grid_size * sizeof(float);
+    char* data = nullptr;
+    cudaStream_t stream = nullptr;
+    bool pending = false;
+
+    GridStaging() {
+        const auto status = cudaMallocHost(&data, 2 * bytes);
+        if (status == cudaErrorMemoryAllocation)
+            (void)cudaGetLastError();  // Fall back to synchronous copies.
+        else
+            ZT_CUDA_CHECK(status);
+    }
+    ~GridStaging() {
+        // Only an exception before the loss readback can leave work queued.
+        if (pending) ZT_CUDA_CHECK_SOFT(cudaStreamSynchronize(stream));
+        if (data) ZT_CUDA_CHECK_SOFT(cudaFreeHost(data));
+    }
+};
+#endif
+
+void Trainer::AppearancePass::stage_grid(Trainer& trainer) {
+    const auto& recent = trainer.resident_grids_;
+    const auto it = trainer.grids_.find(image_id);
+    auto& grid = params[2];
+    if (it == trainer.grids_.end())
+        grid = zt::zeros({3, grid_size}, input.options());
+    else {
+        grid = it->second.packed;
+        updates[2] = it->second.updates;
+    }
+    const bool upload = grid.device() != input.device();
+    const bool evict =
+        recent[1] >= 0 && recent[0] != image_id && recent[1] != image_id;
+    if (!upload && !evict) return;
+#ifdef BUILD_CUDA_MODULE
+    staging = std::move(trainer.grid_staging_);
+    if (!staging || staging.use_count() != 1)
+        staging = std::make_shared<GridStaging>();
+    auto* data = staging->data;
+    if (data) {
+        const auto stream = zt::cuda::GetStream();
+        staging->stream = stream;
+        staging->pending = true;
+        constexpr auto bytes = GridStaging::bytes;
+        if (upload) {
+            std::memcpy(data, grid.data_ptr<float>(), bytes);
+            grid = zt::empty({3, grid_size}, input.options());
+            ZT_CUDA_CHECK(cudaMemcpyAsync(grid.data_ptr<float>(),
+                                          data,
+                                          bytes,
+                                          cudaMemcpyHostToDevice,
+                                          stream));
+        }
+        if (evict) {
+            const auto& old = trainer.grids_.at(recent[1]).packed;
+            evicted = zt::empty({3, grid_size},
+                                zt::TensorOptions().dtype(zt::kFloat));
+            ZT_CUDA_CHECK(cudaMemcpyAsync(data + bytes,
+                                          old.data_ptr<float>(),
+                                          bytes,
+                                          cudaMemcpyDeviceToHost,
+                                          stream));
+        }
+        return;
+    }
+#endif
+    if (upload) grid = grid.to(input.device());
+    if (evict) evicted = trainer.grids_.at(recent[1]).packed.cpu();
+}
+
+Trainer::AppearancePass::AppearancePass(Trainer& trainer,
                                         int64_t id,
                                         int64_t cid,
                                         zt::Tensor& image,
                                         const zt::Tensor& gt,
                                         TrainingStep& result)
-    : image_id(id),
+    :
+#ifdef BUILD_CUDA_MODULE
+      device_guard(image.device()),
+#endif
+      image_id(id),
       camera_id(cid),
       combined(trainer.options_.exposure_mode == ExposureMode::Correction),
       correction(trainer.correction()),
@@ -197,8 +279,12 @@ Trainer::AppearancePass::AppearancePass(const Trainer& trainer,
         load(trainer.frames_, id, 0, frame_size);
         load(trainer.cameras_, cid, 1, camera_size);
     }
-    if (combined && result.iteration >= trainer.options_.grid_start)
-        load(trainer.grids_, id, 2, grid_size);
+    if (combined && result.iteration >= trainer.options_.grid_start) {
+        if (trainer.cache_grids_)
+            stage_grid(trainer);
+        else
+            load(trainer.grids_, id, 2, grid_size);
+    }
     image = zt::empty_like(input);
     forward(input, target, params, combined, image, correction);
 }
@@ -245,6 +331,14 @@ void Trainer::AppearancePass::backward(const TrainingOptions& options,
             if (tables[i].defined()) next[i] = zt::empty_like(tables[i]);
         stats = kernel::correction_adam_cuda(tables, next, step, adjoint, loss)
                     .cpu();
+        // The same-stream scalar readback also completes both grid copies.
+        if (staging && staging->pending) {
+            staging->pending = false;
+            if (evicted.defined())
+                std::memcpy(evicted.data_ptr<float>(),
+                            staging->data + GridStaging::bytes,
+                            GridStaging::bytes);
+        }
     } else {
         const float lr = schedule(result.iteration, options.total_steps, 500);
         std::array<kernel::common::AdamStep, 3> steps{};
@@ -281,11 +375,10 @@ void Trainer::AppearancePass::commit(Trainer& trainer) {
     if (correction) {
         if (trainer.cache_grids_ && next[2].defined()) {
             auto& recent = trainer.resident_grids_;
+            if (staging) trainer.grid_staging_ = std::move(staging);
             if (recent[0] != image_id) {
-                if (recent[1] >= 0 && recent[1] != image_id) {
-                    auto& previous = trainer.grids_.at(recent[1]).packed;
-                    previous = previous.cpu();
-                }
+                if (evicted.defined())
+                    trainer.grids_.at(recent[1]).packed = std::move(evicted);
                 recent = {image_id, recent[0]};
             }
         }

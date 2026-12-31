@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 
@@ -1159,6 +1160,54 @@ TEST_F(TrainingTest, CorrectionAcceptsStreamingViewsAndRetainsGridClock) {
         EXPECT_NEAR(step.exposure_gain, other.exposure_gain, 1e-6F);
         EXPECT_NEAR(step.loss, other.loss, 1e-6F);
     }
+}
+
+TEST_F(TrainingTest, CorrectionGridEvictionMatchesResidentAndResumedState) {
+    struct GridSetting {
+        const char* name = "ZSPLAT_GRID_CACHE";
+        bool present = std::getenv(name) != nullptr;
+        std::string old = present ? std::getenv(name) : "";
+        void set(const char* value) const {
+#ifdef _WIN32
+            ASSERT_EQ(_putenv_s(name, value ? value : ""), 0);
+#else
+            ASSERT_EQ(value ? setenv(name, value, 1) : unsetenv(name), 0);
+#endif
+        }
+        ~GridSetting() { set(present ? old.c_str() : nullptr); }
+    } setting;
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
+    const auto cloud = test_cloud(cuda, 0);
+    zsplat::TrainingOptions options;
+    options.exposure_mode = zsplat::ExposureMode::Correction;
+    options.grid_start = 1;
+    options.densify_interval = 0;
+    const auto target =
+        zt::full({3, 3, 3}, .45F, zt::TensorOptions().device(cuda));
+    setting.set("all");
+    zsplat::Trainer resident(cloud, options);
+    setting.set(nullptr);
+    zsplat::Trainer cached(cloud, options);
+    const auto compare = [&](auto& a, auto& b, int id) {
+        auto image = target * (.6F + .1F * id);
+        const auto x = a.step(camera, image, id, 1);
+        const auto y = b.step(camera, image, id, 1);
+        EXPECT_NEAR(x.loss, y.loss, 1e-6F);
+        EXPECT_NEAR(x.exposure_gain, y.exposure_gain, 1e-6F);
+    };
+    for (int i = 0; i < 6; ++i)
+        for (int id : {1, 2, 3, 2, 2, 4, 1}) compare(resident, cached, id);
+    auto snapshot = cached;
+    cached.save_checkpoint(path_.string());
+    setting.set("all");
+    auto loaded = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    for (int id : {3, 4, 2, 1}) compare(resident, cached, id);
+    for (int id : {2, 4, 1, 3}) compare(loaded, snapshot, id);
+    resident.save_checkpoint(path_.string());
+    setting.set("2");
+    auto cold = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+    for (int id : {1, 4, 1, 3, 2, 4}) compare(resident, cold, id);
 }
 
 TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {

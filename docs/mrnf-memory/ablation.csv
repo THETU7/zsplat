@@ -1,0 +1,17 @@
+scene,seed,steps,zsplat,allocator,grid,probe,peak_to_step4000_MiB,process_peak_MiB
+room,17,4000,before,before,all,1,512.0,512.0
+room,17,4000,before,before,sync2,0,448.0,448.0
+room,17,4000,after,before,async2,0,448.0,448.0
+room,17,4000,after,after,all,0,408.0,408.0
+room,17,4000,after,after,async2,0,338.0,338.0
+room,17,4000,after,after,async2,1,338.0,338.0
+room,17,4000,before,exact_except_256k_to_2m_and_under_2k,all,0,972.0,972.0
+room,17,4000,before,exact_except_256k_to_2m_and_under_2k,sync2,0,364.0,364.0
+bicycle,17,4000,before,before,all,1,488.0,488.0
+bicycle,17,4000,before,before,sync2,0,448.0,448.0
+bicycle,17,4000,after,before,async2,0,448.0,448.0
+bicycle,17,4000,after,after,all,0,416.0,416.0
+bicycle,17,4000,after,after,async2,0,340.0,340.0
+bicycle,17,4000,after,after,async2,1,340.0,340.0
+bicycle,17,4000,before,exact_except_256k_to_2m_and_under_2k,all,0,780.0,780.0
+bicycle,17,4000,before,exact_except_256k_to_2m_and_under_2k,sync2,0,364.0,364.0

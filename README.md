@@ -225,9 +225,9 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 `--grid-start` 仅用于 Exposure Correction，默认从第 1000 步起启用网格。
 计划短于该步数时不会训练网格。显式模式优先于 `--losses` 的 `exposure`，其他损失照常保留。
 新建 Exposure Correction 使用 V18 保存逐图和逐相机参数、Adam 状态、网格和上次更新步。
-旧 V17 工程保留原算法，独立 PPISP 继续写入 V17。默认将已激活网格常驻显存。
-显存有限时，在启动 CLI、Viewer 或 Agent 服务前设置 `ZSPLAT_GRID_CACHE=2`，
-让 GPU 仅保留最近两张照片的网格及 Adam 状态，其余放在主存。`all` 恢复默认。
+旧 V17 工程保留原算法，独立 PPISP 继续写入 V17。新版 Exposure Correction 默认让 GPU
+保留最近两张照片的网格及 Adam 状态，其余存放在主存。在启动 CLI、Viewer 或 Agent 服务前
+设置 `ZSPLAT_GRID_CACHE=all` 可恢复全显存驻留。两种策略都在 GPU 上更新网格。
 续训时省略模式及网格参数。[实现和双场景实测](docs/EXPOSURE.md)说明了与参考实现的区别。
 
 新任务可用 `--losses` 传逗号分隔的 `名称=权重`。省略时所有新增项关闭。

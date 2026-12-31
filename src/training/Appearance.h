@@ -1,9 +1,16 @@
 #pragma once
+#include "ztensor/zt/cuda/Guard.h"
+
 #include "kernel/Appearance.h"
 #include "zsplat/Training.h"
 namespace zsplat {
 // Stage the update independently until Gaussian training succeeds.
 struct Trainer::AppearancePass {
+#ifdef BUILD_CUDA_MODULE
+    // Keep the owning device current until an interrupted transfer has
+    // drained, even when the caller uses another device's default stream.
+    const zt::CUDAScopedDevice device_guard;
+#endif
     kernel::AppearanceBuffers params, next;
     std::array<uint64_t, 3> updates{};
     int64_t image_id, camera_id;
@@ -14,7 +21,10 @@ struct Trainer::AppearancePass {
     // only the active rows for the pixel kernels.
     kernel::AppearanceBuffers tables;
     zt::Tensor input, target;
-    AppearancePass(const Trainer&,
+    std::shared_ptr<GridStaging> staging;
+    zt::Tensor evicted;
+    void stage_grid(Trainer&);
+    AppearancePass(Trainer&,
                    int64_t,
                    int64_t,
                    zt::Tensor&,

@@ -95,11 +95,16 @@ TEST(CorrectionLoss, CudaScratchAndFullImageMatchTensorReference) {
                                                  raw_grad,
                                                  &contrast,
                                                  {});
-        for (int size : {3, 4}) {
+        for (int size : {3, 4, 7}) {
             zt::Tensor dx, dr, cs;
             auto workspace = zt::empty({size * r.numel()}, r.options());
             auto actual =
                 correction_photometric(x, r, y, weight, dx, dr, &cs, workspace);
+            EXPECT_NE(dx.GetBlob(), workspace.GetBlob());
+            EXPECT_EQ(dr.GetBlob() == workspace.GetBlob(),
+                      weight > 0 && size != 4);
+            EXPECT_EQ(cs.GetBlob() == workspace.GetBlob(),
+                      weight > 0 && size == 7);
             EXPECT_NEAR(actual.item<float>(), loss.item<float>(), 2e-5F);
             EXPECT_LT((dx.cpu() - grad).abs().max().item<float>(), 2e-5F);
             EXPECT_LT((dr.cpu() - raw_grad).abs().max().item<float>(), 2e-5F);

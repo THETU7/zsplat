@@ -14,6 +14,8 @@ zt::Tensor training_photometric(const zt::Tensor&,
                                 const zt::Tensor&);
 // Pass the clamped corrected image and the original render. Propagate
 // corrected_gradient through the ISP, then add raw_gradient to its result.
+// On CUDA raw_gradient and contrast may borrow disjoint scratch slices.
+// Consume both before the next operation that writes scratch.
 zt::Tensor correction_photometric(const zt::Tensor& corrected,
                                   const zt::Tensor& raw,
                                   const zt::Tensor& target,
