@@ -65,7 +65,8 @@ static void preprocess(const GaussianCloud& cloud,
                        const PinholeCamera& camera,
                        const RenderOptions& options,
                        RenderContext& context,
-                       bool image_only) {
+                       bool image_only,
+                       bool rgb = true) {
     ZT_CHECK(std::isfinite(options.mip_variance) && options.mip_variance >= 0,
              "Mip variance must be finite and nonnegative");
     const zt::Tensor& means = cloud.means();
@@ -102,7 +103,7 @@ static void preprocess(const GaussianCloud& cloud,
     next.conic_opacity = zt::empty({n, 4}, float_options);
     if (options.mip_variance > 0)
         next.mip_state = zt::zeros({n, 4}, float_options);
-    next.rgb = zt::empty({n, 3}, float_options);
+    if (rgb) next.rgb = zt::empty({n, 3}, float_options);
     const auto device_options = zt::TensorOptions().device(means.device());
     if (!image_only)
         next.clamped = zt::empty({n, 3}, device_options.dtype(zt::kBool));
@@ -114,8 +115,8 @@ static void preprocess(const GaussianCloud& cloud,
                               cloud.log_scales().contiguous(),
                               cloud.rotations().contiguous(),
                               cloud.opacity_logits().contiguous(),
-                              cloud.sh_dc().contiguous(),
-                              sh_rows(cloud.sh_rest()),
+                              rgb ? cloud.sh_dc().contiguous() : cloud.sh_dc(),
+                              rgb ? sh_rows(cloud.sh_rest()) : cloud.sh_rest(),
                               next);
     context = std::move(next);
 }
@@ -138,6 +139,40 @@ void render(const GaussianCloud& cloud,
                        context,
                        out_image,
                        RasterForward::Storage::Snapshot);
+}
+
+RenderOutputs render_outputs(const GaussianCloud& cloud,
+                             const PinholeCamera& camera,
+                             const RenderOptions& options,
+                             const RenderRequest& request) {
+    ZT_CHECK(request.rgb || request.alpha,
+             "Request at least one raster output");
+    RenderOutputs outputs;
+    RenderContext context;
+    if (!request.alpha) {
+        RasterForward::run(cloud,
+                           camera,
+                           options,
+                           context,
+                           outputs.rgb,
+                           RasterForward::Storage::ImageOnly);
+        return outputs;
+    }
+    preprocess(cloud, camera, options, context, true, request.rgb);
+    kernel::bin_and_sort(context, nullptr);
+    context.point_offsets = {};
+    context.tiles_touched = {};
+    context.radii = {};
+    context.mip_state = {};
+    context.depths = {};
+
+    const auto h = context.camera.height;
+    const auto w = context.camera.width;
+    const auto storage = cloud.means().options();
+    if (request.rgb) outputs.rgb = zt::empty({3, h, w}, storage);
+    outputs.alpha = zt::empty({1, h, w}, storage);
+    kernel::launch_outputs(context, outputs);
+    return outputs;
 }
 
 void RasterForward::run(const GaussianCloud& cloud,

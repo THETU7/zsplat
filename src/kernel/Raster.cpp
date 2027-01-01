@@ -106,6 +106,15 @@ void launch_composite(RenderContext& context,
                  image.device().string());
 }
 
+void launch_outputs(RenderContext& context, RenderOutputs& outputs) {
+#ifdef BUILD_CUDA_MODULE
+    if (context.means2D.device().is_cuda())
+        return cuda::launch_outputs(context, outputs);
+#endif
+    ZT_LOG_ERROR("launch_outputs: unsupported device {}",
+                 context.means2D.device().string());
+}
+
 void launch_backward(const RenderContext& context,
                      const zt::Tensor& image_grad,
                      const zt::Tensor& means,

@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "ztensor/zt/cuda/Exception.h"
+#include "ztensor/zt/cuda/Stream.h"
 #include "ztensor/zt/TensorFactories.h"
 
 #include "kernel/Photometric.h"
@@ -636,6 +638,90 @@ TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
                    image);
     EXPECT_EQ(empty.point_list.numel(), 0);
     EXPECT_EQ(image.abs().max().item<float>(), 0);
+}
+
+TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
+    cudaStream_t stream{};
+    ZT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    {
+        zt::cuda::CUDAStreamGuard guard(stream);
+        const zsplat::PinholeCamera camera({17, 19, 16, 16, 8.5F, 7.5F}, {});
+        auto spec = single_gaussian({0, 0, 2}, {-2, -2, -2}, {1, 0, 0, 0}, 3);
+        spec.sh_rest[6] = 0.25F;
+        const auto cloud = make_cloud(spec);
+        EXPECT_THROW(zsplat::render_outputs(cloud, camera, {}, {}),
+                     std::runtime_error);
+        for (bool tight : {true, false}) {
+            zsplat::RenderOptions options;
+            options.background = {0.2F, 0.4F, 0.8F};
+            options.tight_tile_culling = tight;
+            options.two_stage_tile_sort = tight;
+            options.mip_variance = tight ? 0.1F : 0;
+            zsplat::RenderContext context;
+            zt::Tensor image;
+            zsplat::render(cloud, camera, options, context, image);
+            zsplat::RenderRequest request;
+            request.rgb = request.alpha = true;
+            const auto both =
+                zsplat::render_outputs(cloud, camera, options, request);
+            request.rgb = false;
+            const auto opacity =
+                zsplat::render_outputs(cloud, camera, options, request);
+            request.rgb = true;
+            request.alpha = false;
+            const auto color =
+                zsplat::render_outputs(cloud, camera, options, request);
+            EXPECT_FALSE(opacity.rgb.defined());
+            EXPECT_FALSE(color.alpha.defined());
+            for (const auto& map :
+                 {both.rgb, both.alpha, color.rgb, opacity.alpha}) {
+                EXPECT_EQ(map.scalar_type(), zt::kFloat);
+                EXPECT_EQ(map.device(), cloud.means().device());
+                EXPECT_TRUE(map.is_contiguous());
+            }
+            EXPECT_EQ(both.rgb.sizes(), image.sizes());
+            EXPECT_EQ(color.rgb.sizes(), image.sizes());
+            EXPECT_EQ(both.alpha.dim(), 3);
+            EXPECT_EQ(both.alpha.size(0), 1);
+            EXPECT_EQ(both.alpha.size(1), 19);
+            EXPECT_EQ(both.alpha.size(2), 17);
+            EXPECT_EQ(opacity.alpha.sizes(), both.alpha.sizes());
+            EXPECT_NE(both.alpha.data_ptr(), opacity.alpha.data_ptr());
+            EXPECT_NE(both.rgb.data_ptr(), color.rgb.data_ptr());
+            EXPECT_EQ((both.rgb - image).abs().max().item<float>(), 0);
+            EXPECT_EQ((color.rgb - image).abs().max().item<float>(), 0);
+            const auto expected =
+                zt::ones_like(context.final_T) - context.final_T;
+            EXPECT_EQ((both.alpha[0] - expected).abs().max().item<float>(), 0);
+            EXPECT_EQ((opacity.alpha[0] - expected).abs().max().item<float>(),
+                      0);
+            EXPECT_GT(elem_f(both.alpha, 7 * 17 + 8), 0);
+        }
+        EXPECT_EQ(zt::cuda::GetStream(), stream);
+    }
+    ZT_CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlpha) {
+    const zsplat::PinholeCamera camera({17, 5, 16, 16, 0.5F, 0.5F}, {});
+    zsplat::RenderOptions options;
+    options.background = {0.125F, 0.25F, 0.75F};
+    zsplat::RenderRequest request;
+    request.alpha = request.rgb = true;
+    CloudSpec spec{};
+    for (int n : {0, 1}) {
+        if (n) append_splat(spec, {0, 0, -1}, 0.125F, {1, 0, 0});
+        const auto maps =
+            zsplat::render_outputs(make_cloud(spec), camera, options, request);
+        EXPECT_EQ(maps.alpha.abs().max().item<float>(), 0);
+        for (int channel = 0; channel < 3; ++channel) {
+            EXPECT_EQ((maps.rgb[channel] - options.background[channel])
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      0);
+        }
+    }
 }
 
 TEST(RasterRender, BlendsInDepthOrderAtPixelCenters) {

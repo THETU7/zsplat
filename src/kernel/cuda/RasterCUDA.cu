@@ -306,7 +306,7 @@ __device__ float view_direction(
     return length;
 }
 
-template<bool Balanced>
+template<bool Balanced, bool RGB = true>
 __global__ void preprocess_kernel(int num,
                                   int degree,
                                   int64_t rest_stride,
@@ -343,7 +343,7 @@ __global__ void preprocess_kernel(int num,
         }
     for (int i = 0; i < 3; ++i) {
         if (out_conic) out_conic[3 * idx + i] = 0.0F;
-        out_rgb[3 * idx + i] = 0.0F;
+        if constexpr (RGB) out_rgb[3 * idx + i] = 0.0F;
         if (out_clamped) out_clamped[3 * idx + i] = false;
     }
     out_radii[idx] = 0;
@@ -451,24 +451,26 @@ __global__ void preprocess_kernel(int num,
         return;
     }
 
-    // View-dependent SH color: direction from the camera center to the
-    // Gaussian, basis in PLY order, +0.5 offset, clamped at 0 with the clamp
-    // flags recorded for the backward.
-    float3 direction;
-    view_direction(cam, px, py, pz, direction);
-    float basis[16];
-    common::sh_basis(direction.x, direction.y, direction.z, basis);
-    const int num_coeffs = (degree + 1) * (degree + 1);
-    for (int c = 0; c < 3; ++c) {
-        float color = basis[0] * sh_dc[3 * idx + c];
-        for (int k = 1; k < num_coeffs; ++k) {
-            color += basis[k] * sh_rest[idx * rest_stride + (k - 1) * 3 + c];
+    if constexpr (RGB) {
+        // View-dependent SH color: direction from the camera center to the
+        // Gaussian, basis in PLY order, +0.5 offset, clamped at 0 with the
+        // clamp flags recorded for the backward.
+        float3 direction;
+        view_direction(cam, px, py, pz, direction);
+        float basis[16];
+        common::sh_basis(direction.x, direction.y, direction.z, basis);
+        const int num_coeffs = (degree + 1) * (degree + 1);
+        for (int c = 0; c < 3; ++c) {
+            float color = basis[0] * sh_dc[3 * idx + c];
+            for (int k = 1; k < num_coeffs; ++k) {
+                color +=
+                    basis[k] * sh_rest[idx * rest_stride + (k - 1) * 3 + c];
+            }
+            color += 0.5F;
+            if (out_clamped) out_clamped[3 * idx + c] = color < 0.0F;
+            out_rgb[3 * idx + c] = color < 0.0F ? 0.0F : color;
         }
-        color += 0.5F;
-        if (out_clamped) out_clamped[3 * idx + c] = color < 0.0F;
-        out_rgb[3 * idx + c] = color < 0.0F ? 0.0F : color;
     }
-
     out_means2d[idx] = center;
     out_depths[idx] = tz;
     if (out_cov3d) {
@@ -791,7 +793,17 @@ __device__ unsigned candidate_regions(const Splat& splat,
     return rows * columns;
 }
 
-template<bool Record>
+// Keep backward state out of forward-only feature kernels and vice versa.
+struct ReplayOutput {
+    float* final_T;
+    int* n_contrib;
+};
+
+struct MapOutput {
+    float* alpha;
+};
+
+template<bool Record, class Output = ReplayOutput, bool RGB = true>
 __global__ void composite(int width,
                           int height,
                           int grid_x,
@@ -802,8 +814,7 @@ __global__ void composite(int width,
                           const float4* conic_opacity,
                           const float* rgb,
                           float* image,
-                          float* final_T,
-                          int* n_contrib,
+                          Output output,
                           unsigned* coverage) {
     __shared__ Splat batch[kBlockSize];
     __shared__ unsigned regions[kBlockSize];
@@ -831,8 +842,12 @@ __global__ void composite(int width,
         }
         const int length = min(kBlockSize, range.y - start);
         if (lane < length) {
-            batch[lane] =
-                load_splat(points[start + lane], centers, conic_opacity, rgb);
+            const int id = points[start + lane];
+            if constexpr (RGB) {
+                batch[lane] = load_splat(id, centers, conic_opacity, rgb);
+            } else {
+                batch[lane] = {centers[id], conic_opacity[id], {}};
+            }
             if constexpr (Record) {
                 regions[lane] = candidate_regions(batch[lane], tile_x, tile_y);
             }
@@ -878,10 +893,12 @@ __global__ void composite(int width,
                     done = true;
                     break;
                 }
-                const float weight = alpha * transmittance;
-                color.x += splat.color.x * weight;
-                color.y += splat.color.y * weight;
-                color.z += splat.color.z * weight;
+                if constexpr (RGB) {
+                    const float weight = alpha * transmittance;
+                    color.x += splat.color.x * weight;
+                    color.y += splat.color.y * weight;
+                    color.z += splat.color.z * weight;
+                }
                 transmittance = remaining;
                 last = start - range.x + i + 1;
                 if constexpr (Record) {
@@ -903,13 +920,17 @@ __global__ void composite(int width,
     if (inside) {
         const int64_t plane = static_cast<int64_t>(width) * height;
         const int64_t pixel = static_cast<int64_t>(y) * width + x;
-        if (final_T) {
-            final_T[pixel] = transmittance;
-            n_contrib[pixel] = last;
+        if constexpr (std::is_same_v<Output, MapOutput>) {
+            output.alpha[pixel] = 1.0F - transmittance;
+        } else if (output.final_T) {
+            output.final_T[pixel] = transmittance;
+            output.n_contrib[pixel] = last;
         }
-        image[pixel] = color.x + transmittance * background.x;
-        image[pixel + plane] = color.y + transmittance * background.y;
-        image[pixel + 2 * plane] = color.z + transmittance * background.z;
+        if constexpr (RGB) {
+            image[pixel] = color.x + transmittance * background.x;
+            image[pixel + plane] = color.y + transmittance * background.y;
+            image[pixel + 2 * plane] = color.z + transmittance * background.z;
+        }
     }
 }
 
@@ -1802,10 +1823,12 @@ void launch_preprocess(const zt::Tensor& means,
     const CameraArgs cam = camera_args(context);
 
     cudaStream_t stream = zt::cuda::GetStream();
-    auto kernel = context.options.stop_the_pop_binning &&
-                          context.options.tight_tile_culling
-                      ? preprocess_kernel<true>
-                      : preprocess_kernel<false>;
+    const bool balanced = context.options.stop_the_pop_binning &&
+                          context.options.tight_tile_culling;
+    auto kernel = balanced ? preprocess_kernel<true> : preprocess_kernel<false>;
+    if (!context.rgb.defined())
+        kernel = balanced ? preprocess_kernel<true, false>
+                          : preprocess_kernel<false, false>;
     kernel<<<blocks_for(num), kBlockSize, 0, stream>>>(
         num,
         context.sh_degree,
@@ -1829,7 +1852,7 @@ void launch_preprocess(const zt::Tensor& means,
         context.mip_state.defined()
             ? static_cast<float4*>(context.mip_state.data_ptr())
             : nullptr,
-        static_cast<float*>(context.rgb.data_ptr()),
+        context.rgb.defined() ? context.rgb.data_ptr<float>() : nullptr,
         context.clamped.defined() ? context.clamped.data_ptr<bool>() : nullptr,
         static_cast<int*>(context.radii.data_ptr()),
         context.tiles_touched.data_ptr<int64_t>());
@@ -2145,16 +2168,23 @@ static void schedule_tiles(const RenderContext& context,
                       words > 0 ? words * sizeof(int) : 0);
 }
 
-void launch_composite(RenderContext& context,
-                      zt::Tensor& image,
-                      zt::Tensor& coverage) {
-    const zt::CUDAScopedDevice guard(image.device());
+template<class Output>
+void dispatch_composite(RenderContext& context,
+                        zt::Tensor& image,
+                        zt::Tensor& coverage,
+                        Output output) {
+    const zt::CUDAScopedDevice guard(context.means2D.device());
     const auto& background = context.options.background;
     const dim3 block(kTileSize, kTileSize);
     const auto tiles =
         static_cast<unsigned>(context.tile_grid_x * context.tile_grid_y);
     if (coverage.defined()) schedule_tiles(context, coverage, tiles);
-    auto kernel = coverage.defined() ? composite<true> : composite<false>;
+    auto kernel = composite<false, Output>;
+    if constexpr (std::is_same_v<Output, MapOutput>) {
+        if (!image.defined()) kernel = composite<false, Output, false>;
+    } else if (coverage.defined()) {
+        kernel = composite<true, Output>;
+    }
     kernel<<<tiles, block, 0, zt::cuda::GetStream()>>>(
         static_cast<int>(context.camera.width),
         static_cast<int>(context.camera.height),
@@ -2165,14 +2195,30 @@ void launch_composite(RenderContext& context,
                                         : context.point_list.data_ptr<int>(),
         static_cast<const float2*>(context.means2D.data_ptr()),
         static_cast<const float4*>(context.conic_opacity.data_ptr()),
-        static_cast<const float*>(context.rgb.data_ptr()),
-        image.data_ptr<float>(),
-        context.final_T.defined() ? context.final_T.data_ptr<float>() : nullptr,
-        context.n_contrib.defined() ? context.n_contrib.data_ptr<int>()
-                                    : nullptr,
+        context.rgb.defined() ? context.rgb.data_ptr<float>() : nullptr,
+        image.defined() ? image.data_ptr<float>() : nullptr,
+        output,
         coverage.defined() ? static_cast<unsigned*>(coverage.data_ptr())
                            : nullptr);
     ZT_CUDA_GET_LAST_ERROR("zsplat composite kernel launch");
+}
+
+void launch_composite(RenderContext& context,
+                      zt::Tensor& image,
+                      zt::Tensor& coverage) {
+    const ReplayOutput replay{
+        context.final_T.defined() ? context.final_T.data_ptr<float>() : nullptr,
+        context.n_contrib.defined() ? context.n_contrib.data_ptr<int>()
+                                    : nullptr};
+    dispatch_composite(context, image, coverage, replay);
+}
+
+void launch_outputs(RenderContext& context, RenderOutputs& outputs) {
+    zt::Tensor coverage;
+    dispatch_composite(context,
+                       outputs.rgb,
+                       coverage,
+                       MapOutput{outputs.alpha.data_ptr<float>()});
 }
 
 void launch_backward(const RenderContext& context,

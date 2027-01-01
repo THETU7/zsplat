@@ -1,0 +1,27 @@
+#include <iostream>
+
+#include "ztensor/zt/TensorFactories.h"
+
+#include "zsplat/Raster.h"
+
+int main() {
+    const auto options = zt::TensorOptions().device(zt::Device(zt::kCUDA));
+    auto mean = zt::zeros({1, 3}, options);
+    mean[0][2].fill_(2.0F);
+    auto rotation = zt::zeros({1, 4}, options);
+    rotation[0][0].fill_(1.0F);
+    zsplat::GaussianCloud cloud(mean,
+                                zt::zeros({1, 3}, options),
+                                rotation,
+                                zt::zeros({1, 1}, options),
+                                zt::zeros({1, 3}, options),
+                                zt::zeros({1, 0, 3}, options),
+                                0);
+    const zsplat::PinholeCamera camera({65, 49, 50, 50, 32.5F, 24.5F}, {});
+    zsplat::RenderRequest request;
+    request.rgb = request.alpha = true;
+    const auto maps = zsplat::render_outputs(cloud, camera, {}, request);
+    // The zero opacity logit gives alpha 0.5 at the projected center.
+    std::cout << "Center red " << maps.rgb[0][24][32].item<float>()
+              << ", alpha " << maps.alpha[0][24][32].item<float>() << '\n';
+}

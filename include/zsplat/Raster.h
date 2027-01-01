@@ -34,6 +34,26 @@ struct RenderOptions {
     bool stop_the_pop_binning = true;
 };
 
+// Request at least one map. All maps use the training raster's blend rules.
+struct RenderRequest {
+    bool rgb = false;
+    bool alpha = false;
+};
+
+struct RenderOutputs {
+    zt::Tensor rgb;    // [3,H,W] color including the background.
+    zt::Tensor alpha;  // [1,H,W] accumulated opacity (1 - final_T).
+};
+
+// Forward only. Requested maps own fresh contiguous float32 storage on the
+// cloud's CUDA device. Other fields are undefined. Uses the caller's current
+// ztensor stream with the same bin-count synchronization as render(), but
+// retains no inputs or intermediates for backward.
+RenderOutputs render_outputs(const GaussianCloud& cloud,
+                             const PinholeCamera& camera,
+                             const RenderOptions& options,
+                             const RenderRequest& request);
+
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the
 // frustum tangent limits derived from them, the row-major world-to-camera
 // rotation with translation, and the camera center in world space

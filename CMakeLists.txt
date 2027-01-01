@@ -119,6 +119,9 @@ if(ZSPLAT_BUILD_EXAMPLES)
     target_link_libraries(zsplat_ply_check PRIVATE zt::warnings)
     target_link_libraries(zsplat_init_check PRIVATE zt::warnings)
     if(BUILD_CUDA_MODULE)
+        add_executable(zsplat_render_outputs examples/render_outputs.cpp)
+        target_link_libraries(zsplat_render_outputs PRIVATE
+                              zsplat::zsplat zt::warnings)
         add_executable(zsplat_render_check examples/render_check.cpp)
         target_link_libraries(zsplat_render_check PRIVATE
                               zsplat::zsplat CUDA::cudart zt::warnings)

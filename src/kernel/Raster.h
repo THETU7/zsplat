@@ -32,6 +32,7 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work);
 void launch_composite(RenderContext& context,
                       zt::Tensor& image,
                       zt::Tensor& coverage);
+void launch_outputs(RenderContext& context, RenderOutputs& outputs);
 void launch_backward(const RenderContext& context,
                      const zt::Tensor& image_grad,
                      const zt::Tensor& means,
@@ -77,6 +78,7 @@ decltype(kernel::flush_sh) flush_sh;
 decltype(kernel::compact_color) compact_color;
 decltype(kernel::bin_and_sort) bin_and_sort;
 decltype(kernel::launch_composite) launch_composite;
+decltype(kernel::launch_outputs) launch_outputs;
 decltype(kernel::launch_backward) launch_backward;
 decltype(kernel::backward_sh_adam) backward_sh_adam;
 }  // namespace cuda
