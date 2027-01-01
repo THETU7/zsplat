@@ -96,8 +96,8 @@ void Trainer::commit_rows(State& next,
                 full = value;
                 return;
             }
-            // Only a uniquely owned refill may reuse a staged SH buffer.
-            // Detached snapshots and general permutations stay disjoint.
+            // Only uniquely owned compact SH can reuse a staged buffer.
+            // Detached snapshots always get disjoint destinations.
             const bool staged =
                 group == kShRest && sh_reserved >= reserved && sh_reserved > 0;
             const auto target = staged ? sh_reserved : reserved;
@@ -118,7 +118,8 @@ void Trainer::commit_rows(State& next,
                 else if (gather) {
                     const bool inplace_sh =
                         group == kShRest &&
-                        plan->mapping != DensityPlan::Mapping::General;
+                        (value.element_size() <= 2 ||
+                         plan->mapping != DensityPlan::Mapping::General);
                     kernel::write_density_rows(
                         *plan,
                         static_cast<size_t>(group),

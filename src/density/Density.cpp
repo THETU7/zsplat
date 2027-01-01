@@ -61,6 +61,15 @@ void Trainer::update_density(State& next,
                               next.initial_rows,
                               limits.append);
         next.first_cap = plan.first_cap;
+        // Use the first refinement after each interval. A checkpoint already
+        // stores the iteration and the new row order. No separate clock is
+        // needed, and pending SH has been flushed before refinement.
+        constexpr uint64_t reorder_interval = 1500;
+        if (options_.use_mrnf_updates() && options_.compact_sh &&
+            plan.index.defined() && plan.index.numel() >= 4096 &&
+            next.iteration % reorder_interval < options_.densify_interval)
+            kernel::order_mrnf(
+                plan, next.parameters[kMeans], options_.scene_extent);
         next.window = plan.window;
     } else
         plan = kernel::plan_density(options_,
@@ -81,9 +90,10 @@ void Trainer::update_density(State& next,
         result.appended,
         options_.max_gaussians,
         !detach && options_.compact_sh && options_.adaptive_mrnf());
+    // Spatial reordering can coincide with the last growth before the cap.
+    // The column-wise gather also permits reusing staged compact SH then.
     if (reserved > capacity() && !detach && options_.compact_sh &&
-        options_.adaptive_mrnf() &&
-        plan.mapping == DensityPlan::Mapping::Refill)
+        options_.adaptive_mrnf())
         sh_reserved = limits.sh_capacity(
             n, reserved, options_.max_gaussians, memory.row_bytes);
     detail::training_phase(reserved > capacity() ? "growth" : "remap");

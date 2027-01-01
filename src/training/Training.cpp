@@ -375,6 +375,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     const bool fused_sh = masked_adam && !detach &&
                           next.active_sh_degree == 3 &&
                           schedule.rates[kShRest] != 0.F;
+    const bool fused_geometry = fused_sh && options_.use_mrnf_updates() &&
+                                !options_.compact_adam && work &&
+                                workspace.index.defined();
     using Mode = RasterBackward::Mode;
     const auto fallback = masked_adam ? Mode::Masked : Mode::Dense;
     using Density = RasterBackward::Density;
@@ -390,7 +393,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                         density,
                         maps,
                         factor_sh && !fused_sh ? &sh_factors : nullptr,
-                        fused_sh ? Mode::DeferredSH : fallback,
+                        fused_geometry ? Mode::DeferredGeometry
+                        : fused_sh     ? Mode::DeferredSH
+                                       : fallback,
                         work,
                         options_.use_mrnf_updates());
     image_gradient = {};
@@ -458,6 +463,11 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     // The direction derivative needs both the old means and old SH.
     // Finish it after validating the loss, before any dense update.
     if (fused_sh) {
+        const kernel::GeometryAdam geometry{next.parameters,
+                                            next.first,
+                                            next.second,
+                                            schedule.rates,
+                                            workspace};
         kernel::backward_sh_adam(context,
                                  active.means(),
                                  grads,
@@ -466,7 +476,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                  next.second[kShRest],
                                  schedule.rates[kShRest],
                                  next.iteration,
-                                 sparse ? &pending_sh_ : nullptr);
+                                 sparse ? &pending_sh_ : nullptr,
+                                 fused_geometry ? &geometry : nullptr);
     }
     const std::array gradients = {&grads.means,
                                   &grads.log_scales,
@@ -475,7 +486,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                   &grads.sh_dc,
                                   &grads.sh_rest};
     const auto* radii = masked_adam ? &context.radii : nullptr;
-    const auto groups = fused_sh ? kShRest : gradients.size();
+    const auto groups = fused_geometry ? 0
+                        : fused_sh     ? kShRest
+                                       : gradients.size();
     for (std::size_t i = 0; i < groups; ++i) {
         if (i == kShRest && options_.compact_sh) {
             // Empty bins bypass DeferredSH. Finish old debt before applying

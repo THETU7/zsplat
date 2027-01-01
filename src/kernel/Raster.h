@@ -42,12 +42,21 @@ void launch_backward(const RenderContext& context,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
                      RasterBackward::Density density,
-                     bool deferred,
+                     RasterBackward::Mode mode,
                      RasterWorkspace* work,
                      bool recover_color);
-// Finish DeferredSH before any other parameter changes. This consumes
-// the RGB scratch in grads.sh_dc and updates packed SH and moments in place.
-void backward_sh_adam(const RenderContext& context,
+// DeferredGeometry is private to the borrowed MRNF training pass. It can
+// reuse the expired forward RGB storage for the SH direction derivative.
+struct GeometryAdam {
+    std::array<zt::Tensor, 6>& parameters;
+    std::array<zt::Tensor, 6>& first;
+    std::array<zt::Tensor, 6>& second;
+    const std::array<float, 6>& rates;
+    RasterWorkspace& work;
+};
+// Finish DeferredSH before any other parameter changes. DeferredGeometry
+// also updates the five remaining groups after SH on the same stream.
+void backward_sh_adam(RenderContext& context,
                       const zt::Tensor& means,
                       RenderGradients& grads,
                       zt::Tensor& sh,
@@ -55,7 +64,8 @@ void backward_sh_adam(const RenderContext& context,
                       zt::Tensor& second,
                       float rate,
                       uint64_t iteration,
-                      zt::Tensor* pending = nullptr);
+                      zt::Tensor* pending = nullptr,
+                      const GeometryAdam* geometry = nullptr);
 
 #ifdef BUILD_CUDA_MODULE
 namespace cuda {

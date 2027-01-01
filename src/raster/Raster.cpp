@@ -312,7 +312,8 @@ void RasterBackward::run(const RenderContext& context,
     // Empty bins bypass the kernel and still require zero gradients.
     const bool overwrite =
         mode != Mode::Dense && context.point_list.numel() != 0;
-    const bool deferred = mode == Mode::DeferredSH;
+    const bool geometry = mode == Mode::DeferredGeometry;
+    const bool deferred = mode == Mode::DeferredSH || geometry;
     if (deferred) {
         ZT_CHECK(
             context.sh_degree == 3 && sh_factors == nullptr && overwrite,
@@ -334,12 +335,16 @@ void RasterBackward::run(const RenderContext& context,
         return overwrite ? zt::empty(shape, options)
                          : zt::zeros(shape, options);
     };
-    next.means = output(context.raw_means_.sizes());
-    next.log_scales = output(context.raw_log_scales_.sizes());
-    next.rotations = output(context.raw_rotations_.sizes());
-    next.opacity_logits = output({n, 1});
-    next.sh_dc =
-        deferred && !work ? zt::zeros({n, 3}, options) : output({n, 3});
+    if (geometry) {
+        ZT_CHECK(work && recover_color, "deferred geometry requires MRNF");
+    } else {
+        next.means = output(context.raw_means_.sizes());
+        next.log_scales = output(context.raw_log_scales_.sizes());
+        next.rotations = output(context.raw_rotations_.sizes());
+        next.opacity_logits = output({n, 1});
+        next.sh_dc =
+            deferred && !work ? zt::zeros({n, 3}, options) : output({n, 3});
+    }
     if (sh_factors != nullptr) {
         *sh_factors = output({n, 6});
     } else if (!deferred) {
@@ -358,7 +363,7 @@ void RasterBackward::run(const RenderContext& context,
                                 sh_factors,
                                 context.warp_coverage_,
                                 density,
-                                deferred,
+                                mode,
                                 work,
                                 recover_color);
     }

@@ -1294,6 +1294,68 @@ struct ParameterGradients {
     float* factors;
 };
 
+__device__ float3 geometry_backward(int64_t idx,
+                                    int64_t row,
+                                    float scale_modifier,
+                                    const CameraArgs& cam,
+                                    const float* means,
+                                    const float* log_scales,
+                                    const float* rotations,
+                                    const float* cov3d,
+                                    const float4* conic_opacity,
+                                    const float4* mip_state,
+                                    const CompositeGradients& screen_grads,
+                                    float* scales_grad,
+                                    float* rotations_grad,
+                                    float& opacity_grad) {
+    const float4 conic = conic_opacity[idx];
+    // Tight culling may reject every tile even with a positive radius.
+    const float4 conic_grad =
+        row < 0 ? make_float4(0, 0, 0, 0) : screen_grads.conic_opacity[row];
+    const float4 mip =
+        mip_state ? mip_state[idx] : make_float4(0, 0, 0, conic.w);
+    opacity_grad = conic_grad.w * conic.w * (1.0F - mip.w);
+
+    const float* mean = means + 3 * idx;
+    const float3 t = camera_point(cam, mean[0], mean[1], mean[2]);
+    const ScreenJacobian jacobian = screen_jacobian(cam, t);
+    float sigma_grad[3][3];
+    float3 dt = screen_covariance_backward(
+        cam, t, jacobian, cov3d + 6 * idx, conic, conic_grad, mip, sigma_grad);
+    world_covariance_backward(sigma_grad,
+                              scale_modifier,
+                              log_scales + 3 * idx,
+                              rotations + 4 * idx,
+                              scales_grad,
+                              rotations_grad);
+
+    // Projected centers use the unclamped pinhole projection in pixel units.
+    const float2 d_center =
+        row < 0 ? make_float2(0, 0) : screen_grads.means2d[row];
+    const float dx = jacobian.x * d_center.x;
+    const float dy = jacobian.y * d_center.y;
+    dt.x += dx;
+    dt.y += dy;
+    dt.z -= (dx * t.x + dy * t.y) / t.z;
+    return dt;
+}
+
+__device__ void color_gradient(int64_t idx,
+                               int64_t row,
+                               const float* gradient,
+                               const bool* clamped,
+                               bool recover_color,
+                               float* rgb) {
+    if (row >= 0) {
+        for (int k = 0; k < 3; ++k) {
+            // Apply the same rule before both SH paths. MRNF lets a negative
+            // channel recover only when gradient descent would brighten it.
+            const float g = gradient[3 * row + k];
+            if (!clamped[3 * idx + k] || (recover_color && g < 0.F)) rgb[k] = g;
+        }
+    }
+}
+
 template<bool Deferred>
 __global__ void preprocess_backward(int count,
                                     int rest_width,
@@ -1313,55 +1375,31 @@ __global__ void preprocess_backward(int count,
                                     ParameterGradients grads,
                                     bool recover_color) {
     const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= count || radii[idx] == 0) {
-        return;
-    }
-    const float4 conic = conic_opacity[idx];
+    if (idx >= count || radii[idx] == 0) return;
     const int64_t row = screen_grads.index ? screen_grads.index[idx] : idx;
-    // Tight culling may reject every tile even with a positive radius.
-    const float4 conic_grad =
-        row < 0 ? make_float4(0, 0, 0, 0) : screen_grads.conic_opacity[row];
-    const float4 mip =
-        mip_state ? mip_state[idx] : make_float4(0, 0, 0, conic.w);
-    grads.opacity_logits[idx] = conic_grad.w * conic.w * (1.0F - mip.w);
-
-    const float* mean = means + 3 * idx;
-    const float3 t = camera_point(cam, mean[0], mean[1], mean[2]);
-    const ScreenJacobian jacobian = screen_jacobian(cam, t);
-    float sigma_grad[3][3];
-    float3 dt = screen_covariance_backward(
-        cam, t, jacobian, cov3d + 6 * idx, conic, conic_grad, mip, sigma_grad);
-    world_covariance_backward(sigma_grad,
-                              scale_modifier,
-                              log_scales + 3 * idx,
-                              rotations + 4 * idx,
-                              grads.log_scales + 3 * idx,
-                              grads.rotations + 4 * idx);
-
-    // Projected centers use the unclamped pinhole projection in pixel units.
-    const float2 d_center =
-        row < 0 ? make_float2(0, 0) : screen_grads.means2d[row];
-    const float dx = jacobian.x * d_center.x;
-    const float dy = jacobian.y * d_center.y;
-    dt.x += dx;
-    dt.y += dy;
-    dt.z -= (dx * t.x + dy * t.y) / t.z;
-
+    const auto dt = geometry_backward(idx,
+                                      row,
+                                      scale_modifier,
+                                      cam,
+                                      means,
+                                      log_scales,
+                                      rotations,
+                                      cov3d,
+                                      conic_opacity,
+                                      mip_state,
+                                      screen_grads,
+                                      grads.log_scales + 3 * idx,
+                                      grads.rotations + 4 * idx,
+                                      grads.opacity_logits[idx]);
     // Keep the full derivative in registers on the ordinary path.
     // Deferred SH adds its derivative to this rounded geometry later.
     float3 sh_mean_grad{};
     float rgb[3]{};
-    if (row >= 0) {
-        for (int k = 0; k < 3; ++k) {
-            // Apply the same rule before both SH paths. MRNF lets a negative
-            // channel recover only when gradient descent would brighten it.
-            const float g = screen_grads.rgb[3 * row + k];
-            if (!clamped[3 * idx + k] || (recover_color && g < 0.F)) rgb[k] = g;
-        }
-    }
+    color_gradient(idx, row, screen_grads.rgb, clamped, recover_color, rgb);
     if constexpr (Deferred) {
         for (int k = 0; k < 3; ++k) grads.sh_dc[3 * idx + k] = rgb[k];
     } else {
+        const float* mean = means + 3 * idx;
         float3 direction;
         const float length =
             view_direction(cam, mean[0], mean[1], mean[2], direction);
@@ -1387,6 +1425,75 @@ __global__ void preprocess_backward(int count,
         Deferred ? geometric(1) : geometric(1) + sh_mean_grad.y;
     grads.means[3 * idx + 2] =
         Deferred ? geometric(2) : geometric(2) + sh_mean_grad.z;
+}
+
+struct AdamGroup {
+    float *parameter, *first, *second;
+    common::AdamStep step;
+
+    template<int Width>
+    __device__ void update(int64_t row, const float (&grad)[Width]) const {
+        if (step.step_size == 0.F) return;
+#pragma unroll
+        for (int c = 0; c < Width; ++c) {
+            const auto i = row * Width + c;
+            float m = first[i], v = second[i];
+            parameter[i] =
+                common::adam_update(parameter[i], m, v, grad[c], step, 1e-15F);
+            first[i] = m;
+            second[i] = v;
+        }
+    }
+};
+
+// Each row owns its inputs and both moments. Even a culled row takes the
+// full zero-gradient step, including the residual parameter displacement.
+__global__ void geometry_adam(int count,
+                              float scale_modifier,
+                              CameraArgs cam,
+                              const int* radii,
+                              const float* cov3d,
+                              const float4* conic_opacity,
+                              const float4* mip_state,
+                              CompositeGradients screen,
+                              const float* direction_grad,
+                              AdamGroup means,
+                              AdamGroup scales,
+                              AdamGroup rotations,
+                              AdamGroup opacity,
+                              AdamGroup dc) {
+    const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float dm[3]{}, ds[3]{}, dr[4]{}, dop[1]{}, color[3]{};
+    if (radii[idx]) {
+        const int64_t row = screen.index[idx];
+        const auto dt = geometry_backward(idx,
+                                          row,
+                                          scale_modifier,
+                                          cam,
+                                          means.parameter,
+                                          scales.parameter,
+                                          rotations.parameter,
+                                          cov3d,
+                                          conic_opacity,
+                                          mip_state,
+                                          screen,
+                                          ds,
+                                          dr,
+                                          dop[0]);
+        for (int c = 0; c < 3; ++c) {
+            const float g = cam.view[c] * dt.x + cam.view[3 + c] * dt.y +
+                            cam.view[6 + c] * dt.z;
+            // Preserve the FP32 rounding at the old gradient store.
+            dm[c] = __fadd_rn(g, direction_grad[3 * idx + c]);
+            if (row >= 0) color[c] = screen.rgb[3 * row + c];
+        }
+    }
+    means.update(idx, dm);
+    scales.update(idx, ds);
+    rotations.update(idx, dr);
+    opacity.update(idx, dop);
+    dc.update(idx, color);
 }
 
 // Each block owns 32 complete degree-three rows. One warp computes
@@ -1452,7 +1559,9 @@ __global__ void color_kernel(int count,
             !flush && !radii[idx] && !(replay.flush_hidden && age);
         ages[lane] = skip ? -1 : age;
     }
-    __syncthreads();
+    // Spatially adjacent rows are often culled together. The barrier
+    // also publishes ages before other warps read them.
+    if (!__syncthreads_or(lane < rows && ages[lane] >= 0)) return;
     for (int j = lane; j < rows * 45; j += blockDim.x) {
         const int age = ages[j / 45];
         if (age < 0 || (flush && !age)) continue;
@@ -1487,7 +1596,7 @@ __global__ void color_kernel(int count,
 
 #undef ZSPLAT_GRID_CONSTANT
 
-template<bool Compact>
+template<bool Compact, bool Geometry = false>
 __global__ void fused_sh(int count,
                          CameraArgs cam,
                          const float* means,
@@ -1500,16 +1609,33 @@ __global__ void fused_sh(int count,
                          common::AdamStep step,
                          CompactBuffers buffers,
                          uint64_t iteration,
-                         uint8_t* pending) {
+                         uint8_t* pending,
+                         const int* index,
+                         const bool* clamped) {
     // Preserve the old coefficients for both the dot products and Adam.
     __shared__ float old[kRows * 45];
     __shared__ float tile[kRows][18];
+    __shared__ unsigned visible;
     const int lane = threadIdx.x;
     const int64_t start = blockIdx.x * kRows;
     const int rows = min(kRows, count - int(start));
+    // One warp builds a mask for all 45 coefficients of each row. Hidden
+    // rows still advance their replay clock even if the whole block exits.
+    static_assert(kRows == 32);
+    if (lane < kRows) {
+        const bool hit = lane < rows && radii[start + lane] != 0;
+        const auto bits = __ballot_sync(kWarpMask, hit);
+        if (lane == 0) visible = bits;
+        if (pending && lane < rows && !hit) ++pending[start + lane];
+    }
+    __syncthreads();
+    const unsigned update = pending ? visible : kWarpMask;
+    if (!update) return;
+    // Fused geometry uses FP32 moments and pairs with BF16 SH moments.
+    if constexpr (Compact && Geometry) buffers.packed = false;
     for (int j = lane; j < rows * 45; j += blockDim.x) {
         if constexpr (Compact) {
-            if (!pending || radii[start + j / 45])
+            if (update & (1U << (j / 45)))
                 old[j] = __half2float(buffers.sh[start * 45 + j]);
         } else
             old[j] = sh[start * 45 + j];
@@ -1517,25 +1643,39 @@ __global__ void fused_sh(int count,
     __syncthreads();
     if (lane < rows) {
         const int64_t idx = start + lane;
-        if (radii[idx]) {
+        if (visible & (1U << lane)) {
             const float* mean = means + 3 * idx;
             float3 direction;
             float length =
                 view_direction(cam, mean[0], mean[1], mean[2], direction);
+            // In the fused geometry path the screen RGB slot belongs to
+            // this row alone and can become the DC gradient in place.
+            const int64_t row = Geometry ? index[idx] : idx;
+            float rgb[3]{};
+            if constexpr (Geometry)
+                color_gradient(idx, row, dc, clamped, true, rgb);
+            float* color = Geometry ? rgb : dc + idx * 3;
             const auto grad = sh_backward(15,
                                           direction,
                                           length,
-                                          dc + idx * 3,
+                                          color,
                                           old + lane * 45,
-                                          dc + idx * 3,
+                                          color,
                                           nullptr,
                                           nullptr,
                                           tile[lane]);
-            means_grad[3 * idx] += grad.x;
-            means_grad[3 * idx + 1] += grad.y;
-            means_grad[3 * idx + 2] += grad.z;
-        } else {
-            if (pending) ++pending[idx];
+            if constexpr (Geometry) {
+                if (row >= 0)
+                    for (int c = 0; c < 3; ++c) dc[3 * row + c] = rgb[c];
+                means_grad[3 * idx] = grad.x;
+                means_grad[3 * idx + 1] = grad.y;
+                means_grad[3 * idx + 2] = grad.z;
+            } else {
+                means_grad[3 * idx] += grad.x;
+                means_grad[3 * idx + 1] += grad.y;
+                means_grad[3 * idx + 2] += grad.z;
+            }
+        } else if (!pending) {
             // Match the factored Adam path, including signed zero products.
             float basis[16];
             common::sh_basis(0.F, 0.F, 0.F, basis);
@@ -1547,7 +1687,7 @@ __global__ void fused_sh(int count,
     __syncthreads();
     for (int j = lane; j < rows * 45; j += blockDim.x) {
         const auto i = start * 45 + j;
-        if (Compact && pending && !radii[start + j / 45]) continue;
+        if (!(update & (1U << (j / 45)))) continue;
         const auto* row = tile[j / 45];
         float grad = __fmul_rn(row[3 + (j % 45) / 3], row[j % 3]);
         if constexpr (Compact) {
@@ -2034,10 +2174,11 @@ void launch_backward(const RenderContext& context,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
                      Density density,
-                     bool deferred,
+                     RasterBackward::Mode mode,
                      RasterWorkspace* work,
                      bool recover_color) {
     const zt::CUDAScopedDevice guard(means.device());
+    const bool deferred = mode == RasterBackward::Mode::DeferredSH;
     const auto options =
         zt::TensorOptions().dtype(zt::kFloat).device(means.device());
     zt::Tensor conic_grad = work ? work->scratch.narrow(0, 0, 4 * work->visible)
@@ -2103,6 +2244,7 @@ void launch_backward(const RenderContext& context,
         launch(std::integral_constant<int, kTileSize>{});
     }
     ZT_CUDA_GET_LAST_ERROR("zsplat composite_backward kernel launch");
+    if (mode == RasterBackward::Mode::DeferredGeometry) return;
 
     const auto count = static_cast<int>(context.size);
     const auto rest_width = static_cast<int>(sh_rest.size(1));
@@ -2186,7 +2328,7 @@ void compact_color(CompactSH& compact,
     ZT_CUDA_GET_LAST_ERROR("compact SH color");
 }
 
-void backward_sh_adam(const RenderContext& context,
+void backward_sh_adam(RenderContext& context,
                       const zt::Tensor& means,
                       RenderGradients& grads,
                       zt::Tensor& sh,
@@ -2194,7 +2336,8 @@ void backward_sh_adam(const RenderContext& context,
                       zt::Tensor& second,
                       float rate,
                       uint64_t iteration,
-                      zt::Tensor* pending) {
+                      zt::Tensor* pending,
+                      const GeometryAdam* geometry) {
     const zt::CUDAScopedDevice guard(means.device());
     ZT_CHECK(context.sh_degree == 3 && context.size > 0 && sh.is_contiguous() &&
                  first.is_contiguous() && second.is_contiguous() &&
@@ -2203,22 +2346,64 @@ void backward_sh_adam(const RenderContext& context,
              "invalid full SH Adam layout");
     const int count = static_cast<int>(context.size);
     const bool compact = sh.scalar_type() == zt::kHalf;
-    auto kernel = compact ? fused_sh<true> : fused_sh<false>;
+    CompositeGradients screen{};
+    if (geometry) {
+        ZT_CHECK(!compact || first.scalar_type() == zt::kBFloat16,
+                 "fused MRNF geometry requires BF16 compact SH moments");
+        auto& work = geometry->work;
+        const auto v = work.visible;
+        auto* data = work.scratch.data_ptr<float>();
+        screen.index = work.index.data_ptr<int>();
+        screen.conic_opacity = reinterpret_cast<float4*>(data);
+        screen.means2d = reinterpret_cast<float2*>(data + 4 * v);
+        screen.rgb = data + 6 * v;
+    }
+    auto kernel = geometry
+                      ? (compact ? fused_sh<true, true> : fused_sh<false, true>)
+                      : (compact ? fused_sh<true> : fused_sh<false>);
     kernel<<<1 + (count - 1) / kRows, kShThreads, 0, zt::cuda::GetStream()>>>(
         count,
         camera_args(context),
         means.data_ptr<float>(),
         context.radii.data_ptr<int>(),
-        grads.sh_dc.data_ptr<float>(),
-        grads.means.data_ptr<float>(),
+        geometry ? screen.rgb : grads.sh_dc.data_ptr<float>(),
+        geometry ? context.rgb.data_ptr<float>()
+                 : grads.means.data_ptr<float>(),
         compact ? nullptr : sh.data_ptr<float>(),
         compact ? nullptr : first.data_ptr<float>(),
         compact ? nullptr : second.data_ptr<float>(),
         common::adam_step(rate, iteration),
         compact ? compact_buffers(sh, first, second) : CompactBuffers{},
         iteration,
-        pending ? pending->data_ptr<uint8_t>() : nullptr);
+        pending ? pending->data_ptr<uint8_t>() : nullptr,
+        screen.index,
+        context.clamped.data_ptr<bool>());
     ZT_CUDA_GET_LAST_ERROR("fused SH backward Adam");
+    if (!geometry) return;
+    const auto group = [&](size_t i) {
+        return AdamGroup{geometry->parameters[i].data_ptr<float>(),
+                         geometry->first[i].data_ptr<float>(),
+                         geometry->second[i].data_ptr<float>(),
+                         common::adam_step(geometry->rates[i], iteration)};
+    };
+    geometry_adam<<<blocks_for(count), kBlockSize, 0, zt::cuda::GetStream()>>>(
+        count,
+        context.options.scale_modifier,
+        camera_args(context),
+        context.radii.data_ptr<int>(),
+        context.cov3D.data_ptr<float>(),
+        static_cast<const float4*>(context.conic_opacity.data_ptr()),
+        context.mip_state.defined()
+            ? static_cast<const float4*>(context.mip_state.data_ptr())
+            : nullptr,
+        screen,
+        context.rgb.data_ptr<float>(),
+        group(kMeans),
+        group(kLogScales),
+        group(kRotations),
+        group(kOpacity),
+        group(kShDc));
+    ZT_CUDA_GET_LAST_ERROR("MRNF geometry backward Adam");
 }
 
 }  // namespace zsplat::kernel::cuda

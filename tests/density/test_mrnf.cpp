@@ -12,6 +12,90 @@
 
 namespace zsplat_test {
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, MortonOrderFollowsNewPositionsAndPreservesAllRowFields) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto means = test_cloud(cuda, 3).means();
+    const auto opt = means.options();
+    // Row 2 is a child of row 1. Its offset places it at the same
+    // position as the first negative-x row, so their order must be stable.
+    int64_t parents[] = {1, 0, 1, 2};
+    zsplat::DensityPlan plan;
+    plan.mapping = zsplat::DensityPlan::Mapping::Refill;
+    plan.index = zt::from_blob(parents, {4}, zt::dtype(zt::kLong)).to(cuda);
+    plan.keep = zt::ones({4, 1}, opt.dtype(zt::kBool));
+    plan.keep[2].fill_(false);
+    plan.offsets = zt::zeros({4, 3}, opt);
+    plan.offsets[2][0].fill_(-1.F);
+    plan.logits = zt::arange(4, opt).view({4, 1});
+    plan.shrink = zt::arange(12, opt).view({4, 3});
+    plan.window = zt::arange(44, opt).view({4, 11});
+    zsplat::kernel::order_mrnf(plan, means, 1.F);
+    EXPECT_EQ(plan.mapping, zsplat::DensityPlan::Mapping::General);
+    const int order[] = {1, 2, 3, 0};
+    for (int i = 0; i < 4; ++i) {
+        const auto row = order[i];
+        EXPECT_EQ(plan.index[i].item<int64_t>(), parents[row]);
+        EXPECT_EQ(plan.keep[i].item<bool>(), row != 2);
+        EXPECT_EQ(plan.offsets[i][0].item<float>(), row == 2 ? -1.F : 0.F);
+        EXPECT_EQ(plan.logits[i].item<float>(), row);
+        EXPECT_EQ(plan.shrink[i][2].item<float>(), 3 * row + 2);
+        EXPECT_EQ(plan.window[i][10].item<float>(), 11 * row + 10);
+    }
+}
+
+TEST_F(TrainingTest, MortonRefinePreservesCheckpointAcrossResume) {
+    const zt::Device cuda(zt::kCUDA);
+    const auto base = test_cloud(cuda, 3);
+    const auto opt = base.means().options();
+    const zsplat::GaussianCloud cloud(base.means().repeat({1600, 1}),
+                                      base.log_scales().repeat({1600, 1}),
+                                      base.rotations().repeat({1600, 1}),
+                                      zt::full({4800, 1}, -4.F, opt),
+                                      base.sh_dc().repeat({1600, 1}),
+                                      base.sh_rest().repeat({1600, 1, 1}),
+                                      3);
+    // Interleaved positions and a single pixel make the row permutation
+    // observable without differences from parallel gradient accumulation.
+    auto o = training_preset(Preset::Mrnf, 1, 30000, 4800);
+    o.training_views = 12;
+    o.compact_sh = o.sparse_sh = true;
+    o.densify_interval = 1500;
+    o.position_noise = false;
+    o.opacity_lr = 0;
+    o.means_lr = o.means_lr_end = 1e-9F;
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const auto target = zt::full({3, 1, 1}, .8F, opt);
+    const auto bytes = [&](const auto& trainer) {
+        trainer.save_checkpoint(path_.string());
+        std::ifstream file(path_, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    for (bool detached : {false, true}) {
+        SCOPED_TRACE(detached);
+        // Test full SH resume through the fused path. To isolate aliasing,
+        // keep both gradient computations on the partial SH path when
+        // comparing in-place storage with a detached destination.
+        o.sh_interval = detached ? 1000 : 0;
+        zsplat::Trainer t(cloud, o);
+        for (int i = 1; i < 1500; ++i) t.step(camera, target);
+        t.save_checkpoint(path_.string());
+        auto resumed = zsplat::Trainer::load_checkpoint(path_.string(), cuda);
+        t.trace_refine(true);
+        resumed.trace_refine(true);
+        const auto step = t.step(camera, target);
+        const auto rows = step.source_rows.cpu();
+        ASSERT_GE(rows.numel(), 4096);
+        const auto* ptr = rows.data_ptr<int64_t>();
+        EXPECT_FALSE(std::is_sorted(ptr, ptr + rows.numel()));
+        const auto snapshot = detached ? resumed.cloud().means() : zt::Tensor{};
+        const auto other = resumed.step(camera, target);
+        EXPECT_EQ(
+            (step.source_rows - other.source_rows).abs().max().item<int64_t>(),
+            0);
+        EXPECT_TRUE(bytes(t) == bytes(resumed));
+    }
+}
+
 TEST_F(TrainingTest, StagedSHSurvivesGrowthAndResumesFromActiveRows) {
     const zt::Device cuda(zt::kCUDA);
     const auto base = test_cloud(cuda, 3);
@@ -76,16 +160,23 @@ TEST_F(TrainingTest, StagedSHSurvivesGrowthAndResumesFromActiveRows) {
     }
 }
 
-TEST_F(TrainingTest, InPlaceSHRefillAndOrderedCompactionMatchSnapshot) {
+TEST_F(TrainingTest, InPlaceSHMappingsMatchSnapshot) {
     using Mapping = zsplat::DensityPlan::Mapping;
     const zt::Device cuda(zt::kCUDA);
-    for (const auto mode : {Mapping::Refill, Mapping::Compact}) {
+    for (const auto mode :
+         {Mapping::Refill, Mapping::Compact, Mapping::General}) {
         // Cross the 4 MiB chunk boundary even with one-byte moments.
         const int64_t n = mode == Mapping::Refill ? 7 : 100003;
         std::vector<int64_t> rows(n);
         if (mode == Mapping::Refill)
             rows = {3, 1, 2, 3, 2, 5, 1};
-        else
+        else if (mode == Mapping::General) {
+            // Reverse the active rows and grow into the reserved tail.
+            // The split parent is read twice, including after its old
+            // slot would have been overwritten by a row-wise gather.
+            for (int64_t i = 0; i < n - 1; ++i) rows[i] = n - 2 - i;
+            rows.back() = rows[1];
+        } else
             for (int64_t i = 0; i < n; ++i) rows[i] = i + 2;
         zsplat::DensityPlan plan;
         plan.mapping = mode;
@@ -97,7 +188,11 @@ TEST_F(TrainingTest, InPlaceSHRefillAndOrderedCompactionMatchSnapshot) {
             plan.keep.fill_(false);
             plan.keep[5].fill_(true);
         }
-        const auto before = mode == Mapping::Refill ? n - 1 : n + 2;
+        if (mode == Mapping::General) {
+            plan.keep[1].fill_(false);
+            plan.keep[n - 1].fill_(false);
+        }
+        const auto before = mode == Mapping::Compact ? n + 2 : n - 1;
         for (auto type : {zt::kByte, zt::kHalf, zt::kBFloat16}) {
             const bool moment = type != zt::kHalf;
             auto data = zt::empty({std::max(n, before), 15, 3},

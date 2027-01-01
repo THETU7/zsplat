@@ -633,6 +633,50 @@ TEST_F(TrainingTest, AdamReusesStorageUntilSnapshotOrTrainerCopy) {
               1e-6F);
 }
 
+TEST_F(TrainingTest, FusedGeometryMatchesStagedAdamThroughCulling) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeIntrinsics intrinsics{1, 1, 2, 2, .5F, .5F};
+    const zsplat::PinholeCamera visible(intrinsics, {});
+    zsplat::CameraPose shifted;
+    shifted.translation[0] = -.5F;
+    shifted.translation[2] = -1.8F;
+    const zsplat::PinholeCamera partial(intrinsics, shifted);
+    const auto initial = test_cloud(cuda, 3);
+    initial.means()[0].slice(0, 2, 3).fill_(1.7F);
+    const auto target = zt::full({3, 1, 1}, .7F, initial.means().options());
+    const auto bytes = [&](const auto& trainer) {
+        trainer.save_checkpoint(path_.string());
+        std::ifstream file(path_, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    for (bool compact : {false, true}) {
+        SCOPED_TRACE(compact);
+        auto o = training_preset(Preset::Mrnf, 1, 30000, 100);
+        o.training_views = 12;
+        o.sh_interval = 0;
+        o.compact_sh = o.sparse_sh = compact;
+        o.rotations_lr = 0;
+        zsplat::RenderContext context;
+        zt::Tensor image;
+        render(initial, visible, o.render, context, image);
+        ASSERT_GT(context.radii[0].item<int>(), 0);
+        render(initial, partial, o.render, context, image);
+        ASSERT_EQ(context.radii[0].item<int>(), 0);
+        ASSERT_GT(context.radii[1].item<int>(), 0);
+        ASSERT_GT(context.point_list.numel(), 0);
+        zsplat::Trainer fused(initial, o), staged(initial, o);
+        for (int i = 0; i < 12; ++i) {
+            // Holding the model forces detached updates in the reference.
+            const auto snapshot = staged.cloud();
+            const auto& camera = i > 0 && i < 10 ? partial : visible;
+            fused.step(camera, target);
+            staged.step(camera, target);
+        }
+        // Includes both Adam moments, MRNF history and all SH bands.
+        EXPECT_TRUE(bytes(fused) == bytes(staged));
+    }
+}
+
 TEST_F(TrainingTest, MrnfInPlaceRefineMatchesDetachedAdamState) {
     // A single pixel makes the gradient reduction deterministic. A held
     // snapshot forces the reference to stage all three Adam outputs.

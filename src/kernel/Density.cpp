@@ -18,6 +18,13 @@ void synchronize_refine(const zt::Device& device) {
     ZT_LOG_ERROR("synchronize_refine: unsupported device {}", device.string());
 }
 
+void order_mrnf(DensityPlan& plan, const zt::Tensor& means, float extent) {
+#ifdef BUILD_CUDA_MODULE
+    if (means.device().is_cuda()) return cuda::order_mrnf(plan, means, extent);
+#endif
+    ZT_LOG_ERROR("order_mrnf: unsupported device {}", means.device().string());
+}
+
 void write_density_rows(const DensityPlan& plan,
                         size_t group,
                         const zt::Tensor& source,

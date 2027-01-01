@@ -117,7 +117,7 @@ void launch_backward(const RenderContext& context,
                      zt::Tensor* sh_factors,
                      const zt::Tensor& coverage,
                      RasterBackward::Density density,
-                     bool deferred,
+                     RasterBackward::Mode mode,
                      RasterWorkspace* work,
                      bool recover_color) {
 #ifdef BUILD_CUDA_MODULE
@@ -133,7 +133,7 @@ void launch_backward(const RenderContext& context,
                                      sh_factors,
                                      coverage,
                                      density,
-                                     deferred,
+                                     mode,
                                      work,
                                      recover_color);
 #endif
@@ -141,7 +141,7 @@ void launch_backward(const RenderContext& context,
                  means.device().string());
 }
 
-void backward_sh_adam(const RenderContext& context,
+void backward_sh_adam(RenderContext& context,
                       const zt::Tensor& means,
                       RenderGradients& grads,
                       zt::Tensor& sh,
@@ -149,11 +149,20 @@ void backward_sh_adam(const RenderContext& context,
                       zt::Tensor& second,
                       float rate,
                       uint64_t iteration,
-                      zt::Tensor* pending) {
+                      zt::Tensor* pending,
+                      const GeometryAdam* geometry) {
 #ifdef BUILD_CUDA_MODULE
     if (means.device().is_cuda())
-        return cuda::backward_sh_adam(
-            context, means, grads, sh, first, second, rate, iteration, pending);
+        return cuda::backward_sh_adam(context,
+                                      means,
+                                      grads,
+                                      sh,
+                                      first,
+                                      second,
+                                      rate,
+                                      iteration,
+                                      pending,
+                                      geometry);
 #endif
     ZT_LOG_ERROR("backward_sh_adam: unsupported device {}",
                  means.device().string());

@@ -4,6 +4,8 @@ namespace zsplat::kernel {
 
 int64_t free_bytes(const zt::Device& device);
 void synchronize_refine(const zt::Device& device);
+// Permute the complete MRNF output plan, including reset flags and history.
+void order_mrnf(DensityPlan& plan, const zt::Tensor& means, float extent);
 // Only compressed SH with a proven Refill or Compact mapping may alias.
 void write_density_rows(const DensityPlan& plan,
                         size_t group,
@@ -63,6 +65,7 @@ DensityPlan plan_density(const TrainingOptions& config,
 namespace cuda {
 decltype(kernel::free_bytes) free_bytes;
 decltype(kernel::synchronize_refine) synchronize_refine;
+decltype(kernel::order_mrnf) order_mrnf;
 decltype(kernel::write_density_rows) write_density_rows;
 decltype(kernel::density_maps) density_maps;
 decltype(kernel::accumulate) accumulate;

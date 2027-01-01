@@ -75,7 +75,9 @@ struct RasterBackward {
     // DeferredSH stores dRGB after the clamp derivative in sh_dc and only
     // geometry in means. Training can allow recovery of negative channels.
     // Finish both with backward_sh_adam before updating any other group.
-    enum class Mode { Dense, Masked, DeferredSH };
+    // DeferredGeometry keeps only screen derivatives in the MRNF workspace.
+    // Finish SH and geometry in that order after loss validation.
+    enum class Mode { Dense, Masked, DeferredSH, DeferredGeometry };
     // With a workspace, means2D, density_scores and density_stats use
     // compact rows. The index maps original rows to slots or -1. Other
     // outputs keep their full shape and may share unused scratch storage.
