@@ -42,6 +42,7 @@ constexpr float kDiscriminantFloor = 0.1F;
 constexpr int kBlockSize = kTileSize * kTileSize;
 constexpr float kMaxAlpha = 0.99F;
 constexpr float kMinAlpha = 1.0F / 255.0F;
+constexpr float kViewerMinAlpha = 0.5F / 255.0F;
 constexpr float kMinTransmittance = 1e-4F;
 
 int blocks_for(int count) { return 1 + (count - 1) / kBlockSize; }
@@ -90,17 +91,20 @@ __device__ int rect_area(TileRect bounds) {
 
 // Return false when the ellipse cannot be safely bounded in pixel space.
 // Callers must keep the full reference region in that case.
-__device__ bool support_extent(float2 center, float4 conic, float2& extent) {
+__device__ bool support_extent(float2 center,
+                               float4 conic,
+                               float2& extent,
+                               float min_alpha = kMinAlpha) {
     const float product = conic.x * conic.z;
     const float det = product - conic.y * conic.y;
     if (!(det > 0.001F * product) || !isfinite(product)) {
         return false;
     }
-    // alpha >= 1/255 implies delta^T conic delta <= 2 log(opacity /
+    // alpha >= min_alpha implies delta^T conic delta <= 2 log(opacity /
     // min). Pad the ellipse for rounding, and fall back to the original
     // rectangle when the conic is ill-conditioned or pixel-coordinate ULPs are
     // large.
-    const float limit = 2.0F * logf(conic.w / kMinAlpha) + 0.02F;
+    const float limit = 2.0F * logf(conic.w / min_alpha) + 0.02F;
     const float ex = sqrtf(limit * (conic.z / det));
     const float ey = sqrtf(limit * (conic.x / det));
     constexpr float coordinate_limit = 0x1p19F;
@@ -116,9 +120,10 @@ __device__ bool support_extent(float2 center, float4 conic, float2& extent) {
 template<bool PixelCenters>
 __device__ TileFootprint tile_footprint(TileRect reference,
                                         float2 center,
-                                        float4 conic) {
+                                        float4 conic,
+                                        float min_alpha = kMinAlpha) {
     TileFootprint footprint{reference, center, {}, 0.0F, false, false};
-    if (!(conic.w >= kMinAlpha)) {
+    if (!(conic.w >= min_alpha)) {
         footprint.bounds = {};
         return footprint;
     }
@@ -126,7 +131,7 @@ __device__ TileFootprint tile_footprint(TileRect reference,
         return footprint;
     }
     float2 extent;
-    if (!support_extent(center, conic, extent)) {
+    if (!support_extent(center, conic, extent, min_alpha)) {
         return footprint;
     }
     const float ex = extent.x;
@@ -306,6 +311,212 @@ __device__ float view_direction(
     return length;
 }
 
+__device__ void project_color(const CameraArgs& cam,
+                              float px,
+                              float py,
+                              float pz,
+                              int64_t idx,
+                              int degree,
+                              int64_t rest_stride,
+                              const float* sh_dc,
+                              const float* sh_rest,
+                              float* out_rgb,
+                              bool* out_clamped) {
+    // View-dependent SH color: direction from the camera center to the
+    // Gaussian, basis in PLY order, +0.5 offset, clamped at 0 with the
+    // clamp flags recorded for the backward.
+    float3 direction;
+    view_direction(cam, px, py, pz, direction);
+    float basis[16];
+    common::sh_basis(direction.x, direction.y, direction.z, basis);
+    const int num_coeffs = (degree + 1) * (degree + 1);
+    for (int c = 0; c < 3; ++c) {
+        float color = basis[0] * sh_dc[3 * idx + c];
+        for (int k = 1; k < num_coeffs; ++k) {
+            color += basis[k] * sh_rest[idx * rest_stride + (k - 1) * 3 + c];
+        }
+        color += 0.5F;
+        if (out_clamped) out_clamped[3 * idx + c] = color < 0.0F;
+        out_rgb[3 * idx + c] = color < 0.0F ? 0.0F : color;
+    }
+}
+
+// Match the viewer's project.comp. Project the scaled axes directly so that
+// a thin minor axis survives even when the major axis needs to be capped.
+constexpr float kViewerRadius = 512.5F;
+
+__device__ float viewer_ratio(float coordinate,
+                              float size,
+                              float principal,
+                              float focal) {
+    const float offset = (0.5F * size - principal) / focal;
+    const float limit = kFovClamp * size / (2.0F * focal);
+    return fminf(offset + limit, fmaxf(offset - limit, coordinate));
+}
+
+__device__ bool viewer_conic(const CameraArgs& cam,
+                             float3 t,
+                             float2 size,
+                             const float* rotations,
+                             const float* log_scales,
+                             float scale_modifier,
+                             float opacity,
+                             float4& conic) {
+    float q[4];
+    const float norm = common::normalize_quaternion(rotations, q);
+    if (!(norm > 0.0F) || !isfinite(norm)) return false;
+    float rot[3][3];
+    common::quaternion_matrix(q, rot);
+    const float x = viewer_ratio(t.x / t.z, size.x, cam.cx, cam.fx);
+    const float y = viewer_ratio(t.y / t.z, size.y, cam.cy, cam.fy);
+    const float jx = cam.fx / t.z;
+    const float jy = cam.fy / t.z;
+    float dx[3], dy[3];
+    for (int k = 0; k < 3; ++k) {
+        const float scale = expf(fminf(log_scales[k], 20.0F)) * scale_modifier;
+        float axis[3];
+        for (int row = 0; row < 3; ++row) {
+            const float* view = cam.view + 3 * row;
+            axis[row] = (view[0] * rot[0][k] + view[1] * rot[1][k] +
+                         view[2] * rot[2][k]) *
+                        scale;
+        }
+        dx[k] = jx * axis[0] - jx * x * axis[2];
+        dy[k] = jy * axis[1] - jy * y * axis[2];
+    }
+    const float raw_xx = dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2];
+    const float raw_yy = dy[0] * dy[0] + dy[1] * dy[1] + dy[2] * dy[2];
+    float xy = dx[0] * dy[0] + dx[1] * dy[1] + dx[2] * dy[2];
+    if (!isfinite(raw_xx) || !isfinite(raw_yy)) return false;
+    const bool mip = cam.mip_variance > 0.0F;
+    const float variance = mip ? cam.mip_variance : kLowPassVariance;
+    float xx = raw_xx + variance;
+    float yy = raw_yy + variance;
+    const float peak = fmaxf(raw_xx, raw_yy);
+    if (peak > 0.0F) {
+        const float a = 0.5F * (raw_xx - raw_yy) / peak;
+        const float b = xy / peak;
+        const float major =
+            0.5F * raw_xx + 0.5F * raw_yy + peak * sqrtf(a * a + b * b);
+        // The squared cross product is the Gram determinant. Divide by
+        // the major variance before squaring to avoid overflow.
+        const float root = sqrtf(major);
+        for (int k = 0; k < 3; ++k) dx[k] /= root;
+        const float ax = dx[1] * dy[2] - dx[2] * dy[1];
+        const float ay = dx[2] * dy[0] - dx[0] * dy[2];
+        const float az = dx[0] * dy[1] - dx[1] * dy[0];
+        const float minor = fminf(ax * ax + ay * ay + az * az, major);
+        if (mip)
+            opacity *= sqrtf((major / (major + variance)) *
+                             (minor / (minor + variance)));
+        const float cap = kViewerRadius * kViewerRadius /
+                          (2.0F * fmaxf(4.0F, logf(opacity / kViewerMinAlpha)));
+        if (major + variance > cap) {
+            const float limited = fminf(minor + variance, cap);
+            const float factor =
+                major > minor ? (cap - limited) / (major - minor) : 0.0F;
+            xx = limited + factor * (raw_xx - minor);
+            yy = limited + factor * (raw_yy - minor);
+            xy *= factor;
+        }
+    } else if (mip) {
+        return false;
+    }
+    const float det = xx * yy - xy * xy;
+    if (!(opacity > kViewerMinAlpha && det > 0.0F) || !isfinite(det))
+        return false;
+    conic = make_float4(yy / det, -xy / det, xx / det, opacity);
+    return true;
+}
+
+template<bool Balanced, bool RGB>
+__global__ void viewer_preprocess(int num,
+                                  int degree,
+                                  int64_t rest_stride,
+                                  float scale_modifier,
+                                  bool tight_tile_culling,
+                                  CameraArgs cam,
+                                  float2 size,
+                                  float2 planes,
+                                  const float* means,
+                                  const float* log_scales,
+                                  const float* rotations,
+                                  const float* opacity_logits,
+                                  const float* sh_dc,
+                                  const float* sh_rest,
+                                  float2* centers,
+                                  float* sort_keys,
+                                  float* optical_z,
+                                  float4* conics,
+                                  float* rgb,
+                                  int* radii,
+                                  int64_t* tiles_touched) {
+    const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= num) return;
+    tiles_touched[idx] = 0;
+    const float opacity = 1.0F / (1.0F + expf(-opacity_logits[idx]));
+    if (!(opacity >= kViewerMinAlpha)) return;
+    const float px = means[3 * idx], py = means[3 * idx + 1],
+                pz = means[3 * idx + 2];
+    const float3 t = camera_point(cam, px, py, pz);
+    if (!(t.z > planes.x) || !isfinite(t.z) ||
+        (planes.y > 0.0F && t.z > planes.y))
+        return;
+    const float u = cam.fx * t.x / t.z + cam.cx;
+    const float v = cam.fy * t.y / t.z + cam.cy;
+    if (!(u >= -0.2F * size.x && u < 1.2F * size.x && v >= -0.2F * size.y &&
+          v < 1.2F * size.y))
+        return;
+    float4 conic;
+    if (!viewer_conic(cam,
+                      t,
+                      size,
+                      rotations + 4 * idx,
+                      log_scales + 3 * idx,
+                      scale_modifier,
+                      opacity,
+                      conic))
+        return;
+    const float2 center = make_float2(u, v);
+    // The viewer's opacity support may extend beyond 3 sigma. Use the
+    // padded support even for rectangular binning, falling back to the
+    // maximum radius for ill-conditioned conics.
+    float2 extent;
+    int radius = 513;
+    if (support_extent(center, conic, extent, kViewerMinAlpha)) {
+        radius = static_cast<int>(ceilf(
+            fminf(513.0F, fmaxf(extent.x, extent.y) + kSupportPadding<false>)));
+    }
+    const TileRect rect = tile_rect(center, radius, cam.grid_x, cam.grid_y);
+    const int count = tight_tile_culling
+                          ? count_tiles<Balanced>(tile_footprint<Balanced>(
+                                rect, center, conic, kViewerMinAlpha))
+                          : rect_area(rect);
+    if (!count) return;
+    if constexpr (RGB) {
+        project_color(cam,
+                      px,
+                      py,
+                      pz,
+                      idx,
+                      degree,
+                      rest_stride,
+                      sh_dc,
+                      sh_rest,
+                      rgb,
+                      nullptr);
+    }
+    const float dx = px - cam.campos[0];
+    const float dy = py - cam.campos[1];
+    const float dz = pz - cam.campos[2];
+    sort_keys[idx] = dx * dx + dy * dy + dz * dz;
+    if (optical_z) optical_z[idx] = t.z;
+    centers[idx] = center;
+    conics[idx] = conic;
+    radii[idx] = radius;
+    tiles_touched[idx] = count;
+}
+
 template<bool Balanced, bool RGB = true>
 __global__ void preprocess_kernel(int num,
                                   int degree,
@@ -452,24 +663,17 @@ __global__ void preprocess_kernel(int num,
     }
 
     if constexpr (RGB) {
-        // View-dependent SH color: direction from the camera center to the
-        // Gaussian, basis in PLY order, +0.5 offset, clamped at 0 with the
-        // clamp flags recorded for the backward.
-        float3 direction;
-        view_direction(cam, px, py, pz, direction);
-        float basis[16];
-        common::sh_basis(direction.x, direction.y, direction.z, basis);
-        const int num_coeffs = (degree + 1) * (degree + 1);
-        for (int c = 0; c < 3; ++c) {
-            float color = basis[0] * sh_dc[3 * idx + c];
-            for (int k = 1; k < num_coeffs; ++k) {
-                color +=
-                    basis[k] * sh_rest[idx * rest_stride + (k - 1) * 3 + c];
-            }
-            color += 0.5F;
-            if (out_clamped) out_clamped[3 * idx + c] = color < 0.0F;
-            out_rgb[3 * idx + c] = color < 0.0F ? 0.0F : color;
-        }
+        project_color(cam,
+                      px,
+                      py,
+                      pz,
+                      idx,
+                      degree,
+                      rest_stride,
+                      sh_dc,
+                      sh_rest,
+                      out_rgb,
+                      out_clamped);
     }
     out_means2d[idx] = center;
     out_depths[idx] = tz;
@@ -592,7 +796,7 @@ __device__ void emit_cooperative(const TileFootprint& footprint,
     }
 }
 
-template<typename Key, bool Balanced>
+template<typename Key, bool Balanced, bool Viewer = false>
 __global__ void emit_instances(int count,
                                int grid_x,
                                int grid_y,
@@ -629,7 +833,11 @@ __global__ void emit_instances(int count,
             // one destination. Counting already tested the ellipse.
             const TileFootprint footprint =
                 tight_tile_culling && rect_area(rect) > 1
-                    ? tile_footprint<Balanced>(rect, center, conic_opacity[idx])
+                    ? tile_footprint<Balanced>(
+                          rect,
+                          center,
+                          conic_opacity[idx],
+                          Viewer ? kViewerMinAlpha : kMinAlpha)
                     : TileFootprint{rect, center, {}, 0.F, false, false};
             uint32_t depth_bits = 0;
             if constexpr (std::is_same_v<Key, uint64_t>)
@@ -811,7 +1019,10 @@ struct DepthOutput {
     float* median;
 };
 
-template<bool Record, class Output = ReplayOutput, bool RGB = true>
+template<bool Record,
+         class Output = ReplayOutput,
+         bool RGB = true,
+         bool Viewer = false>
 __global__ void composite(int width,
                           int height,
                           int grid_x,
@@ -898,12 +1109,12 @@ __global__ void composite(int width,
                 const float opacity =
                     splat.conic_opacity.w *
                     gaussian_weight(delta, splat.conic_opacity);
-                if (!(opacity >= kMinAlpha)) {
+                if (!(opacity >= (Viewer ? kViewerMinAlpha : kMinAlpha))) {
                     continue;
                 }
-                const float alpha = fminf(kMaxAlpha, opacity);
+                const float alpha = fminf(Viewer ? 0.999F : kMaxAlpha, opacity);
                 const float remaining = transmittance * (1.0F - alpha);
-                if (remaining < kMinTransmittance) {
+                if (!Viewer && remaining < kMinTransmittance) {
                     done = true;
                     break;
                 }
@@ -914,6 +1125,12 @@ __global__ void composite(int width,
                     if (transmittance > 0.5F && remaining <= 0.5F) {
                         median = batch_z[i];
                     }
+                }
+                // Viewer depth includes the saturating contributor, but
+                // coverage and RGB keep their previous values.
+                if (Viewer && remaining < kMinTransmittance) {
+                    done = true;
+                    break;
                 }
                 if constexpr (RGB) {
                     color.x += splat.color.x * weight;
@@ -1842,7 +2059,9 @@ void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& opacity_logits,
                        const zt::Tensor& sh_dc,
                        const zt::Tensor& sh_rest,
-                       RenderContext& context) {
+                       RenderContext& context,
+                       const RenderRequest* request,
+                       zt::Tensor* optical_z) {
     const zt::CUDAScopedDevice guard(means.device());
     const int num = static_cast<int>(context.size);
     if (num == 0) {
@@ -1854,6 +2073,39 @@ void launch_preprocess(const zt::Tensor& means,
     cudaStream_t stream = zt::cuda::GetStream();
     const bool balanced = context.options.stop_the_pop_binning &&
                           context.options.tight_tile_culling;
+    if (request && request->profile == RasterProfile::ViewerGeometry) {
+        auto viewer_kernel = balanced ? viewer_preprocess<true, true>
+                                      : viewer_preprocess<false, true>;
+        if (!request->rgb)
+            viewer_kernel = balanced ? viewer_preprocess<true, false>
+                                     : viewer_preprocess<false, false>;
+        viewer_kernel<<<blocks_for(num), kBlockSize, 0, stream>>>(
+            num,
+            context.sh_degree,
+            sh_rest.stride(0),
+            context.options.scale_modifier,
+            context.options.tight_tile_culling,
+            cam,
+            make_float2(static_cast<float>(context.camera.width),
+                        static_cast<float>(context.camera.height)),
+            make_float2(request->near_plane, request->far_plane),
+            means.data_ptr<float>(),
+            log_scales.data_ptr<float>(),
+            rotations.data_ptr<float>(),
+            opacity_logits.data_ptr<float>(),
+            request->rgb ? sh_dc.data_ptr<float>() : nullptr,
+            request->rgb && sh_rest.numel() ? sh_rest.data_ptr<float>()
+                                            : nullptr,
+            static_cast<float2*>(context.means2D.data_ptr()),
+            context.depths.data_ptr<float>(),
+            optical_z ? optical_z->data_ptr<float>() : nullptr,
+            static_cast<float4*>(context.conic_opacity.data_ptr()),
+            request->rgb ? context.rgb.data_ptr<float>() : nullptr,
+            context.radii.data_ptr<int>(),
+            context.tiles_touched.data_ptr<int64_t>());
+        ZT_CUDA_GET_LAST_ERROR("zsplat viewer_preprocess kernel launch");
+        return;
+    }
     auto kernel = balanced ? preprocess_kernel<true> : preprocess_kernel<false>;
     if (!context.rgb.defined())
         kernel = balanced ? preprocess_kernel<true, false>
@@ -1917,6 +2169,7 @@ struct SortScratch {
 
 template<typename Key>
 void sort_tile_instances(RenderContext& context,
+                         RasterProfile profile,
                          const zt::Tensor& offsets,
                          const int* depth_order,
                          int count,
@@ -1957,10 +2210,13 @@ void sort_tile_instances(RenderContext& context,
         instances, sizeof(Key), options.dtype(key_type), sorted_keys));
     if (borrow && storage.bytes < static_cast<size_t>(work->scratch.nbytes()))
         storage = SortScratch(work);
-    auto kernel = context.options.stop_the_pop_binning &&
-                          context.options.tight_tile_culling
-                      ? emit_instances<Key, true>
-                      : emit_instances<Key, false>;
+    const bool balanced = context.options.stop_the_pop_binning &&
+                          context.options.tight_tile_culling;
+    auto kernel =
+        balanced ? emit_instances<Key, true> : emit_instances<Key, false>;
+    if (profile == RasterProfile::ViewerGeometry)
+        kernel = balanced ? emit_instances<Key, true, true>
+                          : emit_instances<Key, false, true>;
     kernel<<<blocks_for(count), kBlockSize, 0, stream>>>(
         count,
         static_cast<int>(context.tile_grid_x),
@@ -1998,7 +2254,9 @@ __global__ void invert_visible(int n, const int* ids, int* index) {
     if (i < n) index[ids[i]] = i;
 }
 
-void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
+void bin_and_sort(RenderContext& context,
+                  RasterWorkspace* work,
+                  RasterProfile profile) {
     const zt::CUDAScopedDevice guard(context.depths.device());
     if (work) *work = {};
     const int count = static_cast<int>(context.size);
@@ -2070,6 +2328,7 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
     }
     if (!two_stage) {
         sort_tile_instances<uint64_t>(context,
+                                      profile,
                                       context.point_offsets,
                                       nullptr,
                                       count,
@@ -2139,6 +2398,7 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
     const int end_bit = tile_bits == 0 ? 1 : tile_bits;
     if (tile_bits <= 16) {
         sort_tile_instances<uint16_t>(context,
+                                      profile,
                                       offsets,
                                       order,
                                       visible_count,
@@ -2148,6 +2408,7 @@ void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
                                       work);
     } else {
         sort_tile_instances<uint32_t>(context,
+                                      profile,
                                       offsets,
                                       order,
                                       visible_count,
@@ -2201,7 +2462,8 @@ template<class Output>
 void dispatch_composite(RenderContext& context,
                         zt::Tensor& image,
                         zt::Tensor& coverage,
-                        Output output) {
+                        Output output,
+                        RasterProfile profile = RasterProfile::Training) {
     const zt::CUDAScopedDevice guard(context.means2D.device());
     const auto& background = context.options.background;
     const dim3 block(kTileSize, kTileSize);
@@ -2210,7 +2472,11 @@ void dispatch_composite(RenderContext& context,
     if (coverage.defined()) schedule_tiles(context, coverage, tiles);
     auto kernel = composite<false, Output>;
     if constexpr (!std::is_same_v<Output, ReplayOutput>) {
-        if (!image.defined()) kernel = composite<false, Output, false>;
+        if (profile == RasterProfile::ViewerGeometry) {
+            kernel = image.defined() ? composite<false, Output, true, true>
+                                     : composite<false, Output, false, true>;
+        } else if (!image.defined())
+            kernel = composite<false, Output, false>;
     } else if (coverage.defined()) {
         kernel = composite<true, Output>;
     }
@@ -2242,7 +2508,9 @@ void launch_composite(RenderContext& context,
     dispatch_composite(context, image, coverage, replay);
 }
 
-void launch_outputs(RenderContext& context, RenderOutputs& outputs) {
+void launch_outputs(RenderContext& context,
+                    RenderOutputs& outputs,
+                    RasterProfile profile) {
     zt::Tensor coverage;
     if (context.depths.defined()) {
         const auto data = [](zt::Tensor& map) {
@@ -2253,13 +2521,16 @@ void launch_outputs(RenderContext& context, RenderOutputs& outputs) {
                                data(outputs.accumulated_depth),
                                data(outputs.expected_depth),
                                data(outputs.median_depth)};
-        dispatch_composite(context, outputs.rgb, coverage, maps);
+        dispatch_composite(context, outputs.rgb, coverage, maps, profile);
         return;
     }
-    dispatch_composite(context,
-                       outputs.rgb,
-                       coverage,
-                       MapOutput{outputs.alpha.data_ptr<float>()});
+    dispatch_composite(
+        context,
+        outputs.rgb,
+        coverage,
+        MapOutput{outputs.alpha.defined() ? outputs.alpha.data_ptr<float>()
+                                          : nullptr},
+        profile);
 }
 
 void launch_backward(const RenderContext& context,

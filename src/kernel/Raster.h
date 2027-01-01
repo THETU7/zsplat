@@ -19,7 +19,9 @@ void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& opacity_logits,
                        const zt::Tensor& sh_dc,
                        const zt::Tensor& sh_rest,
-                       RenderContext& context);
+                       RenderContext& context,
+                       const RenderRequest* request,
+                       zt::Tensor* optical_z);
 
 zt::Tensor smoothing_variance(const zt::Tensor& means,
                               const std::vector<PinholeCamera>& views);
@@ -28,11 +30,15 @@ void flush_sh(CompactSH& compact);
 void compact_color(CompactSH& compact,
                    const GaussianCloud& cloud,
                    RenderContext& context);
-void bin_and_sort(RenderContext& context, RasterWorkspace* work);
+void bin_and_sort(RenderContext& context,
+                  RasterWorkspace* work,
+                  RasterProfile profile = RasterProfile::Training);
 void launch_composite(RenderContext& context,
                       zt::Tensor& image,
                       zt::Tensor& coverage);
-void launch_outputs(RenderContext& context, RenderOutputs& outputs);
+void launch_outputs(RenderContext& context,
+                    RenderOutputs& outputs,
+                    RasterProfile profile);
 void launch_backward(const RenderContext& context,
                      const zt::Tensor& image_grad,
                      const zt::Tensor& means,

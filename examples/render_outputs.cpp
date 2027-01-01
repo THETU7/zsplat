@@ -19,6 +19,9 @@ int main() {
                                 0);
     const zsplat::PinholeCamera camera({65, 49, 50, 50, 32.5F, 24.5F}, {});
     zsplat::RenderRequest request;
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    request.near_plane = 0.1F;
+    request.far_plane = 100000.0F;
     request.rgb = request.alpha = true;
     request.accumulated_depth = request.expected_depth = true;
     request.median_depth = true;

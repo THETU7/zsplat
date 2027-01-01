@@ -66,7 +66,8 @@ static void preprocess(const GaussianCloud& cloud,
                        const RenderOptions& options,
                        RenderContext& context,
                        bool image_only,
-                       bool rgb = true) {
+                       const RenderRequest* request = nullptr,
+                       zt::Tensor* optical_z = nullptr) {
     ZT_CHECK(std::isfinite(options.mip_variance) && options.mip_variance >= 0,
              "Mip variance must be finite and nonnegative");
     const zt::Tensor& means = cloud.means();
@@ -101,7 +102,11 @@ static void preprocess(const GaussianCloud& cloud,
         next.conic = zt::empty({n, 3}, float_options);
     }
     next.conic_opacity = zt::empty({n, 4}, float_options);
-    if (options.mip_variance > 0)
+    const bool viewer =
+        request && request->profile == RasterProfile::ViewerGeometry;
+    const bool rgb = !request || request->rgb;
+    if (optical_z) *optical_z = zt::empty({n}, float_options);
+    if (!viewer && options.mip_variance > 0)
         next.mip_state = zt::zeros({n, 4}, float_options);
     if (rgb) next.rgb = zt::empty({n, 3}, float_options);
     const auto device_options = zt::TensorOptions().device(means.device());
@@ -117,7 +122,9 @@ static void preprocess(const GaussianCloud& cloud,
                               cloud.opacity_logits().contiguous(),
                               rgb ? cloud.sh_dc().contiguous() : cloud.sh_dc(),
                               rgb ? sh_rows(cloud.sh_rest()) : cloud.sh_rest(),
-                              next);
+                              next,
+                              request,
+                              optical_z);
     context = std::move(next);
 }
 
@@ -149,9 +156,18 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
                        request.median_depth;
     ZT_CHECK(request.rgb || request.alpha || depth,
              "Request at least one raster output");
+    const bool viewer = request.profile == RasterProfile::ViewerGeometry;
+    ZT_CHECK(viewer || request.profile == RasterProfile::Training,
+             "Invalid raster profile");
+    ZT_CHECK(std::isfinite(request.near_plane) && request.near_plane >= 0.0F &&
+                 std::isfinite(request.far_plane) &&
+                 (request.far_plane == 0.0F ||
+                  request.far_plane > request.near_plane),
+             "Raster planes must be finite with near >= 0 and far > near or "
+             "far = 0");
     RenderOutputs outputs;
     RenderContext context;
-    if (!request.alpha && !depth) {
+    if (!viewer && !request.alpha && !depth) {
         RasterForward::run(cloud,
                            camera,
                            options,
@@ -160,8 +176,18 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
                            RasterForward::Storage::ImageOnly);
         return outputs;
     }
-    preprocess(cloud, camera, options, context, true, request.rgb);
-    kernel::bin_and_sort(context, nullptr);
+    // Both sort paths consume context.depths as the key. For the viewer
+    // this is squared distance, so retain optical Z separately only on demand.
+    zt::Tensor optical_z;
+    preprocess(cloud,
+               camera,
+               options,
+               context,
+               true,
+               &request,
+               viewer && depth ? &optical_z : nullptr);
+    kernel::bin_and_sort(context, nullptr, request.profile);
+    if (viewer) context.depths = std::move(optical_z);
     context.point_offsets = {};
     context.tiles_touched = {};
     context.radii = {};
@@ -182,7 +208,7 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
     if (request.median_depth) {
         outputs.median_depth = zt::empty({1, h, w}, storage);
     }
-    kernel::launch_outputs(context, outputs);
+    kernel::launch_outputs(context, outputs, request.profile);
     return outputs;
 }
 

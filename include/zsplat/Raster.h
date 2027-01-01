@@ -34,13 +34,23 @@ struct RenderOptions {
     bool stop_the_pop_binning = true;
 };
 
-// Request at least one map. All maps use the training raster's blend rules.
+enum class RasterProfile {
+    Training,        // Original Z order, projection and blend rules.
+    ViewerGeometry,  // Viewer surface projection and radial order.
+};
+
+// Request at least one map. All maps share the selected raster rules.
 struct RenderRequest {
     bool rgb = false;
     bool alpha = false;
     bool accumulated_depth = false;
     bool expected_depth = false;
     bool median_depth = false;
+    RasterProfile profile = RasterProfile::Training;
+    // ViewerGeometry accepts near_plane < Z <= far_plane. Zero disables
+    // the far plane. Training keeps its fixed Z > 0.2 cutoff.
+    float near_plane = 0.2F;
+    float far_plane = 0.0F;
 };
 
 struct RenderOutputs {
@@ -48,6 +58,8 @@ struct RenderOutputs {
     zt::Tensor alpha;  // [1,H,W] accumulated opacity (1 - final_T).
     // Depth maps are [1,H,W] in camera-space Z units. Only accepted
     // contributions count, with w = transmittance before blending * alpha.
+    // ViewerGeometry includes the saturating last term in both depth
+    // sums, while RGB and alpha stop just before that term.
     // Missing depths (including a median never reached) are zero.
     zt::Tensor accumulated_depth;  // Sum of w * Z.
     zt::Tensor expected_depth;     // Sum of w * Z divided by sum of w.

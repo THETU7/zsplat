@@ -20,7 +20,9 @@ void launch_preprocess(const zt::Tensor& means,
                        const zt::Tensor& opacity_logits,
                        const zt::Tensor& sh_dc,
                        const zt::Tensor& sh_rest,
-                       RenderContext& context) {
+                       RenderContext& context,
+                       const RenderRequest* request,
+                       zt::Tensor* optical_z) {
 #ifdef BUILD_CUDA_MODULE
     if (means.device().is_cuda())
         return cuda::launch_preprocess(means,
@@ -29,7 +31,9 @@ void launch_preprocess(const zt::Tensor& means,
                                        opacity_logits,
                                        sh_dc,
                                        sh_rest,
-                                       context);
+                                       context,
+                                       request,
+                                       optical_z);
 #endif
     ZT_LOG_ERROR("launch_preprocess: unsupported device {}",
                  means.device().string());
@@ -86,10 +90,12 @@ void compact_color(CompactSH& compact,
                  compact.parameter.device().string());
 }
 
-void bin_and_sort(RenderContext& context, RasterWorkspace* work) {
+void bin_and_sort(RenderContext& context,
+                  RasterWorkspace* work,
+                  RasterProfile profile) {
 #ifdef BUILD_CUDA_MODULE
     if (context.depths.device().is_cuda())
-        return cuda::bin_and_sort(context, work);
+        return cuda::bin_and_sort(context, work, profile);
 #endif
     ZT_LOG_ERROR("bin_and_sort: unsupported device {}",
                  context.depths.device().string());
@@ -106,10 +112,12 @@ void launch_composite(RenderContext& context,
                  image.device().string());
 }
 
-void launch_outputs(RenderContext& context, RenderOutputs& outputs) {
+void launch_outputs(RenderContext& context,
+                    RenderOutputs& outputs,
+                    RasterProfile profile) {
 #ifdef BUILD_CUDA_MODULE
     if (context.means2D.device().is_cuda())
-        return cuda::launch_outputs(context, outputs);
+        return cuda::launch_outputs(context, outputs, profile);
 #endif
     ZT_LOG_ERROR("launch_outputs: unsupported device {}",
                  context.means2D.device().string());

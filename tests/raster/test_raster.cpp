@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -804,6 +805,187 @@ TEST(RenderOutputs, TrainingDepthMatchesScalarCompositing) {
     check({{2, 0}, {4, 0}});                      // Exactly half at first hit.
     check({{2, -2}, {3, -2}});                    // No median.
     check({{1, 0}, {2, 12}, {100, 12}});          // Capped then terminated.
+}
+
+TEST(RenderOutputs, ViewerSortsByCameraDistanceAndReportsAxialDepth) {
+    zsplat::CameraPose pose;
+    pose.translation[0] = 4;
+    const zsplat::PinholeCamera camera({33, 17, 8, 8, 16.5F, 8.5F}, pose);
+    // Camera distances 5, 5, 4. The two tied splats retain input order.
+    CloudSpec spec;
+    append_splat(spec, {-4, 0, 5}, 5, {0, 0, 1});
+    append_splat(spec, {0, 0, 3}, 5, {1, 0, 0});
+    append_splat(spec, {-4, 0, 4}, 5, {0, 1, 0});
+    const auto cloud = make_cloud(spec, {0, 2, 0});
+    zsplat::RenderRequest request;
+    request.rgb = request.alpha = request.accumulated_depth =
+        request.expected_depth = request.median_depth = true;
+    constexpr int pixels = 33 * 17;
+    constexpr int center = pixels / 2;
+    const auto training = zsplat::render_outputs(cloud, camera, {}, request);
+    EXPECT_EQ(elem_f(training.median_depth, center), 3);
+
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    const auto maps = zsplat::render_outputs(cloud, camera, {}, request);
+    const double variance = std::pow(8.0 * 5 / 3, 2) * (1 + 16.0 / 9) + 0.3;
+    const double red = 0.25 *
+                       std::exp(-0.5 * std::pow(8.0 * 4 / 3, 2) / variance) /
+                       (1 + std::exp(-2.0));
+    const double depth = 0.5 * 4 + 0.25 * 5 + red * 3;
+    expect_near(elem_f(maps.rgb, center), red);
+    expect_near(elem_f(maps.rgb, pixels + center), 0.5);
+    expect_near(elem_f(maps.rgb, 2 * pixels + center), 0.25);
+    expect_near(elem_f(maps.alpha, center), 0.75 + red);
+    expect_near(elem_f(maps.accumulated_depth, center), depth);
+    expect_near(elem_f(maps.expected_depth, center), depth / (0.75 + red));
+    EXPECT_EQ(elem_f(maps.median_depth, center), 4);
+
+    zsplat::RenderRequest rgb_only;
+    rgb_only.profile = zsplat::RasterProfile::ViewerGeometry;
+    rgb_only.rgb = true;
+    const auto color = zsplat::render_outputs(cloud, camera, {}, rgb_only);
+    EXPECT_FALSE(color.alpha.defined());
+    EXPECT_EQ((maps.rgb - color.rgb).abs().max().item<float>(), 0);
+
+    zsplat::RenderOptions options;
+    options.two_stage_tile_sort = false;
+    const auto packed = zsplat::render_outputs(cloud, camera, options, request);
+    for (auto field : {&zsplat::RenderOutputs::rgb,
+                       &zsplat::RenderOutputs::alpha,
+                       &zsplat::RenderOutputs::accumulated_depth,
+                       &zsplat::RenderOutputs::expected_depth,
+                       &zsplat::RenderOutputs::median_depth}) {
+        EXPECT_EQ((maps.*field - packed.*field).abs().max().item<float>(), 0);
+    }
+}
+
+TEST(RenderOutputs, ViewerIncludesSaturatingTermOnlyInDepthSums) {
+    const zsplat::PinholeCamera camera({1, 1, 8, 8, 0.5F, 0.5F}, {});
+    CloudSpec spec;
+    append_splat(spec, {0, 0, 1}, 1, {1, 0, 0});
+    append_splat(spec, {0, 0, 8}, 1, {0, 1, 0});
+    append_splat(spec, {0, 0, 1000}, 1, {0, 0, 1});
+    const auto cloud = make_cloud(spec, {3, 12, 12});
+    zsplat::RenderRequest request;
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    request.rgb = request.alpha = request.accumulated_depth =
+        request.expected_depth = true;
+    zsplat::RenderOptions options;
+    options.background = {0, 0, 1};
+    const auto maps = zsplat::render_outputs(cloud, camera, options, request);
+    const double first = 1 / (1 + std::exp(-3.0));
+    const double last = (1 - first) * 0.999;
+    const double depth = first + 8 * last;
+    expect_near(elem_f(maps.rgb, 0), first);
+    expect_near(elem_f(maps.rgb, 1), 0);
+    expect_near(elem_f(maps.rgb, 2), 1 - first);
+    expect_near(elem_f(maps.alpha, 0), first);
+    expect_near(elem_f(maps.accumulated_depth, 0), depth);
+    EXPECT_NEAR(elem_f(maps.expected_depth, 0), depth / (first + last), 1e-6);
+}
+
+TEST(RenderOutputs, ViewerCapsLargeSplatsAndKeepsFaintTailsAcrossTiles) {
+    const zsplat::PinholeCamera camera({515, 5, 16, 16, 0.5F, 2.5F}, {});
+    const auto cloud = make_cloud(
+        single_gaussian({0, 0, 2}, {30, -2, -2}, {1, 0, 0, 0}, 0), {12});
+    zsplat::RenderRequest request;
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    request.alpha = true;
+    const double opacity = 1 / (1 + std::exp(-12.0));
+    const double cap = 512.5 * 512.5 / (2 * std::log(opacity * 510));
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE(mode);
+        zsplat::RenderOptions options;
+        options.tight_tile_culling = mode != 0;
+        options.stop_the_pop_binning = mode == 2;
+        const auto maps =
+            zsplat::render_outputs(cloud, camera, options, request);
+        const int center = 2 * 515;
+        expect_near(elem_f(maps.alpha, center), 0.999);
+        for (int x : {256, 512}) {
+            expect_near(elem_f(maps.alpha, center + x),
+                        opacity * std::exp(-0.5 * x * x / cap));
+        }
+        EXPECT_EQ(elem_f(maps.alpha, center + 513), 0);
+        const double minor = 64 * std::exp(-4.0) + 0.3;
+        expect_near(elem_f(maps.alpha, center + 515),
+                    opacity * std::exp(-0.5 / minor));
+    }
+}
+
+TEST(RenderOutputs, ViewerOffsetsJacobianLimitsAndCompensatesMip) {
+    const zsplat::PinholeCamera camera({32, 7, 16, 16, 0.5F, 3.5F}, {});
+    // Center at x=37.5, within the 20% margin but outside the Jacobian clamp.
+    const auto cloud = make_cloud(
+        single_gaussian({4.625F, 0, 2},
+                        {std::log(0.125F), std::log(0.0625F), std::log(0.5F)},
+                        {1, 0, 0, 0},
+                        0));
+    zsplat::RenderRequest request;
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    request.alpha = true;
+    const double ratio = (16 - 0.5 + 1.3 * 16) / 16;
+    const double xx = 1 + 16 * ratio * ratio;
+    const double yy = 0.25;
+    for (float mip : {0.0F, 0.5F}) {
+        SCOPED_TRACE(mip);
+        zsplat::RenderOptions options;
+        options.mip_variance = mip;
+        const auto maps =
+            zsplat::render_outputs(cloud, camera, options, request);
+        const double blur = mip > 0 ? mip : 0.3;
+        const double gain =
+            mip > 0 ? std::sqrt(xx * yy / ((xx + blur) * (yy + blur))) : 1;
+        expect_near(elem_f(maps.alpha, 3 * 32 + 31),
+                    0.5 * gain * std::exp(-18 / (xx + blur)));
+    }
+}
+
+TEST(RenderOutputs, ViewerClipsAgainstPlanesAndPaddedFrustum) {
+    const zsplat::PinholeCamera camera({20, 5, 8, 8, 10, 2.5F}, {});
+    zsplat::RenderRequest request;
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    request.expected_depth = true;
+    request.near_plane = 0.0625F;
+    request.far_plane = 2;
+    auto check = [&](float x, float z, float expected) {
+        CloudSpec spec;
+        append_splat(spec, {x, 0, z}, 10, {1, 0, 0});
+        const auto maps =
+            zsplat::render_outputs(make_cloud(spec), camera, {}, request);
+        expect_near(elem_f(maps.expected_depth, 50), expected);
+    };
+    check(0, 0.0625F, 0);
+    check(0, 0.125F, 0.125F);
+    check(0, 2, 2);
+    check(0, 3, 0);
+    check(-3.5F, 2, 2);  // x = -4 is included.
+    check(-3.75F, 2, 0);
+    check(3.5F, 2, 0);  // x = 24 is excluded.
+    request.far_plane = 0;
+    check(0, 3, 3);
+}
+
+TEST(RenderOutputs, RejectsInvalidProfileAndClippingPlanes) {
+    const zsplat::PinholeCamera camera({1, 1, 8, 8, 0.5F, 0.5F}, {});
+    const auto cloud = make_cloud({});
+    zsplat::RenderRequest request;
+    request.alpha = true;
+    auto reject = [&](float near_plane, float far_plane) {
+        request.near_plane = near_plane;
+        request.far_plane = far_plane;
+        EXPECT_THROW(zsplat::render_outputs(cloud, camera, {}, request),
+                     std::runtime_error);
+    };
+    request.profile = static_cast<zsplat::RasterProfile>(42);
+    reject(0.2F, 0);
+    request.profile = zsplat::RasterProfile::ViewerGeometry;
+    reject(-1, 0);
+    reject(0, -1);
+    reject(1, 1);
+    reject(2, 1);
+    reject(std::numeric_limits<float>::quiet_NaN(), 0);
+    reject(0, std::numeric_limits<float>::infinity());
 }
 
 TEST(RenderOutputs, CanRequestEachDepthIndependently) {
