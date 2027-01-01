@@ -1205,8 +1205,9 @@ void ViewerWindow::register_tools(McpServer& server) {
          "New runs: optional preset then comma-separated name=weight "
          "overrides (0 disables). exposure, scale, scale_decay (fraction "
          "0..1, finite plan), gradient, fine, rank, depth, sh, dc, entropy, "
-         "opacity, log_scale. MRNF chooses log_scale (0..0.0001) from "
-         "scene and camera extents unless preset, scale or log_scale is set.",
+         "opacity, log_scale (per axis), log_radius (RMS radius). Only one "
+         "log weight may be positive. MRNF chooses log_radius (0..0.0001) "
+         "unless preset, scale or either log weight is set.",
          false},
         {"mcmc_sampling",
          "string",

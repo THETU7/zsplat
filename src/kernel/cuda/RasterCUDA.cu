@@ -22,6 +22,7 @@
 #include "kernel/common/SHBasis.h"
 #include "kernel/Photometric.h"
 #include "kernel/Raster.h"
+#include "ScalePrior.cuh"
 #include "training/TrainingInternal.h"
 #include "WarpGradients.cuh"
 
@@ -1337,7 +1338,9 @@ __device__ float3 geometry_backward(int64_t idx,
     const float dy = jacobian.y * d_center.y;
     dt.x += dx;
     dt.y += dy;
-    dt.z -= (dx * t.x + dy * t.y) / t.z;
+    // Fix which product is rounded first. Otherwise the fused and staged
+    // kernels can contract opposite terms and diverge in the Adam moments.
+    dt.z -= __fmaf_rn(dx, t.x, __fmul_rn(dy, t.y)) / t.z;
     return dt;
 }
 
@@ -1491,7 +1494,9 @@ __global__ void geometry_adam(int count,
             if (row >= 0) color[c] = screen.rgb[3 * row + c];
         }
     }
-    if (prior.coefficient > 0.F) {
+    if (prior.radius) {
+        log_radius(scales.parameter + 3 * idx, prior, ds);
+    } else if (prior.coefficient > 0.F) {
         for (int c = 0; c < 3; ++c)
             if (scales.parameter[3 * idx + c] > prior.floor)
                 ds[c] += prior.coefficient;

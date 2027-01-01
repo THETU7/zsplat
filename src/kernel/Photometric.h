@@ -4,9 +4,11 @@
 namespace zsplat::kernel {
 struct LogScalePrior {
     float coefficient, floor;
+    bool radius;
 };
 LogScalePrior log_scale_prior(const TrainingOptions&, int64_t rows);
 
+// log_scale averages over axes. log_radius averages over Gaussians.
 // A missing gradient defers the derivative to fused geometry Adam.
 // When masked, initialize culled rows before adding the prior.
 float log_scale_loss(const zt::Tensor& logs,

@@ -433,13 +433,14 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     for (auto name : policy_names) policy->addItem(QString::fromLatin1(name));
     auto* losses =
         new QLineEdit(QString::fromStdString(config_.losses), settings_);
-    losses->setPlaceholderText(tr("Automatic, or e.g. log_scale=0.0001"));
+    losses->setPlaceholderText(tr("Automatic, or e.g. log_radius=0.0001"));
     losses->setToolTip(
         tr("Optional preset followed by comma-separated name=weight overrides. "
            "Zero disables. Names: exposure, scale, scale_decay (0–1), "
-           "gradient, fine, rank, depth, sh, dc, entropy, opacity, log_scale. "
-           "MRNF chooses log_scale (0–0.0001) from scene and camera extents "
-           "unless preset, scale or log_scale is set."));
+           "gradient, fine, rank, depth, sh, dc, entropy, opacity, log_scale "
+           "(per axis), log_radius (RMS radius). Only one log weight may be "
+           "positive. MRNF chooses log_radius (0–0.0001) unless preset, "
+           "scale or either log weight is set."));
     auto* exposure = new QComboBox(settings_);
     exposure->setObjectName("exposure_mode");
     exposure->addItem(tr("Off"), "off");

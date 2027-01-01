@@ -97,8 +97,9 @@ inline void configure_losses(TrainingOptions& o,
     // detail. Ramp up from one camera radius to a full diameter. Explicit
     // scale settings and the experimental loss preset take precedence.
     if (camera_extent > 0 && o.use_mrnf_updates() && !seen.count("preset") &&
-        !seen.count("scale") && !seen.count("log_scale"))
-        o.log_scale =
+        !seen.count("scale") && !seen.count("log_scale") &&
+        !seen.count("log_radius"))
+        o.log_radius =
             .0001F * std::clamp(o.scene_extent / camera_extent - 1.F, 0.F, 1.F);
     validate_losses(o, o.total_steps);
 }

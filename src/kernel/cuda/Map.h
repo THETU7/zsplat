@@ -12,6 +12,7 @@ struct Inputs {
     float history = 0, view_floor = 1, remaining = 1, mean_error = 1;
     int warmup = 2;
     bool shrink_screen = false;
+    bool compact_split = false;
 };
 
 // Device pointers remain valid for the duration of one decision on this stream.

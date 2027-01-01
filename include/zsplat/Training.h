@@ -28,17 +28,20 @@ enum class McmcSampling : uint8_t { Legacy, Opacity, Error };
 // Zero disables each term. Exposure weights the squared log-gain prior.
 // scale_decay is the fraction removed linearly over the complete plan.
 // log_scale weights the mean of max(log_scales - log(1e-5 * scene_extent), 0).
+// log_radius floors each axis length at f = 1e-5 * scene_extent, then
+// weights the mean of log(RMS / f) over Gaussians, using the RMS of the
+// three floored axes. Only one of log_scale and log_radius may be nonzero.
 struct LossWeights {
     float exposure = 0, scale_regularization = 0, scale_decay = 0, gradient = 0,
           fine = 0, rank = 0, depth = 0, sh = 0, dc = 0, entropy = 0,
-          opacity_regularization = 0, log_scale = 0;
+          opacity_regularization = 0, log_scale = 0, log_radius = 0;
 };
 struct LossField {
     const char* name;
     using Member = float LossWeights::*;
     Member value;
 };
-inline constexpr std::array<LossField, 12> loss_fields{
+inline constexpr std::array<LossField, 13> loss_fields{
     {{"exposure", &LossWeights::exposure},
      {"scale", &LossWeights::scale_regularization},
      {"scale_decay", &LossWeights::scale_decay},
@@ -50,7 +53,8 @@ inline constexpr std::array<LossField, 12> loss_fields{
      {"dc", &LossWeights::dc},
      {"entropy", &LossWeights::entropy},
      {"opacity", &LossWeights::opacity_regularization},
-     {"log_scale", &LossWeights::log_scale}}};
+     {"log_scale", &LossWeights::log_scale},
+     {"log_radius", &LossWeights::log_radius}}};
 // Optional experimental profile. training_preset alone keeps these off.
 LossWeights loss_preset(TrainingPreset);
 void validate_losses(const LossWeights&, uint64_t total_steps);
@@ -76,6 +80,11 @@ struct TrainingOptions : LossWeights {
     bool legacy_mrnf_updates = false;
     bool use_mrnf_updates() const {
         return adaptive_mrnf() && !legacy_mrnf_updates;
+    }
+    // V10 and V19 only contract the longest axis during early growth.
+    bool legacy_mrnf_split = false;
+    bool use_compact_split() const {
+        return use_mrnf_updates() && !legacy_mrnf_split;
     }
     McmcSampling mcmc_sampling = McmcSampling::Legacy;
     bool multi_mcmc() const {

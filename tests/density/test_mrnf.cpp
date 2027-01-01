@@ -390,6 +390,62 @@ TEST_F(TrainingTest, MrnfWindowIsolatedOnCopyFailureAndResume) {
     }
 }
 
+TEST_F(TrainingTest, MrnfSplitDecaysBeforeGrowthOrRefill) {
+    const zt::Device cuda(zt::kCUDA);
+    auto o = training_preset(Preset::Mrnf, 1, 30000, 5);
+    o.grow_fraction = 1.F;
+    auto cloud = test_cloud(cuda, 0);
+    const auto opt = cloud.means().options();
+    auto logits = zt::zeros_like(cloud.opacity_logits());
+    auto window = zt::zeros({3, o.window_width()}, opt);
+    window.slice(1, 4, 5).fill_(1.F);
+    // Only row 0 can split. Its axes from shortest to longest are x, z, y.
+    window[0][0].fill_(1.F);
+    window[0][8].fill_(1.F);
+    cloud.log_scales()[0][0].fill_(-3.F);
+    cloud.log_scales()[0][1].fill_(-1.F);
+    constexpr float alpha = .5F - .004F * .5F, decay = 1.F - .002F * .5F;
+    auto check = [&](bool full, float opacity, float x, float y, float z) {
+        SCOPED_TRACE(full);
+        // At capacity, refill the hole left by row 2. Otherwise append.
+        o.max_gaussians = full ? 3 : 5;
+        logits[2].fill_(full ? -10.F : 0.F);
+        zsplat::TrainingStep step{};
+        step.iteration = 15000;
+        const auto plan = zsplat::kernel::refine(o,
+                                                 window,
+                                                 logits,
+                                                 cloud.log_scales(),
+                                                 cloud.rotations(),
+                                                 zt::zeros({3}, opt),
+                                                 step);
+        ASSERT_EQ(step.split, 1);
+        ASSERT_EQ(step.appended, full ? 0 : 1);
+        ASSERT_EQ(step.refilled, full ? 1 : 0);
+        const auto scales = plan.shrink.exp().cpu();
+        const auto peaks = plan.logits.sigmoid().cpu();
+        for (int i : {0, full ? 2 : 3}) {
+            ASSERT_EQ(plan.index[i].item<int64_t>(), 0);
+            EXPECT_NEAR(peaks[i].item<float>(), opacity, 1e-6F);
+            EXPECT_NEAR(scales[i][0].item<float>(), decay * x, 1e-6F);
+            EXPECT_NEAR(scales[i][1].item<float>(), decay * y, 1e-6F);
+            EXPECT_NEAR(scales[i][2].item<float>(), decay * z, 1e-6F);
+        }
+        EXPECT_NEAR(peaks[1].item<float>(), alpha, 1e-6F);
+        EXPECT_NEAR(scales[1][1].item<float>(), decay, 1e-6F);
+    };
+    for (int version : {22, 19, 10}) {
+        SCOPED_TRACE(version);
+        o.legacy_mrnf_updates = version == 10;
+        o.legacy_mrnf_split = version == 19;
+        if (version == 22)
+            check(false, .6F * alpha, .85F, .5F, .85F);
+        else
+            check(false, alpha, 1.F, 1.F / 1.6F, 1.F);
+        check(true, 1.F - std::sqrt(1.F - alpha), .7F, .7F, 1.F);
+    }
+}
+
 TEST_F(TrainingTest, MrnfCapacityAndContributionHistory) {
     const auto device = zt::Device(zt::kCUDA);
     auto opt = test_cloud(device, 0).means().options();

@@ -38,6 +38,10 @@ struct MrnfSplit : StandardSplit {
             if (in.shrink_screen && w[10] > .586511F)
                 shrink -= .847085F * logf(w[10] / .586511F) * reach;
         }
+        // Give the children room to separate when adding new rows. Close
+        // to the cap, replacement still conserves the composite opacity.
+        if (in.compact_split && split && !full)
+            return {adjusted * .6F, shrink, true};
         bool conserve = split && full;
         if (conserve) adjusted = adjusted / (1 + sqrtf(1 - adjusted));
         return {adjusted, shrink, decay || conserve};
@@ -57,6 +61,7 @@ struct MrnfSplit : StandardSplit {
             int b = (a + 1) % 3, c = (a + 2) % 3;
             return j == a || j == (s[b] < s[c] ? b : c) ? logf(.7F) : 0;
         }
+        if (in.compact_split) return j == a ? logf(.5F) : logf(.85F);
         return j == a ? -logf(1.6F) : 0;
     }
 };
@@ -277,6 +282,7 @@ DensityPlan refine_mrnf(MapRequest request) {
         in.view_floor = std::max(1.F, .05F * views);
         in.remaining = 1 - float(step.iteration) / float(config.total_steps);
         in.shrink_screen = !grow;
+        in.compact_split = config.use_compact_split();
         in.warmup = std::max(2,
                              int(std::ceil(double(config.training_views) /
                                            double(std::max<uint64_t>(

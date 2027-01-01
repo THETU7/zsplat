@@ -8,6 +8,7 @@
 
 #include "kernel/Photometric.h"
 #include "raster/RasterInternal.h"
+#include "ScalePrior.cuh"
 
 namespace zsplat::kernel::cuda {
 namespace {
@@ -219,6 +220,12 @@ __global__ void scale_prior(const float* logs,
     float sum = 0.F;
     for (int64_t i = blockIdx.x * kThreads + threadIdx.x; i < count;
          i += gridDim.x * kThreads) {
+        if (prior.radius) {
+            auto* row = gradient ? gradient + 3 * i : nullptr;
+            if (row && radii && !radii[i]) row[0] = row[1] = row[2] = 0.F;
+            sum += log_radius(logs + 3 * i, prior, row);
+            continue;
+        }
         const float value = logs[i];
         if (value > prior.floor) sum += value - prior.floor;
         if (gradient) {
@@ -506,12 +513,13 @@ float log_scale_loss(const zt::Tensor& logs,
                      zt::Tensor& gradient,
                      const zt::Tensor* radii) {
     const zt::CUDAScopedDevice guard(logs.device());
+    const auto count = prior.radius ? logs.size(0) : logs.numel();
     const int blocks = static_cast<int>(
-        std::min<int64_t>(512, (logs.numel() + kThreads - 1) / kThreads));
+        std::min<int64_t>(512, (count + kThreads - 1) / kThreads));
     auto partial = zt::empty({blocks}, logs.options());
     scale_prior<<<blocks, kThreads, 0, zt::cuda::GetStream()>>>(
         logs.data_ptr<float>(),
-        logs.numel(),
+        count,
         prior,
         gradient.defined() ? gradient.data_ptr<float>() : nullptr,
         radii ? radii->data_ptr<int>() : nullptr,

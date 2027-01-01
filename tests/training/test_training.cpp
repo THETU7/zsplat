@@ -181,23 +181,30 @@ TEST(ColmapTraining, RejectInvalidCustomParameters) {
     EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
 }
 
-TEST(ColmapTraining, MrnfLogScaleUsesRelativeExtentAndHonorsOverrides) {
+TEST(ColmapTraining, MrnfLogRadiusUsesRelativeExtentAndHonorsOverrides) {
     zsplat::ColmapTrainingConfig c;
     c.preset = "mrnf";
-    EXPECT_EQ(resolve_training(c, 3, 0).log_scale, 0);
-    EXPECT_EQ(resolve_training(c, 3, 4).log_scale, 0);
-    EXPECT_FLOAT_EQ(resolve_training(c, 3, 2).log_scale, .00005F);
-    EXPECT_FLOAT_EQ(resolve_training(c, 30, 20).log_scale, .00005F);
-    EXPECT_FLOAT_EQ(resolve_training(c, 3, 1).log_scale, .0001F);
-    for (auto spec : {"preset", "scale=.001", "log_scale=0"}) {
+    EXPECT_EQ(resolve_training(c, 3, 0).log_radius, 0);
+    EXPECT_EQ(resolve_training(c, 3, 4).log_radius, 0);
+    EXPECT_FLOAT_EQ(resolve_training(c, 3, 2).log_radius, .00005F);
+    EXPECT_FLOAT_EQ(resolve_training(c, 30, 20).log_radius, .00005F);
+    EXPECT_FLOAT_EQ(resolve_training(c, 3, 1).log_radius, .0001F);
+    EXPECT_EQ(resolve_training(c, 3, 1).log_scale, 0);
+    for (auto spec : {"preset", "scale=.001", "log_scale=0", "log_radius=0"}) {
         c.losses = spec;
-        EXPECT_EQ(resolve_training(c, 3, 1).log_scale, 0);
+        const auto o = resolve_training(c, 3, 1);
+        EXPECT_EQ(o.log_scale, 0);
+        EXPECT_EQ(o.log_radius, 0);
     }
     c.losses = "log_scale=.0002";
     EXPECT_FLOAT_EQ(resolve_training(c, 3, 4).log_scale, .0002F);
+    EXPECT_EQ(resolve_training(c, 3, 1).log_radius, 0);
+    c.losses = "log_radius=.0002";
+    EXPECT_FLOAT_EQ(resolve_training(c, 3, 1).log_radius, .0002F);
     c.losses.clear();
     c.density_policy = "topk";
     EXPECT_EQ(resolve_training(c, 3, 1).log_scale, 0);
+    EXPECT_EQ(resolve_training(c, 3, 1).log_radius, 0);
 }
 
 TEST(ColmapTraining, MrnfDefaultsAndPrecisionOverrides) {
@@ -597,6 +604,7 @@ TEST_F(TrainingTest, MrnfShuffleCoversEveryViewAndRebuildsAfterResume) {
     zsplat::Trainer(cloud, options).save_checkpoint(path_.string());
     const auto old = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
     EXPECT_FALSE(old.options().use_mrnf_updates());
+    EXPECT_FALSE(old.options().use_compact_split());
     auto vanilla = zsplat::training_preset(Preset::Vanilla);
     vanilla.seed = options.seed;
     EXPECT_EQ(epoch(old, 0), epoch(zsplat::Trainer(cloud, vanilla), 0));
@@ -639,26 +647,43 @@ TEST_F(TrainingTest, OptionalLossConfigurationAndCheckpoint) {
         auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
         for (auto f : zsplat::loss_fields)
             EXPECT_EQ(o.*f.value, restored.options().*f.value);
+        EXPECT_EQ(restored.options().legacy_mrnf_split, o.legacy_mrnf_split);
+        EXPECT_TRUE(restored.options().use_mrnf_updates());
         std::ifstream file(path_, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(file), {});
     };
     EXPECT_EQ(o.log_scale, 0);
+    EXPECT_EQ(o.log_radius, 0);
     const auto legacy = roundtrip();
     const auto v13 = legacy.find("ZSTRAI13");
     ASSERT_NE(v13, std::string::npos);
     // V13 has exactly eleven weights followed by an empty exposure table.
-    EXPECT_EQ(legacy.substr(v13 + 8 + 11 * sizeof(float) + sizeof(uint64_t), 8),
-              "ZSTRAI19");
-    config.losses += ",log_scale=.09";
+    const auto inner = v13 + 8 + 11 * sizeof(float) + sizeof(uint64_t);
+    ASSERT_EQ(legacy.substr(inner, 8), "ZSTRAI22");
+    // V19 preserves its original split rule with the same payload.
+    auto v19 = legacy;
+    v19.replace(inner, 8, "ZSTRAI19");
+    o.legacy_mrnf_split = true;
+    EXPECT_EQ(roundtrip(), v19);
+    const auto base = config.losses;
+    config.losses = base + ",log_scale=.09";
     o = resolve_training(config, 2);
     EXPECT_FLOAT_EQ(o.log_scale, .09F);
     const auto extended = roundtrip();
     EXPECT_EQ(extended.substr(0, 8), "ZSTRAI20");
     EXPECT_EQ(extended.substr(8 + sizeof(float)), legacy);
+    config.losses = base + ",log_radius=.07";
+    o = resolve_training(config, 2);
+    EXPECT_FLOAT_EQ(o.log_radius, .07F);
+    const auto radius = roundtrip();
+    EXPECT_EQ(radius.substr(0, 8), "ZSTRAI21");
+    EXPECT_EQ(radius.substr(8 + sizeof(float)), legacy);
     for (auto bad : {"unknown=1",
                      "sh=1,sh=2",
                      "gradient=-1",
                      "log_scale=-1",
+                     "log_radius=-1",
+                     "log_scale=.01,log_radius=.02",
                      "scale_decay=1.1",
                      "exposure=nan",
                      "fine=1x",
@@ -818,6 +843,27 @@ TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
     o.scene_extent *= 10.F;
     logs += std::log(10.F);
     EXPECT_NEAR(eval(6).losses.log_scale, original, 1e-6F);
+
+    o.log_scale = 0;
+    const float floor = std::log(o.scene_extent) + std::log(1e-5F);
+    // Axis lengths in units of the floor after clamping are (1,1,2),
+    // (e,e,2e) and (1,1,1). Clamped axes still contribute to the RMS.
+    logs.fill_(floor - 1.F);
+    logs[0][1].fill_(floor);
+    logs[0][2].fill_(floor + std::log(2.F));
+    logs[1].fill_(floor + 1.F);
+    logs[1][2].fill_(floor + 1.F + std::log(2.F));
+    check(&W::log_radius, logs, g.log_scales, 3);
+    o.log_radius = .09F;
+    EXPECT_NEAR(eval(6).losses.log_radius, .03F * (1.F + std::log(2.F)), 1e-6F);
+    const float expected[] = {0, 0, .02F, .005F, .005F, .02F, 0, 0, 0};
+    for (int i = 0; i < 9; ++i)
+        EXPECT_NEAR(g.log_scales.data_ptr<float>()[i], expected[i], 1e-7F) << i;
+
+    // Directly exponentiating the squared lengths would overflow here.
+    logs.fill_(60.F);
+    EXPECT_NEAR(eval(6).losses.log_radius, .09F * (60.F - floor), 1e-6F);
+    EXPECT_FLOAT_EQ(g.log_scales.data_ptr<float>()[0], .01F);
 }
 
 #ifdef BUILD_CUDA_MODULE
@@ -833,31 +879,58 @@ TEST_F(TrainingTest, LogScaleIncludesCulledRowsAndRespectsFrozenRate) {
     auto o = training_preset(Preset::Mrnf, 1, 30000, 100);
     o.sh_interval = 0;
     o.compact_sh = o.sparse_sh = true;
-    o.log_scale = .09F;
-    zsplat::Trainer fused(initial, o), staged(initial, o);
-    // A held snapshot forces the reference through detached Adam.
-    const auto snapshot = staged.cloud();
-    const auto step = fused.step(camera, target);
-    const auto reference = staged.step(camera, target);
-    EXPECT_FLOAT_EQ(step.losses.log_scale, .01F * (-13.F - 7.F * cutoff));
-    EXPECT_FLOAT_EQ(step.losses.log_scale, reference.losses.log_scale);
-    EXPECT_FLOAT_EQ(step.loss, step.photometric + step.losses.log_scale);
-    const auto scales = fused.cloud().log_scales();
-    EXPECT_EQ((scales - staged.cloud().log_scales()).abs().max().item<float>(),
-              0);
-    EXPECT_EQ(scales[0][0].item<float>(), cutoff - 1.F);
-    EXPECT_EQ(scales[0][1].item<float>(), cutoff);
-    EXPECT_NEAR(scales[0][2].item<float>(), -2.F - o.log_scales_lr, 1e-6F);
+    auto check = [&](zsplat::LossField::Member field, float expected) {
+        o.*field = .09F;
+        zsplat::Trainer fused(initial, o), staged(initial, o);
+        // A held snapshot forces the reference through detached Adam.
+        const auto snapshot = staged.cloud();
+        const auto step = fused.step(camera, target);
+        const auto reference = staged.step(camera, target);
+        EXPECT_FLOAT_EQ(step.losses.*field, expected);
+        EXPECT_FLOAT_EQ(step.losses.*field, reference.losses.*field);
+        EXPECT_FLOAT_EQ(step.loss, step.photometric + step.losses.*field);
+        const auto scales = fused.cloud().log_scales();
+        EXPECT_EQ(
+            (scales - staged.cloud().log_scales()).abs().max().item<float>(),
+            0);
+        EXPECT_EQ(scales[0][0].item<float>(), cutoff - 1.F);
+        EXPECT_EQ(scales[0][1].item<float>(), cutoff);
+        EXPECT_NEAR(scales[0][2].item<float>(), -2.F - o.log_scales_lr, 1e-6F);
 
-    o.log_scales_lr = 0;
-    zsplat::Trainer frozen(initial, o);
-    EXPECT_FLOAT_EQ(frozen.step(camera, target).losses.log_scale,
-                    step.losses.log_scale);
-    EXPECT_EQ((frozen.cloud().log_scales() - snapshot.log_scales())
-                  .abs()
-                  .max()
-                  .item<float>(),
-              0);
+        auto fixed = o;
+        fixed.log_scales_lr = 0;
+        zsplat::Trainer frozen(initial, fixed);
+        EXPECT_FLOAT_EQ(frozen.step(camera, target).losses.*field,
+                        step.losses.*field);
+        EXPECT_EQ((frozen.cloud().log_scales() - snapshot.log_scales())
+                      .abs()
+                      .max()
+                      .item<float>(),
+                  0);
+        o.*field = 0;
+    };
+    check(&zsplat::LossWeights::log_scale, .01F * (-13.F - 7.F * cutoff));
+    const float axis2 = std::exp(2.F * (-2.F - cutoff));
+    const float radius =
+        .015F *
+        (std::log((axis2 + 2.F) / 3.F) +
+         std::log(axis2 * (std::exp(2.F) + 2.F) / 3.F) + std::log(axis2));
+    check(&zsplat::LossWeights::log_radius, radius);
+
+    // First-step Adam hides gradient magnitudes unless they approach epsilon.
+    // For the culled row's 1:1:2 axes the gradients are (1,1,4) * epsilon.
+    o.log_radius = 18e-15F;
+    initial.log_scales()[0].fill_(-2.F);
+    initial.log_scales()[0][2].fill_(-2.F + std::log(2.F));
+    zsplat::Trainer fused(initial, o), staged(initial, o);
+    const auto snapshot = staged.cloud();
+    for (auto* trainer : {&fused, &staged}) {
+        trainer->step(camera, target);
+        const auto delta =
+            snapshot.log_scales()[0] - trainer->cloud().log_scales()[0];
+        EXPECT_NEAR(delta[0].item<float>(), .5F * o.log_scales_lr, 1e-6F);
+        EXPECT_NEAR(delta[2].item<float>(), .8F * o.log_scales_lr, 1e-6F);
+    }
 }
 
 TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {

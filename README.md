@@ -184,8 +184,9 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 `--preset mrnf` 启用结构误差评分、持续位置扰动和接近满额时的贡献淘汰与交换。
 新任务使用两近邻距离初始化尺度，默认的 `init_scale=0.1` 对应两段距离之和的
 四分之一，再按场景范围限幅。将该参数加倍会让初始尺度也加倍。训练每轮打乱
-视角并逐一遍历，允许被截到黑色的球谐通道向亮处恢复。V19 断点按种子和步数
-重建视角顺序。V10 断点继续使用有放回的视角抽样、原有的颜色梯度和 Adam 参数。
+视角并逐一遍历，允许被截到黑色的球谐通道向亮处恢复。V22 和 V19 断点按种子和步数
+重建视角顺序。V22 在增长初期分裂时同时缩小三轴和不透明度。V19 和 V10 续训保留
+原有分裂规则。V10 还保留有放回的视角抽样、原有的颜色梯度和 Adam 参数。
 单独传 `--density-policy mrnf` 保留旧版评分和满额交换。日志中 `retired` 已计入 `pruned`。
 直接使用 C++ MRNF 预设时请将 `training_views` 设为实际训练视角数，COLMAP 入口自动计算。
 详见 [2B 实现和验证](docs/DENSIFICATION_ROADMAP.md#2b--mrnf)。
@@ -237,13 +238,15 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 
 新任务可用 `--losses` 传逗号分隔的 `名称=权重`。
 新建 COLMAP 训练时，MRNF 预设搭配 MRNF 增密策略会根据初始点云和训练相机
-自动选择 `log_scale`（0 到 0.0001）。`--losses log_scale=0` 关闭，
-`--losses log_scale=.00005` 固定权重。直接使用 C++ `training_preset` 时默认关闭。
-显式设置 `scale` 或加载实验组合时也关闭自动选择，仍可单独指定 `log_scale`。
+自动选择 `log_radius`（0 到 0.0001），按三轴方差占比分配收缩梯度，减轻短轴过度收缩。
+`--losses log_radius=0` 关闭，`--losses log_radius=.00005` 固定权重。
+直接使用 C++ `training_preset` 时默认关闭。显式设置 `scale`、`log_scale`（包括 0）
+或加载实验组合也会关闭自动选择。`log_scale` 保留逐轴等权收缩，两种对数权重不能同时为正。
+见[高斯形状和边缘细节实测](docs/mrnf-shape/README.md)。
 其他附加项默认关闭。
 首项写 `preset` 可先加载下表中的实验组合，再覆盖单项。权重须有限且非负，0 关闭。
 续训省略此选项。V13 保存原有权重及按图像 ID 索引的曝光和 Adam 状态。
-`log_scale` 非零时才写 V20 前缀。旧断点续训保持该项关闭。
+`log_scale` 非零写 V20 前缀，`log_radius` 非零写 V21 前缀。续训沿用断点中的权重。
 
 ```sh
 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/loss-test 200 \

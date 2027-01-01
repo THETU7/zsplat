@@ -5,6 +5,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "kernel/Adam.h"
 #include "raster/RasterInternal.h"
@@ -689,9 +690,14 @@ TEST_F(TrainingTest, MrnfInPlaceRefineMatchesDetachedAdamState) {
         std::ifstream file(path_, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(file), {});
     };
-    for (int degree : {0, 3}) {
+    // Include a nonzero prior alongside the image gradients. A one-ULP
+    // difference in either update path can survive in the Adam moments.
+    for (auto [degree, radius] :
+         {std::pair{0, 0.F}, std::pair{3, 0.F}, std::pair{3, .0001F}}) {
         SCOPED_TRACE(degree);
+        SCOPED_TRACE(radius);
         auto o = training_preset(Preset::Mrnf, 1, 30, 12);
+        o.log_radius = radius;
         o.grow_fraction = .5F;
         o.densify_from = o.densify_interval = 1;
         o.grow_until = 8;

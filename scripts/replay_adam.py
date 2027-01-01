@@ -7,9 +7,11 @@ Run the binaries in the given order, then in reverse (A B B A for two).
 import argparse
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import statistics
+import struct
 import subprocess
 from collections import defaultdict
 from contextlib import closing
@@ -89,10 +91,17 @@ def main():
     if min(args.steps, args.profile_steps) < 0 or not (args.steps or args.profile_steps):
         parser.error("provide a positive step count for timing or profiling")
     with args.checkpoint.open("rb") as stream:
-        header = stream.read(9)
-        if header.startswith(b"ZSTRAI20"):
-            stream.seek(12)  # Skip the tag and the log-scale weight.
+        prefix = stream.read(12)
+        if prefix.startswith((b"ZSTRAI20", b"ZSTRAI21")):
+            if len(prefix) != 12:
+                parser.error("truncated loss weight in training checkpoint")
+            if prefix.startswith(b"ZSTRAI21"):
+                weight, = struct.unpack("=f", prefix[8:])
+                if not math.isfinite(weight) or weight <= 0:
+                    parser.error("invalid log_radius weight in training checkpoint")
             header = stream.read(9)
+        else:
+            header = prefix[:9]
     if header not in (b"ZSTRAI15\x01", b"ZSTRAI16\x01"):
         parser.error("expected a sparse SH checkpoint with BF16 or packed moments")
     args.output.mkdir(parents=True)

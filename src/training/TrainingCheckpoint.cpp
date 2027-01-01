@@ -37,7 +37,11 @@ constexpr std::array<char, 8> kMagicV18{'Z', 'S', 'T', 'R', 'A', 'I', '1', '8'};
 // Same payload as V10. The tag selects the sampling, SH gradient and Adam
 // rules.
 constexpr std::array<char, 8> kMagicV19{'Z', 'S', 'T', 'R', 'A', 'I', '1', '9'};
+// V20 and V21 are mutually exclusive outer tags followed by one float.
 constexpr std::array<char, 8> kMagicV20{'Z', 'S', 'T', 'R', 'A', 'I', '2', '0'};
+constexpr std::array<char, 8> kMagicV21{'Z', 'S', 'T', 'R', 'A', 'I', '2', '1'};
+// Same payload as V19, with smaller, less opaque children before the cap.
+constexpr std::array<char, 8> kMagicV22{'Z', 'S', 'T', 'R', 'A', 'I', '2', '2'};
 
 // The V13 exposure count immediately follows these eleven floats. Keep
 // their wire order independent of new entries in loss_fields.
@@ -191,7 +195,10 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
-    if (options_.log_scale != 0.F) {
+    if (options_.log_radius != 0.F) {
+        write_value(stream, kMagicV21);
+        write_value(stream, options_.log_radius);
+    } else if (options_.log_scale != 0.F) {
         write_value(stream, kMagicV20);
         write_value(stream, options_.log_scale);
     }
@@ -248,11 +255,12 @@ void Trainer::save_checkpoint(const std::string& path) const {
         }
     }
     write_value(stream,
-                options_.scheduled_igs()      ? kMagicV12
-                : options_.multi_mcmc()       ? kMagicV11
-                : options_.use_mrnf_updates() ? kMagicV19
-                : options_.adaptive_mrnf()    ? kMagicV10
-                                              : magic);
+                options_.scheduled_igs()       ? kMagicV12
+                : options_.multi_mcmc()        ? kMagicV11
+                : options_.use_compact_split() ? kMagicV22
+                : options_.use_mrnf_updates()  ? kMagicV19
+                : options_.adaptive_mrnf()     ? kMagicV10
+                                               : magic);
     write_value(stream, state_.iteration);
     write_value(stream, static_cast<int32_t>(max_sh_degree_));
     write_value(stream, static_cast<int32_t>(state_.active_sh_degree));
@@ -318,7 +326,12 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
     TrainingOptions options;
-    if (magic == kMagicV20) {
+    if (magic == kMagicV21) {
+        read_value(stream, options.log_radius);
+        ZT_CHECK(std::isfinite(options.log_radius) && options.log_radius > 0.F,
+                 "invalid log_radius weight in training checkpoint");
+        read_value(stream, magic);
+    } else if (magic == kMagicV20) {
         read_value(stream, options.log_scale);
         read_value(stream, magic);
     }
@@ -475,7 +488,9 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         read_value(stream, magic);
     }
     options.legacy_mrnf_updates = magic == kMagicV10;
-    const bool adaptive = options.legacy_mrnf_updates || magic == kMagicV19;
+    options.legacy_mrnf_split =
+        options.legacy_mrnf_updates || magic == kMagicV19;
+    const bool adaptive = options.legacy_mrnf_split || magic == kMagicV22;
     const bool multi = magic == kMagicV11;
     const bool igs = magic == kMagicV12;
     if (adaptive || multi || igs) magic = kMagicV9;

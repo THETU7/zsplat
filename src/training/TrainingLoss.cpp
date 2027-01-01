@@ -58,6 +58,9 @@ void validate_losses(const LossWeights& w, uint64_t steps) {
             throw std::invalid_argument(std::string("invalid loss weight: ") +
                                         field.name);
     }
+    if (w.log_radius && w.log_scale)
+        throw std::invalid_argument(
+            "log_radius and log_scale cannot both be positive");
     if (w.scale_decay > 1 || (w.scale_decay && !steps))
         throw std::invalid_argument(
             "scale_decay requires a finite plan and a fraction in [0,1]");
@@ -171,12 +174,13 @@ void regularize(const GaussianCloud& raw,
     if (!raw.size()) return;
     const auto rows = static_cast<float>(raw.size());
     const auto& logs = raw.log_scales();
-    if (o.log_scale)
-        losses.log_scale =
-            kernel::log_scale_loss(logs,
-                                   kernel::log_scale_prior(o, raw.size()),
-                                   g.log_scales,
-                                   masked_radii);
+    if (o.log_scale || o.log_radius) {
+        auto& loss = o.log_radius ? losses.log_radius : losses.log_scale;
+        loss = kernel::log_scale_loss(logs,
+                                      kernel::log_scale_prior(o, raw.size()),
+                                      g.log_scales,
+                                      masked_radii);
+    }
     if (step.scale_weight) {
         auto s = logs.exp() * (step.scale_weight / o.scene_extent);
         losses.scale_regularization = s.mean().item<float>();

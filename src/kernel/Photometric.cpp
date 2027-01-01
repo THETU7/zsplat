@@ -321,11 +321,13 @@ zt::Tensor photometric_tensor(const zt::Tensor& prediction,
 }
 
 LogScalePrior log_scale_prior(const TrainingOptions& o, int64_t rows) {
-    if (!rows || !o.log_scale) return {};
+    if (!rows || (!o.log_scale && !o.log_radius)) return {};
     // Stop shrinking very thin axes. A relative floor keeps the penalty
     // invariant to a uniform change of the reconstruction's world units.
-    return {o.log_scale / (3.F * static_cast<float>(rows)),
-            std::log(o.scene_extent) + std::log(1e-5F)};
+    const float n = static_cast<float>(rows);
+    return {o.log_radius ? o.log_radius / n : o.log_scale / (3.F * n),
+            std::log(o.scene_extent) + std::log(1e-5F),
+            o.log_radius > 0.F};
 }
 
 float log_scale_loss(const zt::Tensor& logs,
@@ -337,6 +339,18 @@ float log_scale_loss(const zt::Tensor& logs,
         return cuda::log_scale_loss(logs, prior, gradient, radii);
 #endif
     ZT_CHECK(!radii && gradient.defined(), "expected dense scale gradients");
+    if (prior.radius) {
+        auto q = logs.maximum(prior.floor);
+        auto peak = q.slice(1, 0, 1)
+                        .maximum(q.slice(1, 1, 2))
+                        .maximum(q.slice(1, 2, 3));
+        auto variance = ((q - peak) * 2.F).exp();
+        auto total = variance.sum({1}, true);
+        gradient += (logs > prior.floor).to(zt::kFloat) * prior.coefficient *
+                    (variance / total);
+        auto loss = (peak - prior.floor) + .5F * (total / 3.F).log();
+        return loss.sum().item<float>() * prior.coefficient;
+    }
     gradient += (logs > prior.floor).to(zt::kFloat) * prior.coefficient;
     return (logs - prior.floor).maximum(0.F).sum().item<float>() *
            prior.coefficient;

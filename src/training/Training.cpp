@@ -525,7 +525,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         const float epsilon =
             options_.use_mrnf_updates() && i != kShRest ? 1e-15F : 1e-8F;
         // The scale prior also supplies gradients for culled Gaussians.
-        const bool all_scales = i == kLogScales && options_.log_scale > 0.F;
+        const bool all_scales =
+            i == kLogScales && (options_.log_scale || options_.log_radius);
         kernel::adam(next.parameters[i],
                      next.first[i],
                      next.second[i],
