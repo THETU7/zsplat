@@ -79,7 +79,7 @@ private:
     DeviceObject<VkDescriptorPool, vkDestroyDescriptorPool> pool_;
     DeviceObject<VkPipelineLayout, vkDestroyPipelineLayout> layout_;
     DeviceObject<VkPipeline, vkDestroyPipeline> project_, sort_, merge_,
-        composite_, depth_, screen_, lines_, overlay_;
+        composite_, depth_, normal_, screen_, lines_, overlay_;
     DeviceObject<VkPipeline, vkDestroyPipeline> radix_count_, radix_scan_,
         radix_scatter_;
     VkDescriptorSet set_ = VK_NULL_HANDLE;

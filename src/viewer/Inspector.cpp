@@ -266,6 +266,7 @@ struct PreviewMode {
 constexpr PreviewMode modes[] = {
     {RenderMode::Rgb, "rgb", "RGB   (1)", Qt::Key_1},
     {RenderMode::Depth, "depth", "Depth   (2)", Qt::Key_2},
+    {RenderMode::Normal, "normal", "Normal   (3)", Qt::Key_3},
     {RenderMode::Alpha, "alpha", "Alpha   (4)", Qt::Key_4}};
 }  // namespace
 

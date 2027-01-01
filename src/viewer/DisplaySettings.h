@@ -2,7 +2,7 @@
 
 namespace zsplat::viewer {
 
-enum class RenderMode { Rgb, Depth, Alpha };
+enum class RenderMode { Rgb, Depth, Alpha, Normal };
 
 // Preview only. Zero far distance means no far clipping.
 struct DisplaySettings {

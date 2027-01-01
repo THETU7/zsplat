@@ -3,7 +3,7 @@ find_package(Qt6 6.2 REQUIRED COMPONENTS Widgets Network)
 find_program(ZSPLAT_GLSLC glslc REQUIRED)
 
 set(shader_headers)
-foreach(shader project.comp sort.comp merge.comp composite.comp depth.comp screen.vert screen.frag overlay.frag
+foreach(shader project.comp sort.comp merge.comp composite.comp depth.comp normal.comp screen.vert screen.frag overlay.frag
                lines.vert lines.frag radix/count.comp radix/scan.comp radix/scatter.comp)
     string(REPLACE "." "_" name "${shader}")
     string(REPLACE "/" "_" name "${name}")

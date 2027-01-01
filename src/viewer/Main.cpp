@@ -1084,7 +1084,7 @@ void ViewerWindow::register_tools(McpServer& server) {
         });
     add("viewport.set_rendering",
         "Update preview settings without changing training.",
-        {{"mode", "string", "Preview mode: rgb, depth or alpha", false},
+        {{"mode", "string", "Preview mode: rgb, depth, normal or alpha", false},
          {"depth_auto",
           "boolean",
           "Automatically map the visible depth range",

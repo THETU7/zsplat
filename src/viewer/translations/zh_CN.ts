@@ -948,6 +948,10 @@ IGS+ 目标 %1，恢复 %2，边缘回退 %3，均匀回退 %4</translation>
         <translation>深度   (2)</translation>
     </message>
     <message>
+        <source>Normal   (3)</source>
+        <translation>法线   (3)</translation>
+    </message>
+    <message>
         <source>Alpha   (4)</source>
         <translation>不透明度   (4)</translation>
     </message>

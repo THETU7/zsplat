@@ -43,7 +43,10 @@ layout(set = 0, binding = 4, std430) buffer Counter {
     uint inverted_min_z;
     uint max_z;
 };
-#ifdef ZSPLAT_READ_IMAGE
+#ifdef ZSPLAT_NORMAL_IMAGE
+// Disjoint scalar locations: only RGB is written, only depth is read.
+layout(set = 0, binding = 5, std430) buffer Image { float channels[]; };
+#elif defined(ZSPLAT_READ_IMAGE)
 layout(set = 0, binding = 5, std430) readonly buffer Image { vec4 pixels[]; };
 #elif defined(ZSPLAT_MAP_IMAGE)
 layout(set = 0, binding = 5, std430) buffer Image { vec4 pixels[]; };

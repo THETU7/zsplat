@@ -13,6 +13,7 @@ namespace {
 #include "lines_frag.h"
 #include "lines_vert.h"
 #include "merge_comp.h"
+#include "normal_comp.h"
 #include "overlay_frag.h"
 #include "project_comp.h"
 #include "radix_count_comp.h"
@@ -286,6 +287,7 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
     }
     composite_ = compute_pipeline(device, layout_.get(), composite_comp);
     depth_ = compute_pipeline(device, layout_.get(), depth_comp);
+    normal_ = compute_pipeline(device, layout_.get(), normal_comp);
 }
 
 Buffer GaussianRaster::upload(const void* source,
@@ -636,13 +638,15 @@ void GaussianRaster::record_composite(VkCommandBuffer cmd) const {
                    VK_ACCESS_SHADER_READ_BIT);
     compute(cmd, composite_.get(), {instances_, 0, source, 0});
     vkCmdDispatch(cmd, grid_.width, grid_.height, 1);
-    if (mode_ == RenderMode::Depth) {
+    if (mode_ == RenderMode::Depth || mode_ == RenderMode::Normal) {
         memory_barrier(cmd,
                        kCompute,
                        VK_ACCESS_SHADER_WRITE_BIT,
                        kCompute,
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        compute(cmd, depth_.get(), {});
+        const auto pipeline =
+            mode_ == RenderMode::Depth ? depth_.get() : normal_.get();
+        compute(cmd, pipeline, {});
         vkCmdDispatch(cmd, grid_.width, grid_.height, 1);
     }
 }

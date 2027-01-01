@@ -156,7 +156,49 @@ void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
             "Picked a translucent surface below threshold");
 }
 
+void check_normals(GaussianRaster& raster, const RenderOptions& options) {
+    const PinholeCamera camera(kCamera, {});
+    DisplaySettings display;
+    display.mode = RenderMode::Normal;
+    // Project one opaque Gaussian per pixel. With the default footprint
+    // variance the center point crosses the median-opacity threshold.
+    auto render_patch = [&](bool occluded) {
+        std::vector<Point> points;
+        for (int y = -5; y <= 5; ++y)
+            for (int x = -5; x <= 5; ++x) {
+                const float u = static_cast<float>(x) / kCamera.fx;
+                const float v = static_cast<float>(y) / kCamera.fy;
+                const float z =
+                    occluded ? (x <= 0 ? 2.F : 4.F) : 2.F / (1.F - 0.5F * u);
+                points.push_back({{u * z, v * z, z},
+                                  {0.001F, 0.001F, 0.001F},
+                                  {1, 0, 0, 0},
+                                  {0, 0, 0},
+                                  9});
+            }
+        raster.set_cloud(make_cloud(points));
+        raster.prepare(camera, options, display);
+        return raster.read_rgb();
+    };
+
+    // Z = 2 + X/2, facing the viewer. Verify the principal point and
+    // an off-center pixel to catch incorrect perspective reconstruction.
+    const auto tilted = render_patch(false);
+    const std::array<float, 3> expected{0.7236068F, 0.5F, 0.9472136F};
+    compare_pixel(tilted, kCamera, 31, 17, expected);
+    compare_pixel(tilted, kCamera, 34, 19, expected);
+    compare_pixel(tilted, kCamera, 94, 62, options.background);
+
+    // The two sides of a depth discontinuity must remain front-facing.
+    const auto step = render_patch(true);
+    compare_pixel(step, kCamera, 31, 17, {0.5F, 0.5F, 1});
+    compare_pixel(step, kCamera, 32, 17, {0.5F, 0.5F, 1});
+    if (raster.read_depth(31, 17) != 2 || raster.read_depth(32, 17) != 4)
+        throw std::runtime_error("Normal display changed the pick depths");
+}
+
 void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
+    check_normals(raster, options);
     check_display_modes(raster, options);
     const PinholeCamera camera(kCamera, {});
     raster.set_cloud(make_cloud({}));

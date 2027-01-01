@@ -546,6 +546,10 @@ def main():
     assert client.call("viewer.get_state")["rendering"] == modified
     check_language(client)
     client.capture()
+    normal = client.call(render, mode="normal")
+    assert normal == {**modified, "mode": "normal"}
+    assert client.call("viewer.get_state")["rendering"] == normal
+    assert client.capture()[0]["camera_id"] == camera_id
     client.call(render, mode="rgb", **{key: initial[key] for key in manual})
     assert client.call("viewer.get_state")["rendering"] == initial
     client.call(render, model_visible=False, background="#152437")
@@ -553,6 +557,8 @@ def main():
     assert client.call(render, mode="alpha")["mode"] == "alpha"
     assert client.capture()[1] != blank
     client.call(render, mode="depth")
+    assert client.capture()[1] == blank
+    client.call(render, mode="normal")
     assert client.capture()[1] == blank
     client.call(render, mode="rgb", grid=True)
     assert client.call("viewer.get_state")["guides_visible"]
