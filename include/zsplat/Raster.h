@@ -38,11 +38,20 @@ struct RenderOptions {
 struct RenderRequest {
     bool rgb = false;
     bool alpha = false;
+    bool accumulated_depth = false;
+    bool expected_depth = false;
+    bool median_depth = false;
 };
 
 struct RenderOutputs {
     zt::Tensor rgb;    // [3,H,W] color including the background.
     zt::Tensor alpha;  // [1,H,W] accumulated opacity (1 - final_T).
+    // Depth maps are [1,H,W] in camera-space Z units. Only accepted
+    // contributions count, with w = transmittance before blending * alpha.
+    // Missing depths (including a median never reached) are zero.
+    zt::Tensor accumulated_depth;  // Sum of w * Z.
+    zt::Tensor expected_depth;     // Sum of w * Z divided by sum of w.
+    zt::Tensor median_depth;       // First Z at cumulative opacity >= 0.5.
 };
 
 // Forward only. Requested maps own fresh contiguous float32 storage on the

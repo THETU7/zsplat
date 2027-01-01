@@ -673,6 +673,9 @@ TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
                 zsplat::render_outputs(cloud, camera, options, request);
             EXPECT_FALSE(opacity.rgb.defined());
             EXPECT_FALSE(color.alpha.defined());
+            EXPECT_FALSE(both.accumulated_depth.defined());
+            EXPECT_FALSE(both.expected_depth.defined());
+            EXPECT_FALSE(both.median_depth.defined());
             for (const auto& map :
                  {both.rgb, both.alpha, color.rgb, opacity.alpha}) {
                 EXPECT_EQ(map.scalar_type(), zt::kFloat);
@@ -702,18 +705,23 @@ TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
     ZT_CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
-TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlpha) {
+TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlphaAndDepth) {
     const zsplat::PinholeCamera camera({17, 5, 16, 16, 0.5F, 0.5F}, {});
     zsplat::RenderOptions options;
     options.background = {0.125F, 0.25F, 0.75F};
     zsplat::RenderRequest request;
     request.alpha = request.rgb = true;
+    request.accumulated_depth = request.expected_depth = request.median_depth =
+        true;
     CloudSpec spec{};
     for (int n : {0, 1}) {
         if (n) append_splat(spec, {0, 0, -1}, 0.125F, {1, 0, 0});
         const auto maps =
             zsplat::render_outputs(make_cloud(spec), camera, options, request);
         EXPECT_EQ(maps.alpha.abs().max().item<float>(), 0);
+        EXPECT_EQ(maps.accumulated_depth.abs().max().item<float>(), 0);
+        EXPECT_EQ(maps.expected_depth.abs().max().item<float>(), 0);
+        EXPECT_EQ(maps.median_depth.abs().max().item<float>(), 0);
         for (int channel = 0; channel < 3; ++channel) {
             EXPECT_EQ((maps.rgb[channel] - options.background[channel])
                           .abs()
@@ -721,6 +729,105 @@ TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlpha) {
                           .item<float>(),
                       0);
         }
+    }
+}
+
+TEST(RenderOutputs, TrainingDepthMatchesScalarCompositing) {
+    zsplat::CameraPose pose;
+    pose.translation[2] = 1;
+    const zsplat::PinholeCamera camera({17, 19, 16, 16, 16.5F, 18.5F}, pose);
+    struct Layer {
+        float z;
+        float logit;
+    };
+    auto check = [&](std::vector<Layer> layers) {
+        CloudSpec spec;
+        std::vector<float> logits;
+        for (auto layer : layers) {
+            append_splat(spec, {0, 0, layer.z - 1}, 0.125F, {1, 0, 0});
+            logits.push_back(layer.logit);
+        }
+        const auto cloud = make_cloud(spec, logits);
+        std::stable_sort(layers.begin(), layers.end(), [](Layer a, Layer b) {
+            return a.z < b.z;
+        });
+        zsplat::RenderRequest request;
+        request.rgb = request.alpha = true;
+        request.accumulated_depth = request.expected_depth =
+            request.median_depth = true;
+        for (bool two_stage : {false, true}) {
+            SCOPED_TRACE(two_stage);
+            zsplat::RenderOptions options;
+            options.two_stage_tile_sort = two_stage;
+            const auto maps =
+                zsplat::render_outputs(cloud, camera, options, request);
+            for (const auto& map : {maps.accumulated_depth,
+                                    maps.expected_depth,
+                                    maps.median_depth}) {
+                EXPECT_EQ(map.scalar_type(), zt::kFloat);
+                EXPECT_EQ(map.device(), cloud.means().device());
+                EXPECT_TRUE(map.is_contiguous());
+                ASSERT_EQ(map.sizes(), maps.alpha.sizes());
+                EXPECT_EQ(elem_f(map, 0), 0);
+            }
+            // Sample across the tile boundary at the bottom right corner.
+            for (int dx : {0, 1}) {
+                SCOPED_TRACE(dx);
+                double t = 1, depth = 0, median = 0;
+                for (auto layer : layers) {
+                    const double sigma = 16 * 0.125 / layer.z;
+                    const double variance = sigma * sigma + 0.3;
+                    const double weight = std::exp(-0.5 * dx * dx / variance);
+                    const double alpha = std::min(
+                        0.99,
+                        weight /
+                            (1 + std::exp(-static_cast<double>(layer.logit))));
+                    if (alpha < 1.0 / 255) continue;
+                    const double next = t * (1 - alpha);
+                    // Training excludes the splat that triggers termination.
+                    if (next < 1e-4) break;
+                    depth += t * alpha * layer.z;
+                    if (t > 0.5 && next <= 0.5) median = layer.z;
+                    t = next;
+                }
+                const int pixel = 17 * 19 - 1 - dx;
+                expect_near(elem_f(maps.alpha, pixel), 1 - t);
+                expect_near(elem_f(maps.rgb, pixel), 1 - t);
+                expect_near(elem_f(maps.accumulated_depth, pixel), depth);
+                expect_near(elem_f(maps.expected_depth, pixel),
+                            t < 1 ? depth / (1 - t) : 0);
+                EXPECT_EQ(elem_f(maps.median_depth, pixel), median);
+            }
+        }
+    };
+    check({{4, 0}, {2, -1}, {2, -1}, {1, -10}});  // Tied depths and cutoff.
+    check({{2, 0}, {4, 0}});                      // Exactly half at first hit.
+    check({{2, -2}, {3, -2}});                    // No median.
+    check({{1, 0}, {2, 12}, {100, 12}});          // Capped then terminated.
+}
+
+TEST(RenderOutputs, CanRequestEachDepthIndependently) {
+    const zsplat::PinholeCamera camera({1, 1, 16, 16, 0.5F, 0.5F}, {});
+    CloudSpec spec;
+    append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
+    append_splat(spec, {0, 0, 5}, 0.125F, {0, 1, 0});
+    const auto cloud = make_cloud(spec);
+    for (int mask = 1; mask < 8; ++mask) {
+        SCOPED_TRACE(mask);
+        zsplat::RenderRequest request;
+        request.accumulated_depth = (mask & 1) != 0;
+        request.expected_depth = (mask & 2) != 0;
+        request.median_depth = (mask & 4) != 0;
+        const auto maps = zsplat::render_outputs(cloud, camera, {}, request);
+        EXPECT_FALSE(maps.rgb.defined());
+        EXPECT_FALSE(maps.alpha.defined());
+        auto check = [](const zt::Tensor& map, bool enabled, double value) {
+            ASSERT_EQ(map.defined(), enabled);
+            if (enabled) expect_near(elem_f(map, 0), value);
+        };
+        check(maps.accumulated_depth, request.accumulated_depth, 2.25);
+        check(maps.expected_depth, request.expected_depth, 3);
+        check(maps.median_depth, request.median_depth, 2);
     }
 }
 

@@ -20,8 +20,16 @@ int main() {
     const zsplat::PinholeCamera camera({65, 49, 50, 50, 32.5F, 24.5F}, {});
     zsplat::RenderRequest request;
     request.rgb = request.alpha = true;
+    request.accumulated_depth = request.expected_depth = true;
+    request.median_depth = true;
     const auto maps = zsplat::render_outputs(cloud, camera, {}, request);
     // The zero opacity logit gives alpha 0.5 at the projected center.
     std::cout << "Center red " << maps.rgb[0][24][32].item<float>()
-              << ", alpha " << maps.alpha[0][24][32].item<float>() << '\n';
+              << ", alpha " << maps.alpha[0][24][32].item<float>()
+              << ", accumulated depth "
+              << maps.accumulated_depth[0][24][32].item<float>()
+              << ", expected depth "
+              << maps.expected_depth[0][24][32].item<float>()
+              << ", median depth " << maps.median_depth[0][24][32].item<float>()
+              << '\n';
 }

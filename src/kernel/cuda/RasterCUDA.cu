@@ -803,6 +803,14 @@ struct MapOutput {
     float* alpha;
 };
 
+struct DepthOutput {
+    const float* depths;
+    float* alpha;
+    float* accumulated;
+    float* expected;
+    float* median;
+};
+
 template<bool Record, class Output = ReplayOutput, bool RGB = true>
 __global__ void composite(int width,
                           int height,
@@ -816,6 +824,8 @@ __global__ void composite(int width,
                           float* image,
                           Output output,
                           unsigned* coverage) {
+    constexpr bool depth = std::is_same_v<Output, DepthOutput>;
+    __shared__ float batch_z[depth ? kBlockSize : 1];
     __shared__ Splat batch[kBlockSize];
     __shared__ unsigned regions[kBlockSize];
     const int tile = Record ? coverage[blockIdx.x] : blockIdx.x;
@@ -833,6 +843,9 @@ __global__ void composite(int width,
     const int2 range = ranges[tile];
     float transmittance = 1.0F;
     float3 color = make_float3(0.0F, 0.0F, 0.0F);
+    float weighted_z = 0.0F;
+    float weight_sum = 0.0F;
+    float median = 0.0F;
     int last = 0;
 
     for (int start = range.x; start < range.y;) {
@@ -843,6 +856,7 @@ __global__ void composite(int width,
         const int length = min(kBlockSize, range.y - start);
         if (lane < length) {
             const int id = points[start + lane];
+            if constexpr (depth) batch_z[lane] = output.depths[id];
             if constexpr (RGB) {
                 batch[lane] = load_splat(id, centers, conic_opacity, rgb);
             } else {
@@ -893,8 +907,15 @@ __global__ void composite(int width,
                     done = true;
                     break;
                 }
+                const float weight = alpha * transmittance;
+                if constexpr (depth) {
+                    weighted_z += batch_z[i] * weight;
+                    weight_sum += weight;
+                    if (transmittance > 0.5F && remaining <= 0.5F) {
+                        median = batch_z[i];
+                    }
+                }
                 if constexpr (RGB) {
-                    const float weight = alpha * transmittance;
                     color.x += splat.color.x * weight;
                     color.y += splat.color.y * weight;
                     color.z += splat.color.z * weight;
@@ -920,8 +941,16 @@ __global__ void composite(int width,
     if (inside) {
         const int64_t plane = static_cast<int64_t>(width) * height;
         const int64_t pixel = static_cast<int64_t>(y) * width + x;
-        if constexpr (std::is_same_v<Output, MapOutput>) {
-            output.alpha[pixel] = 1.0F - transmittance;
+        if constexpr (!std::is_same_v<Output, ReplayOutput>) {
+            if (output.alpha) output.alpha[pixel] = 1.0F - transmittance;
+            if constexpr (depth) {
+                if (output.accumulated) output.accumulated[pixel] = weighted_z;
+                if (output.expected) {
+                    output.expected[pixel] =
+                        weight_sum > 0.0F ? weighted_z / weight_sum : 0.0F;
+                }
+                if (output.median) output.median[pixel] = median;
+            }
         } else if (output.final_T) {
             output.final_T[pixel] = transmittance;
             output.n_contrib[pixel] = last;
@@ -2180,7 +2209,7 @@ void dispatch_composite(RenderContext& context,
         static_cast<unsigned>(context.tile_grid_x * context.tile_grid_y);
     if (coverage.defined()) schedule_tiles(context, coverage, tiles);
     auto kernel = composite<false, Output>;
-    if constexpr (std::is_same_v<Output, MapOutput>) {
+    if constexpr (!std::is_same_v<Output, ReplayOutput>) {
         if (!image.defined()) kernel = composite<false, Output, false>;
     } else if (coverage.defined()) {
         kernel = composite<true, Output>;
@@ -2215,6 +2244,18 @@ void launch_composite(RenderContext& context,
 
 void launch_outputs(RenderContext& context, RenderOutputs& outputs) {
     zt::Tensor coverage;
+    if (context.depths.defined()) {
+        const auto data = [](zt::Tensor& map) {
+            return map.defined() ? map.data_ptr<float>() : nullptr;
+        };
+        const DepthOutput maps{context.depths.data_ptr<float>(),
+                               data(outputs.alpha),
+                               data(outputs.accumulated_depth),
+                               data(outputs.expected_depth),
+                               data(outputs.median_depth)};
+        dispatch_composite(context, outputs.rgb, coverage, maps);
+        return;
+    }
     dispatch_composite(context,
                        outputs.rgb,
                        coverage,

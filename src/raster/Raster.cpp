@@ -145,11 +145,13 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
                              const PinholeCamera& camera,
                              const RenderOptions& options,
                              const RenderRequest& request) {
-    ZT_CHECK(request.rgb || request.alpha,
+    const bool depth = request.accumulated_depth || request.expected_depth ||
+                       request.median_depth;
+    ZT_CHECK(request.rgb || request.alpha || depth,
              "Request at least one raster output");
     RenderOutputs outputs;
     RenderContext context;
-    if (!request.alpha) {
+    if (!request.alpha && !depth) {
         RasterForward::run(cloud,
                            camera,
                            options,
@@ -164,13 +166,22 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
     context.tiles_touched = {};
     context.radii = {};
     context.mip_state = {};
-    context.depths = {};
+    if (!depth) context.depths = {};
 
     const auto h = context.camera.height;
     const auto w = context.camera.width;
     const auto storage = cloud.means().options();
     if (request.rgb) outputs.rgb = zt::empty({3, h, w}, storage);
-    outputs.alpha = zt::empty({1, h, w}, storage);
+    if (request.alpha) outputs.alpha = zt::empty({1, h, w}, storage);
+    if (request.accumulated_depth) {
+        outputs.accumulated_depth = zt::empty({1, h, w}, storage);
+    }
+    if (request.expected_depth) {
+        outputs.expected_depth = zt::empty({1, h, w}, storage);
+    }
+    if (request.median_depth) {
+        outputs.median_depth = zt::empty({1, h, w}, storage);
+    }
     kernel::launch_outputs(context, outputs);
     return outputs;
 }

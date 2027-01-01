@@ -2,7 +2,7 @@
 
 目标是让调用者从同一组高斯和针孔相机按需获取 RGB、Alpha、深度和表面法线。
 第一版只做前向。保留现有 `render`、`raster_backward` 和训练默认行为。
-7.1 已实现 RGB 和 Alpha，见[最小示例](../examples/render_outputs.cpp)。下文其余通道和配置按计划逐步接入。
+7.1 和 7.2 已实现 RGB、Alpha 和三种深度，见[最小示例](../examples/render_outputs.cpp)。下文其余通道和配置按计划逐步接入。
 
 ## 参考路径与选择
 
