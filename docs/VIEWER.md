@@ -124,6 +124,7 @@ Qt Linguist 的 `lrelease` 则生成并嵌入 QM，否则嵌入同一份 TS。�
   和世界坐标 `position`（三个数的数组）。训练期间可能已经呈现新模型，若需要与
   截图严格对应，请比较拾取和截图的 `frame_id`。所有显示模式均取累计不透明度首次达到
   0.5 的深度，忽略辅助线。没有可用帧或像素未达到该阈值时，`hit` 为假。
+  在前后物体交界处或半透明区域，不同模式的合成顺序和阈值可能使拾取结果略有差异。
 - `camera.set_pivot` 可以直接传 `position`，此时省略 `x`、`y`。默认平滑居中，
   `animate=false` 可立即完成。命令返回查看器状态和是否接受目标的 `applied`，
   屏幕坐标未命中时为假。读取 `viewer.get_state` 的 `camera.pivot` 获取当前中心，
@@ -164,16 +165,22 @@ Qt Linguist 的 `lrelease` 则生成并嵌入 QM，否则嵌入同一份 TS。�
 - 工具栏、渲染侧栏和 `viewport.set_rendering` 共用 `mode`。在视口按
   `1` 切换到彩色（`rgb`，默认），`2` 切换到深度（`depth`），`3` 切换到法线
   （`normal`），`4` 切换到累计不透明度（`alpha`，黑色为透明，白色为不透明）。
-  模式只影响预览和截图。
-- 法线模式将像素邻域的中值深度反投影到相机空间，拟合局部表面并将法线朝向相机。
-  以右、上、朝向相机为正轴，将法线分量从 [-1, 1] 映射到 RGB 的 [0, 1]。
-  正对相机的平面呈蓝紫色。邻域排除与中心深度相差超过 5% 的样本，缺少有效
-  表面时显示背景色。法线由可见深度估算，可能受高斯稀疏或深度离散影响。
-- 深度采用相机坐标的 Z 值。`depth_statistic` 可选 `expected`（默认，按合成贡献
-  加权平均）或 `median`（累计不透明度首次达到 0.5 时的深度）。无有效深度时
-  显示背景色。`depth_colormap` 可选 `turbo`（默认）或 `gray`（近黑远白）。
-  `depth_auto` 默认开启，每帧按有效像素的最小和最大深度映射。关闭后使用
-  `depth_min` 和 `depth_max`（默认 0 和 100，须满足 0 ≤ 最小值 < 最大值 ≤ 10⁷）。
+  显示模式不改变训练。深度和法线模式按相机到高斯中心的距离平方排序，单个高斯
+  的透明合成权重采用 0.5/255 的不透明度截断值和 0.999 的不透明度上限。
+  RGB 和 Alpha 仍按相机空间 Z 排序，截断值为 1/255，上限为 0.99。
+- 法线模式固定使用按合成贡献加权平均的深度，将上下左右四个邻点反投影到相机空间，
+  通过两条切向量的叉积求法线并使其朝向相机。以右、上、朝向相机为正轴，将法线分量
+  从 [-1, 1] 映射到 RGB 的 [0, 1]。正对相机的平面呈蓝紫色。中心或任一邻点
+  无效、累计不透明度低于 0.02，或邻点与中心深度相差超过 5% 时，显示背景色。
+- 深度采用相机坐标的 Z 值。`depth_statistic` 可选 `median`（默认，累计不透明度
+  首次达到 0.5 时的深度）或 `expected`（按合成贡献加权平均）。此选项不改变
+  法线重建和拾取所用的深度。`depth_colormap` 可选 `palette`（默认，LichtFeld
+  色带，近暖远冷）、`gray`（近白远黑）或 `turbo`。显示采用线性和对数混合映射，
+  透明区域按覆盖率与背景混合。
+- 每次加载 PLY 或训练场景时，按各坐标轴两端各去掉 1% 后的包围盒估算场景半径，
+  将 `depth_min` 设为 1，`depth_max` 设为半径并限制在 [1.0001, 10000] 内。
+  无有效半径时使用 0.1 和 100。可手动设置范围（0 ≤ 最小值 < 最大值 ≤ 10⁷），
+  或开启 `depth_auto`（默认关闭），逐帧按有效像素的最小和最大深度调整映射。
   范围外的值映射到色带端点，裁剪面保持不变。切换模式保留深度设置。
 - `camera.set_fov` 的 `degrees` 设置垂直视场角（1 到 179 度），退出数据集相机。
   `viewer.get_state` 返回 `inspector`、`rendering`、`model_count`、
@@ -193,12 +200,32 @@ Qt Linguist 的 `lrelease` 则生成并嵌入 QM，否则嵌入同一份 TS。�
 `null`，自由相机的 COLMAP 相机 ID 为 `null`。
 
 客户端配置和验收脚本见 [README](../README.md#从-mcp-客户端操作查看器)。
+
 HTTP 传输和工具发现遵循 [MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 和 [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)。
 
 参考 LichtFeld-Studio 的 [内嵌 MCP 服务与客户端连接](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/docs/docs/development/mcp/connecting-clients.md)、
 [GUI 操作注册](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/app/mcp_ui_registry_tools.cpp)
 和 [查看器线程调度](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/app/include/app/mcp_app_utils.hpp)。
+
+### 与 LichtFeld-Studio 对照深度和法线
+
+对照版本为 `405ef3e4b` 的 [VkSplat 视口合成](https://github.com/MrNeRF/LichtFeld-Studio/blob/405ef3e4b5b7084004271dc56c6e0b93c3b7fdd2/src/visualizer/rendering/resources/viewport/vksplat_compose.comp)。
+以下步骤适用于透视相机、Studio 配置、3DGS 透明合成和不透明背景。
+
+1. 加载同一份 PLY，确保两边模型的世界变换一致。关闭辅助线、界面叠层、Mip 和
+   LOD。使用黑色背景。选定 COLMAP 相机后，在 zsplat 中用 `camera.set_fov`
+   设置共同的垂直视场角，使像素为正方形、主点居中。
+2. 从 `viewer.get_state.camera` 读取世界到相机的旋转矩阵 R（由
+   `rotation_wxyz` 转换）和平移 t。LichtFeld 的 `set_camera` 使用眼点
+   −Rᵀt、前向 Rᵀ(0,0,1) 和上向 Rᵀ(0,−1,0)，目标点取眼点加前向的正倍数。
+3. 使用相同的输出宽高和深度范围，关闭逐帧自动范围。LichtFeld 导出时会根据
+   **输出高度与实时渲染高度的比例** 调整高斯投影。调节 `render_scale`，直到
+   `capture_viewport().image.shape[0]` 等于输出高度，再调用
+   `export_viewport_image`。zsplat 用 `render_scale=1` 和 `viewport.capture`。
+4. 分别核对法线、中值深度色带和近白远黑灰度图。直接比较原尺寸 PNG 的 RGB
+   通道，统计每通道平均绝对误差及三个通道均相同的像素占比。深度阈值附近的
+   浮点差异可能使个别像素在前景和背景间切换。
 
 ## 实现与验收
 

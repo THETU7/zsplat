@@ -126,16 +126,25 @@ def check_pivot(client):
     # A symmetric pair gives a known off-axis target and an empty center.
     fields = ("x y z f_dc_0 f_dc_1 f_dc_2 opacity scale_0 scale_1 scale_2 "
               "rot_0 rot_1 rot_2 rot_3").split()
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "pair.ply"
+    def load_row(path, positions):
         with path.open("wb") as out:
-            out.write(b"ply\nformat binary_little_endian 1.0\nelement vertex 2\n")
+            out.write(b"ply\nformat binary_little_endian 1.0\n")
+            out.write(f"element vertex {len(positions)}\n".encode())
             for name in fields:
                 out.write(f"property float {name}\n".encode())
             out.write(b"end_header\n")
-            for x in (-1, 1):
+            for x in positions:
                 out.write(struct.pack("<14f", x, 0, 0, 0, 0, 0, 9, -2, -2, -2, 1, 0, 0, 0))
         client.call("scene.open_ply", path=str(path))
+        return client.call("viewer.get_state")["rendering"]
+
+    with tempfile.TemporaryDirectory() as directory:
+        # Two outliers must not stretch the initial depth palette. The model
+        # framing and the clipping planes still cover the entire cloud.
+        row = load_row(Path(directory) / "row.ply", [-500, *range(-50, 51), 500])
+        assert row["depth_min"] == 1 and row["depth_max"] == 50
+        pair = load_row(Path(directory) / "pair.ply", (-1, 1))
+        assert pair["depth_min"] == 1 and math.isclose(pair["depth_max"], 1.0001, abs_tol=1e-6)
 
     pick, center = "viewport.pick", "camera.set_pivot"
     for invalid in ({}, {"x": 0}, {"position": [1, 2]}, {"position": [1, "2", 3]},
@@ -159,7 +168,7 @@ def check_pivot(client):
         assert hit["hit"] and hit["frame_id"] >= frame["frame_id"]
         assert math.isclose(hit["depth"], distance)
         assert math.dist(hit["position"], [1, 0, 0]) <= distance / (k["fx"] * scale)
-        # Switching visualization must not change the camera or pick surface.
+        # Each isolated splat should be picked at its center depth in every mode.
         images = set()
         for mode in ("depth", "normal", "alpha", "rgb"):
             client.call("viewport.set_rendering", mode=mode)
@@ -577,11 +586,14 @@ def main():
     assert client.call("viewer.get_state")["rendering"] == initial
     assert initial["mode"] == "rgb"
     depth = client.call(render, mode="depth")
-    assert depth["depth_auto"] and depth["depth_statistic"] == "expected"
-    assert depth["depth_colormap"] == "turbo"
+    assert not depth["depth_auto"] and depth["depth_statistic"] == "median"
+    assert depth["depth_colormap"] == "palette"
+    assert client.capture()[0]["camera_id"] == camera_id
+    legacy = client.call(render, depth_auto=True, depth_colormap="turbo")
+    assert legacy["depth_auto"] and legacy["depth_colormap"] == "turbo"
     assert client.capture()[0]["camera_id"] == camera_id
     manual = dict(depth_auto=False, depth_min=1, depth_max=12,
-                  depth_statistic="median", depth_colormap="gray")
+                  depth_statistic="expected", depth_colormap="gray")
     modified = client.call(render, **manual)
     assert modified == {**depth, **manual}
     assert client.call("viewer.get_state")["rendering"] == modified

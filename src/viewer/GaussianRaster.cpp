@@ -27,6 +27,7 @@ constexpr uint32_t kTileSize = 16, kSortBlock = 256, kLinearBlock = 128;
 constexpr uint32_t kRadixDigits = 256, kRadixPartition = 2048;
 constexpr uint32_t kRadixMinInstances = 16384;
 constexpr VkDeviceSize kSplatBytes = 48, kEntryBytes = 16, kPixelBytes = 16;
+constexpr VkDeviceSize kCounterBytes = 3 * sizeof(uint32_t);
 constexpr VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 
 struct CameraData {
@@ -268,13 +269,9 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
 
     camera_ = Buffer(
         context_, sizeof(CameraData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
-    counter_ = storage(
-        3 * sizeof(uint32_t),
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     counter_readback_ = Buffer(
         context_, sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     descriptor(0, camera_);
-    descriptor(4, counter_);
     project_ = compute_pipeline(device, layout_.get(), project_comp);
     sort_ = compute_pipeline(device, layout_.get(), sort_comp);
     merge_ = compute_pipeline(device, layout_.get(), merge_comp);
@@ -513,9 +510,22 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
     mode_ = display.mode;
     data.mode = static_cast<uint32_t>(mode_);
     data.depth_range = {display.depth_min, display.depth_max};
-    data.depth_flags = (display.depth_auto ? 1U : 0U) |
-                       (display.depth_median ? 2U : 0U) |
-                       (display.depth_turbo ? 4U : 0U);
+    data.depth_flags =
+        (display.depth_auto ? 1U : 0U) | (display.depth_median ? 2U : 0U) |
+        (display.depth_colormap == DepthColormap::Turbo ? 4U : 0U) |
+        (display.depth_colormap == DepthColormap::Gray ? 8U : 0U);
+    // Keep the median pick depth in image_.w. For normal reconstruction
+    // allocate a separate, immutable expected-depth plane after the counters.
+    const auto normal_bytes =
+        mode_ == RenderMode::Normal
+            ? VkDeviceSize{next.width} * next.height * sizeof(float)
+            : 0;
+    if (counter_.size() < kCounterBytes + normal_bytes) {
+        counter_ = storage(kCounterBytes + normal_bytes,
+                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        descriptor(4, counter_);
+    }
     camera_.write(&data, sizeof(data));
     if (!shared_cloud_ && !model_.get()) {
         model_ = storage(sizeof(float));
@@ -535,7 +545,7 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
     if (!display.model || count_ == 0) return;
     for (;;) {
         VkCommandBuffer cmd = context_.begin();
-        vkCmdFillBuffer(cmd, counter_.get(), 0, VK_WHOLE_SIZE, 0);
+        vkCmdFillBuffer(cmd, counter_.get(), 0, kCounterBytes, 0);
         memory_barrier(cmd,
                        VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_TRANSFER_WRITE_BIT,

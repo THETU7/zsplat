@@ -793,7 +793,7 @@ private:
                 {"depth_auto", d.depth_auto},
                 {"depth_min", d.depth_min},
                 {"depth_max", d.depth_max},
-                {"depth_colormap", d.depth_turbo ? "turbo" : "gray"},
+                {"depth_colormap", Inspector::colormap_id(d.depth_colormap)},
                 {"depth_statistic", d.depth_median ? "median" : "expected"},
                 {"model_visible", d.model},
                 {"axes", d.axes},
@@ -812,12 +812,9 @@ private:
         auto options = viewport_->render_options();
         if (args.contains("mode"))
             d.mode = Inspector::parse_mode(args.value("mode").toString());
-        if (args.contains("depth_colormap")) {
-            const auto map = args.value("depth_colormap").toString();
-            if (map != "gray" && map != "turbo")
-                throw std::invalid_argument("Unknown depth color map");
-            d.depth_turbo = map == "turbo";
-        }
+        if (args.contains("depth_colormap"))
+            d.depth_colormap = Inspector::parse_colormap(
+                args.value("depth_colormap").toString());
         if (args.contains("depth_statistic")) {
             const auto statistic = args.value("depth_statistic").toString();
             if (statistic != "expected" && statistic != "median")
@@ -1087,7 +1084,7 @@ void ViewerWindow::register_tools(McpServer& server) {
         {{"mode", "string", "Preview mode: rgb, depth, normal or alpha", false},
          {"depth_auto",
           "boolean",
-          "Automatically map the visible depth range",
+          "Map the visible depth range every frame (default false)",
           false},
          {"depth_min",
           "number",
@@ -1097,10 +1094,13 @@ void ViewerWindow::register_tools(McpServer& server) {
           "number",
           "Manual depth maximum above depth_min, up to 10000000",
           false},
-         {"depth_colormap", "string", "Depth color map: gray or turbo", false},
+         {"depth_colormap",
+          "string",
+          "Depth color map: palette (default), gray or turbo",
+          false},
          {"depth_statistic",
           "string",
-          "Depth statistic: expected or median",
+          "Depth statistic: median (default) or expected",
           false},
          {"model_visible", "boolean", "Show Gaussians", false},
          {"axes", "boolean", "Show XYZ axes", false},

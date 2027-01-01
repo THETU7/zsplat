@@ -268,7 +268,30 @@ constexpr PreviewMode modes[] = {
     {RenderMode::Depth, "depth", "Depth   (2)", Qt::Key_2},
     {RenderMode::Normal, "normal", "Normal   (3)", Qt::Key_3},
     {RenderMode::Alpha, "alpha", "Alpha   (4)", Qt::Key_4}};
+struct ColormapChoice {
+    DepthColormap map;
+    const char* id;
+    const char* label;
+};
+constexpr ColormapChoice colormaps[] = {
+    {DepthColormap::Palette, "palette", "LichtFeld palette"},
+    {DepthColormap::Gray, "gray", "Grayscale"},
+    {DepthColormap::Turbo, "turbo", "Turbo"}};
 }  // namespace
+
+QString Inspector::colormap_id(DepthColormap map) {
+    for (auto item : colormaps) {
+        if (map == item.map) return item.id;
+    }
+    throw std::invalid_argument("Unknown depth color map");
+}
+
+DepthColormap Inspector::parse_colormap(const QString& id) {
+    for (auto item : colormaps) {
+        if (id == item.id) return item.map;
+    }
+    throw std::invalid_argument("Unknown depth color map");
+}
 
 QString Inspector::mode_id(RenderMode mode) {
     for (auto item : modes)
@@ -362,8 +385,7 @@ QWidget* Inspector::rendering() {
         change({{"depth_statistic", statistic->currentData().toString()}});
     });
     auto* colormap = new QComboBox;
-    ui_item(colormap, "Grayscale", "gray");
-    ui_item(colormap, "Turbo", "turbo");
+    for (auto item : colormaps) ui_item(colormap, item.label, item.id);
     depth->addRow(ui_label("Color map"), colormap);
     connect(colormap, &QComboBox::activated, this, [this, colormap] {
         change({{"depth_colormap", colormap->currentData().toString()}});
@@ -396,7 +418,8 @@ QWidget* Inspector::rendering() {
             const auto& d = viewport_.display();
             depth_panel->setVisible(d.mode == RenderMode::Depth);
             statistic->setCurrentIndex(d.depth_median ? 1 : 0);
-            colormap->setCurrentIndex(d.depth_turbo ? 1 : 0);
+            colormap->setCurrentIndex(
+                colormap->findData(colormap_id(d.depth_colormap)));
             auto_range->setChecked(d.depth_auto);
             low->setEnabled(!d.depth_auto);
             high->setEnabled(!d.depth_auto);

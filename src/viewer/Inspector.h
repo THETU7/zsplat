@@ -37,6 +37,8 @@ public:
     bool mode_key(int key);
     static QString mode_id(RenderMode mode);
     static RenderMode parse_mode(const QString& id);
+    static QString colormap_id(DepthColormap map);
+    static DepthColormap parse_colormap(const QString& id);
     void refresh();
     void set_busy(bool busy);
     static QString camera_label(int64_t id, const QString& name);

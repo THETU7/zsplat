@@ -114,17 +114,22 @@ void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
 
     display.mode = RenderMode::Depth;
     display.depth_auto = false;
-    display.depth_turbo = false;
+    display.depth_colormap = DepthColormap::Gray;
     display.depth_min = 1;
     display.depth_max = 3;
+    display.depth_median = false;
     // Weights 1/2, 1/4, 1/8 at depths 2, 2, 3: E[z] = 15/7.
-    constexpr float t = 4.F / 7;
+    // A 3:1 range exercises the mixed logarithmic and linear mapping.
+    constexpr float t = 0.39194871F;
     const auto expected = render_mode();
     compare_pixel(expected, kCamera, 31, 17, {t, t, t});
     compare_pixel(expected, kCamera, 94, 62, options.background);
     display.depth_median = true;
-    compare_pixel(render_mode(), kCamera, 31, 17, {0.5F, 0.5F, 0.5F});
-    display.depth_turbo = true;
+    constexpr float gray = 0.49821009F;
+    compare_pixel(render_mode(), kCamera, 31, 17, {gray, gray, gray});
+    display.depth_min = 1.5F;
+    display.depth_max = 2.5F;
+    display.depth_colormap = DepthColormap::Turbo;
     compare_pixel(
         render_mode(), kCamera, 31, 17, {164.F / 255, 252.F / 255, 60.F / 255});
 
@@ -137,10 +142,15 @@ void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
     near.mean = {0, 0, 2};
     raster.set_cloud(make_cloud({near, far}));
     display.depth_auto = true;
-    display.depth_turbo = false;
+    display.depth_colormap = DepthColormap::Gray;
     const auto automatic = render_mode();
-    compare_pixel(automatic, kCamera, 31, 17, {0, 0, 0});
-    compare_pixel(automatic, kCamera, 76, 17, {1, 1, 1});
+    compare_pixel(automatic, kCamera, 31, 17, {1, 1, 1});
+    compare_pixel(automatic, kCamera, 76, 17, {0, 0, 0});
+    display.depth_colormap = DepthColormap::Palette;
+    auto palette = render_mode();
+    compare_pixel(palette, kCamera, 31, 17, {0.985F, 0.43F, 0.125F});
+    compare_pixel(palette, kCamera, 76, 17, {0.05F, 0.04F, 0.15F});
+    display.depth_colormap = DepthColormap::Gray;
     compare_pixel(automatic, kCamera, 94, 62, options.background);
     if (raster.read_depth(76, 17) != 3)
         throw std::runtime_error("Incorrect far surface depth");
@@ -154,15 +164,63 @@ void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
     if (raster.read_depth(31, 17) != 0)
         throw std::runtime_error(
             "Picked a translucent surface below threshold");
+
+    // Exactly halfway through the coverage ramp. A 100:1 range maps
+    // depth 2 to logarithmic midpoint, so the foreground gray is 0.5.
+    display.depth_auto = false;
+    display.depth_median = false;
+    display.depth_min = 0.2F;
+    display.depth_max = 20;
+    near.opacity_logit = std::log(0.37F / 0.63F);
+    raster.set_cloud(make_cloud({near}));
+    raster.prepare(camera, options, display);
+    auto mixed = options.background;
+    for (auto& channel : mixed) channel = 0.5F * (channel + 0.5F);
+    compare_pixel(raster.read_rgb(), kCamera, 31, 17, mixed);
+
+    // Include the terminating contribution in both expected-depth sums,
+    // even though color and coverage terminate before applying it.
+    near.opacity_logit = far.opacity_logit = 12;
+    far.mean[0] = 0;
+    display.depth_min = 1.9F;
+    display.depth_max = 2.1F;
+    raster.set_cloud(make_cloud({near, far}));
+    constexpr float saturated = 0.49250774F;
+    compare_pixel(
+        render_mode(), kCamera, 31, 17, {saturated, saturated, saturated});
+
+    // The off-axis point has smaller Z but larger radial distance.
+    near.mean[0] = 0.8F;
+    near.scale[0] = 1.4F;
+    far.mean[2] = 2.1F;
+    display.depth_median = true;
+    raster.set_cloud(make_cloud({near, far}));
+    raster.prepare(camera, options, display);
+    compare_pixel(raster.read_rgb(), kCamera, 31, 17, {0, 0, 0});
+    if (raster.read_depth(31, 17) != 2.1F)
+        throw std::runtime_error("Incorrect radial depth ordering");
+
+    // Large projected variances must be bounded before the raw determinant
+    // overflows. A thin second axis must retain its blur after the cap.
+    for (float y_scale : {1e20F, 1e-4F}) {
+        near.mean[0] = 0;
+        near.scale = {1e20F, y_scale, 1};
+        raster.set_cloud(make_cloud({near}));
+        raster.prepare(camera, options, display);
+        compare_pixel(raster.read_rgb(), kCamera, 31, 17, {0.5F, 0.5F, 0.5F});
+        if (raster.read_depth(31, 17) != 2)
+            throw std::runtime_error("Invalid depth after covariance cap");
+    }
 }
 
 void check_normals(GaussianRaster& raster, const RenderOptions& options) {
     const PinholeCamera camera(kCamera, {});
     DisplaySettings display;
     display.mode = RenderMode::Normal;
-    // Project one opaque Gaussian per pixel. With the default footprint
-    // variance the center point crosses the median-opacity threshold.
-    auto render_patch = [&](bool occluded) {
+    // Keep support below a pixel to isolate the central-difference stencil.
+    auto patch = options;
+    patch.mip_variance = 1e-6F;
+    auto render_patch = [&](bool occluded, float logit) {
         std::vector<Point> points;
         for (int y = -5; y <= 5; ++y)
             for (int x = -5; x <= 5; ++x) {
@@ -174,25 +232,33 @@ void check_normals(GaussianRaster& raster, const RenderOptions& options) {
                                   {0.001F, 0.001F, 0.001F},
                                   {1, 0, 0, 0},
                                   {0, 0, 0},
-                                  9});
+                                  logit});
             }
         raster.set_cloud(make_cloud(points));
-        raster.prepare(camera, options, display);
+        raster.prepare(camera, patch, display);
         return raster.read_rgb();
     };
 
     // Z = 2 + X/2, facing the viewer. Verify the principal point and
     // an off-center pixel to catch incorrect perspective reconstruction.
-    const auto tilted = render_patch(false);
+    // Opacity below 0.5 has valid expected depth but no median hit.
+    const auto tilted = render_patch(false, -1);
     const std::array<float, 3> expected{0.7236068F, 0.5F, 0.9472136F};
     compare_pixel(tilted, kCamera, 31, 17, expected);
     compare_pixel(tilted, kCamera, 34, 19, expected);
     compare_pixel(tilted, kCamera, 94, 62, options.background);
 
-    // The two sides of a depth discontinuity must remain front-facing.
-    const auto step = render_patch(true);
-    compare_pixel(step, kCamera, 31, 17, {0.5F, 0.5F, 1});
-    compare_pixel(step, kCamera, 32, 17, {0.5F, 0.5F, 1});
+    if (raster.read_depth(31, 17) != 0)
+        throw std::runtime_error("Expected depth leaked into picking");
+    compare_pixel(render_patch(false, -5), kCamera, 31, 17, options.background);
+
+    // Reject discontinuities and incomplete stencils on either side.
+    const auto step = render_patch(true, 9);
+    compare_pixel(step, kCamera, 30, 17, {0.5F, 0.5F, 1});
+    compare_pixel(step, kCamera, 31, 17, options.background);
+    compare_pixel(step, kCamera, 32, 17, options.background);
+    compare_pixel(step, kCamera, 33, 17, {0.5F, 0.5F, 1});
+    compare_pixel(step, kCamera, 36, 17, options.background);
     if (raster.read_depth(31, 17) != 2 || raster.read_depth(32, 17) != 4)
         throw std::runtime_error("Normal display changed the pick depths");
 }

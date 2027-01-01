@@ -968,6 +968,10 @@ IGS+ 目标 %1，恢复 %2，边缘回退 %3，均匀回退 %4</translation>
         <translation>深度计算</translation>
     </message>
     <message>
+        <source>LichtFeld palette</source>
+        <translation>LichtFeld 色带</translation>
+    </message>
+    <message>
         <source>Grayscale</source>
         <translation>灰度</translation>
     </message>

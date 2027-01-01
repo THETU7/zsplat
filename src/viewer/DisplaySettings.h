@@ -3,6 +3,7 @@
 namespace zsplat::viewer {
 
 enum class RenderMode { Rgb, Depth, Alpha, Normal };
+enum class DepthColormap { Palette, Gray, Turbo };
 
 // Preview only. Zero far distance means no far clipping.
 struct DisplaySettings {
@@ -15,10 +16,10 @@ struct DisplaySettings {
     float render_scale = 1;
     int sh_degree = -1;
     RenderMode mode = RenderMode::Rgb;
-    bool depth_auto = true;
-    float depth_min = 0, depth_max = 100;
-    bool depth_turbo = true;
-    bool depth_median = false;
+    bool depth_auto = false;
+    float depth_min = 0.1F, depth_max = 100;
+    DepthColormap depth_colormap = DepthColormap::Palette;
+    bool depth_median = true;
 };
 
 }  // namespace zsplat::viewer

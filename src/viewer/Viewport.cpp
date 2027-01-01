@@ -588,12 +588,48 @@ void Viewport::set_model(GaussianCloud cloud) {
     frame_model();
 }
 
+namespace {
+
+// Match the reference viewer's trimmed scene radius without changing how
+// frame_model() fits the full cloud. Never sort the shared tensor in place.
+float depth_radius(const float* points, int64_t count) {
+    if (count < 2) return 0;
+    const auto step = count > 524288 ? count / 262144 : 1;
+    std::vector<float> values;
+    values.reserve(static_cast<size_t>((count + step - 1) / step));
+    QVector3D span;
+    for (int axis = 0; axis < 3; ++axis) {
+        values.clear();
+        for (int64_t i = 0; i < count; i += step) {
+            const float value = points[3 * i + axis];
+            if (std::isfinite(value)) values.push_back(value);
+        }
+        if (values.size() < 2) return 0;
+        const auto trim = static_cast<std::ptrdiff_t>(values.size() / 100);
+        const auto low = values.begin() + trim;
+        const auto high = values.end() - trim - 1;
+        std::nth_element(values.begin(), low, values.end());
+        std::nth_element(low + 1, high, values.end());
+        span[axis] = *high - *low;
+    }
+    return 0.5F * span.length();
+}
+
+}  // namespace
+
 void Viewport::update_bounds(const zt::Tensor& positions) {
     const auto means = positions.contiguous();
+    display_.depth_min = DisplaySettings{}.depth_min;
+    display_.depth_max = DisplaySettings{}.depth_max;
     QVector3D lo, hi;
     bool found = false;
     if (means.size(0)) {
         const float* points = means.data_ptr<float>();
+        const float radius = depth_radius(points, means.size(0));
+        if (radius > 0 && std::isfinite(radius)) {
+            display_.depth_min = 1;
+            display_.depth_max = std::clamp(radius, 1.0001F, 10000.F);
+        }
         for (int64_t i = 0; i < means.size(0); ++i) {
             const QVector3D point(
                 points[3 * i], points[3 * i + 1], points[3 * i + 2]);

@@ -13,8 +13,8 @@ layout(set = 0, binding = 0, std140) uniform Camera {
 } camera;
 
 // Match RenderMode and CameraData in GaussianRaster.cpp.
-const uint rgb_mode = 0, depth_mode = 1, alpha_mode = 2;
-const uint auto_range = 1, median_depth = 2, turbo_map = 4;
+const uint rgb_mode = 0, depth_mode = 1, alpha_mode = 2, normal_mode = 3;
+const uint auto_range = 1, median_depth = 2, turbo_map = 4, gray_map = 8;
 
 vec3 camera_point(vec3 world) {
     vec4 point = vec4(world, 1);
@@ -23,7 +23,13 @@ vec3 camera_point(vec3 world) {
 }
 
 const uint tile_size = 16;
-const float min_alpha = 1.0 / 255.0;
+bool surface_view() {
+    return camera.mode == depth_mode || camera.mode == normal_mode;
+}
+
+float alpha_cutoff() {
+    return surface_view() ? 0.5 / 255.0 : 1.0 / 255.0;
+}
 
 struct Splat {
     vec2 center;
@@ -42,11 +48,9 @@ layout(set = 0, binding = 4, std430) buffer Counter {
     // accumulate both extrema with atomicMax after the same zero fill.
     uint inverted_min_z;
     uint max_z;
+    float surface_z[]; // Normal mode only. Zero signals invalid coverage.
 };
-#ifdef ZSPLAT_NORMAL_IMAGE
-// Disjoint scalar locations: only RGB is written, only depth is read.
-layout(set = 0, binding = 5, std430) buffer Image { float channels[]; };
-#elif defined(ZSPLAT_READ_IMAGE)
+#ifdef ZSPLAT_READ_IMAGE
 layout(set = 0, binding = 5, std430) readonly buffer Image { vec4 pixels[]; };
 #elif defined(ZSPLAT_MAP_IMAGE)
 layout(set = 0, binding = 5, std430) buffer Image { vec4 pixels[]; };

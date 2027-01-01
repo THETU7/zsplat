@@ -1,78 +1,40 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#define ZSPLAT_NORMAL_IMAGE
+#define ZSPLAT_MAP_IMAGE
 #include "bindings.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
-// A 16x16 tile plus a three-pixel halo for the 7x7 fit.
-const int stride = 22;
-shared float depths[stride * stride];
+// Central differences of the four back-projected camera-space neighbors.
+// The center and every neighbor must have a reliable, continuous surface.
+vec3 surface_color(uvec2 p, uint index) {
+    vec3 empty = camera.background.rgb;
+    if (any(equal(p, uvec2(0))) ||
+        any(greaterThanEqual(p + 1, camera.dimensions.xy))) return empty;
+    uint width = camera.dimensions.x;
+    float z = surface_z[index];
+    vec4 depths = vec4(surface_z[index - 1], surface_z[index + 1],
+                       surface_z[index - width], surface_z[index + width]);
+    if (z <= 1e-6 || any(lessThanEqual(depths, vec4(1e-6))) ||
+        any(greaterThan(abs(depths - z), vec4(0.05 * max(z, 1e-4))))) return empty;
 
-uint offset(ivec2 p) {
-    return 4u * (uint(p.y) * camera.dimensions.x + uint(p.x));
-}
-
-vec3 surface_color(ivec2 p) {
-    ivec2 local = ivec2(gl_LocalInvocationID.xy) + 3;
-    int center = local.y * stride + local.x;
-    float z = depths[center];
-    if (!(z > 0)) return camera.background.rgb;
-
-    // Fit both tangents over a small patch to reduce median-depth stair steps.
-    // Accumulate moments before unprojection. Using d-z for the depth
-    // variation avoids subtracting large world-space positions.
-    vec2 sum_delta = vec2(0);
-    vec3 moments = vec3(0);
-    float samples = 0;
-    vec3 depth_delta = vec3(0), depth_moments = vec3(0);
-    for (int y = -3; y <= 3; ++y) {
-        for (int x = -3; x <= 3; ++x) {
-            float d = depths[center + y * stride + x];
-            float valid = abs(d - z) <= 0.05 * z ? 1 : 0;
-            vec2 delta = vec2(x, y);
-            vec3 terms = delta.xxy * delta.xyy;
-            sum_delta += valid * delta;
-            moments += valid * terms;
-            samples += valid;
-            depth_delta += (valid * (d - z)) * vec3(delta, 1);
-            depth_moments += (valid * d) * terms;
-        }
-    }
-    if (samples < 3) return camera.background.rgb;
-    vec3 m = samples * moments - sum_delta.xxy * sum_delta.xyy;
-    if (m.x * m.z <= m.y * m.y) return camera.background.rgb;
-    // P(delta,d) = ray*d + vec3(delta*inv_f*d, 0). Covariance with
-    // each offset gives two vectors spanning the fitted tangent plane.
-    vec2 inv_f = 1.0 / camera.intrinsics.xy;
-    vec3 ray = vec3((vec2(p) + 0.5 - camera.intrinsics.zw) * inv_f, 1);
-    vec2 mean = sum_delta / samples;
-    vec2 slope = (depth_delta.xy - mean * depth_delta.z) / z;
-    vec2 weighted = depth_delta.xy / z + sum_delta;
-    vec3 second = depth_moments / z;
-    vec3 dx = ray * slope.x + vec3((second.xy - mean.x * weighted) * inv_f, 0);
-    vec3 dy = ray * slope.y + vec3((second.yz - mean.y * weighted) * inv_f, 0);
+    vec2 pixel = vec2(p) + 0.5 - camera.intrinsics.zw;
+    vec2 f = camera.intrinsics.xy;
+    vec3 dx = vec3((pixel + vec2(1, 0)) / f, 1) * depths.y -
+              vec3((pixel - vec2(1, 0)) / f, 1) * depths.x;
+    vec3 dy = vec3((pixel + vec2(0, 1)) / f, 1) * depths.w -
+              vec3((pixel - vec2(0, 1)) / f, 1) * depths.z;
     vec3 n = cross(dx, dy);
-    float len = length(n);
-    if (!(len > 0) || isinf(len)) return camera.background.rgb;
-    if (dot(n, ray) > 0) n = -n;
-    // Convert COLMAP right/down/forward to right/up/toward viewer.
-    return 0.5 + 0.5 * (n / len) * vec3(1, -1, -1);
+    float squared = dot(n, n);
+    if (!(squared >= 1e-24) || isinf(squared)) return empty;
+    if (dot(n, vec3(pixel / f, 1)) > 0) n = -n;
+    // COLMAP right/down/forward to right/up/toward viewer.
+    return 0.5 + vec3(0.5, -0.5, -0.5) * (n * inversesqrt(squared));
 }
 
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 origin = p - ivec2(gl_LocalInvocationID.xy) - 3;
-    for (int i = int(gl_LocalInvocationIndex); i < stride * stride; i += 256) {
-        ivec2 q = origin + ivec2(i % stride, i / stride);
-        bool valid = all(lessThan(uvec2(q), camera.dimensions.xy));
-        depths[i] = valid ? channels[offset(q) + 3] : 0;
-    }
-    barrier();
-    if (any(greaterThanEqual(p, ivec2(camera.dimensions.xy)))) return;
-    vec3 rgb = surface_color(p);
-    uint base = offset(p);
-    channels[base] = rgb.r;
-    channels[base + 1] = rgb.g;
-    channels[base + 2] = rgb.b;
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, camera.dimensions.xy))) return;
+    uint index = pixel.y * camera.dimensions.x + pixel.x;
+    pixels[index].rgb = surface_color(pixel, index);
 }

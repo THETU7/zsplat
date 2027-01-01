@@ -55,6 +55,8 @@ void main() {
     vec3 rgb = vec3(0);
     float transmittance = 1;
     float median = 0;
+    float min_alpha = alpha_cutoff();
+    float max_alpha = surface_view() ? 0.999 : 0.99;
     for (uint first = range.x; first < range.y; first += 256) {
         uint length = min(256, range.y - first);
         if (lane < length) {
@@ -71,26 +73,39 @@ void main() {
             if (!(power <= 0)) continue;
             float opacity = conic.w * exp(power);
             if (!(opacity >= min_alpha)) continue;
-            float alpha = min(0.99, opacity);
+            float alpha = min(max_alpha, opacity);
             float remaining = transmittance * (1-alpha);
+            if (transmittance > 0.5 && remaining <= 0.5)
+                median = batch[i].color.w;
             if (remaining < 0.0001) {
+                // Surface depth includes the saturating contributor; RGB and
+                // coverage retain the state just before early termination.
+                if (surface_view())
+                    rgb += batch[i].color.rgb * (alpha * transmittance);
                 active_pixel = false;
                 atomicAdd(active_pixels, 0xffffffffu);
                 break;
             }
             rgb += batch[i].color.rgb * (alpha * transmittance);
-            if (transmittance > 0.5 && remaining <= 0.5)
-                median = batch[i].color.w;
             transmittance = remaining;
         }
         barrier();
         if (active_pixels == 0) break;
     }
     float opacity = 1 - transmittance;
-    if (camera.mode == depth_mode) {
-        float z = (camera.depth_flags & median_depth) != 0 ? median :
-                  (opacity > 0 ? rgb.r / opacity : 0);
-        if (isinf(z) || isnan(z)) z = 0;
+    if (surface_view()) {
+        bool use_median = camera.mode == depth_mode &&
+                          (camera.depth_flags & median_depth) != 0;
+        float z = use_median ? median : (rgb.g > 1e-4 ? rgb.r / rgb.g : 0);
+        if (!(z > 0 && z < 1e9 && opacity >= 0.02)) z = 0;
+        if (camera.mode == normal_mode) {
+            if (inside) {
+                uint index = pixel.y * camera.dimensions.x + pixel.x;
+                surface_z[index] = z;
+                pixels[index] = vec4(0, 0, 0, median);
+            }
+            return;
+        }
         if ((camera.depth_flags & auto_range) != 0) {
             if (z > 0) {
                 atomicMax(tile_min, ~floatBitsToUint(z));
@@ -102,7 +117,7 @@ void main() {
                 atomicMax(max_z, tile_max);
             }
         }
-        rgb = vec3(z);
+        rgb = vec3(z, opacity, 0);
     } else if (camera.mode == alpha_mode) {
         rgb = vec3(opacity);
     } else {

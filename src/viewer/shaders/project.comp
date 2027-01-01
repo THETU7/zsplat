@@ -70,6 +70,7 @@ bool project(uint id, out Splat splat, out Footprint footprint,
              out uint depth) {
     if (id >= work.size) return false;
     uint base = id * (11 + 3 * work.width);
+    float min_alpha = alpha_cutoff();
     float opacity = 1 / (1 + exp(-raw[base+10]));
     if (!(opacity >= min_alpha)) return false;
     vec3 world = model_rgb(base);
@@ -80,16 +81,24 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     vec2 center = focal * p.xy / p.z + camera.intrinsics.zw;
     if (any(isnan(center)) || any(isinf(center))) return false;
 
+    vec2 size = vec2(camera.dimensions.xy);
+    if (surface_view() && (any(lessThan(center, -0.2 * size)) ||
+                          any(greaterThanEqual(center, 1.2 * size)))) return false;
+
     vec4 q = vec4(raw[base+6], raw[base+7], raw[base+8], raw[base+9]);
     float norm = length(q);
     if (!(norm > 0) || isinf(norm)) return false;
     mat3 view = transpose(mat3(camera.row0.xyz, camera.row1.xyz, camera.row2.xyz));
     mat3 rotated = view * rotation(q / norm);
-    vec3 scale = exp(model_rgb(base+3)) * camera.background.w;
+    vec3 log_scale = model_rgb(base+3);
+    if (surface_view()) log_scale = min(log_scale, vec3(20));
+    vec3 scale = exp(log_scale) * camera.background.w;
     mat3 transform = mat3(rotated[0]*scale.x, rotated[1]*scale.y, rotated[2]*scale.z);
 
     vec2 limits = 1.3 * vec2(camera.dimensions.xy) / (2 * focal);
-    vec2 ratio = clamp(p.xy / p.z, -limits, limits);
+    vec2 offset = surface_view() ?
+                  (size * 0.5 - camera.intrinsics.zw) / focal : vec2(0);
+    vec2 ratio = clamp(p.xy / p.z, offset - limits, offset + limits);
     vec2 slope = focal / p.z;
     vec3 dx = vec3(slope.x, 0, -slope.x*ratio.x) * transform;
     vec3 dy = vec3(0, slope.y, -slope.y*ratio.y) * transform;
@@ -98,11 +107,41 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     float raw_xx = dot(dx, dx), xy = dot(dx, dy), raw_yy = dot(dy, dy);
     float xx = raw_xx + variance, yy = raw_yy + variance;
     float det = xx*yy - xy*xy;
-    if (!(det > 0) || isinf(det)) return false;
-    if (mip > 0) {
+    if (surface_view()) {
+        float peak = max(raw_xx, raw_yy);
+        if (isinf(peak) || isnan(peak)) return false;
+        if (peak > 0) {
+            // Compute the raw eigenvalues before adding blur. The Gram
+            // determinant divided by the major variance is stable even for
+            // nearly edge-on splats; scale before squaring to avoid overflow.
+            float major = 0.5 * raw_xx + 0.5 * raw_yy +
+                          peak * length(vec2(0.5 * (raw_xx - raw_yy), xy) / peak);
+            vec3 area = cross(dx / sqrt(major), dy);
+            float minor = min(dot(area, area), major);
+            if (mip > 0)
+                opacity *= sqrt((major / (major + variance)) *
+                                (minor / (minor + variance)));
+
+            // Limit the support to a radius of 512.5 pixels. A linear
+            // function of the covariance preserves its eigenvectors.
+            float cap = (512.5 * 512.5) / (2 * max(4.0, log(opacity / min_alpha)));
+            if (major + variance > cap) {
+                float limited = min(minor + variance, cap);
+                float factor = major > minor ? (cap - limited) / (major - minor) : 0;
+                xx = limited + factor * (raw_xx - minor);
+                yy = limited + factor * (raw_yy - minor);
+                xy *= factor;
+                det = xx*yy - xy*xy;
+            }
+        } else if (mip > 0) {
+            return false;
+        }
+        if (!(opacity > min_alpha)) return false;
+    } else if (mip > 0) {
         opacity *= sqrt(max(0.0, (raw_xx * raw_yy - xy*xy) / det));
         if (!(opacity >= min_alpha)) return false;
     }
+    if (!(det > 0) || isinf(det)) return false;
     float mid = (xx + yy) * 0.5;
     float radius = ceil(3 * sqrt(mid + sqrt(max(0.1, mid*mid - det))));
     if (!(radius > 0 && radius < 2147483648.0)) return false;
@@ -121,7 +160,7 @@ bool project(uint id, out Splat splat, out Footprint footprint,
                 all(greaterThan(extent, vec2(0)));
         if (!tight) extent = vec2(1e30);
     }
-    vec2 bound = min(vec2(radius), extent + support_padding);
+    vec2 bound = min(vec2(surface_view() ? 513 : radius), extent + support_padding);
     vec2 grid = vec2(camera.dimensions.zw);
     uvec2 first = uvec2(clamp(floor((center-bound)/float(tile_size)), vec2(0), grid));
     uvec2 end = uvec2(clamp(ceil((center+bound)/float(tile_size)), vec2(0), grid));
@@ -134,17 +173,17 @@ bool project(uint id, out Splat splat, out Footprint footprint,
                                     correlation, true, strip_cull)
                         : Footprint(first, end, center, extent,
                                     correlation, false, strip_cull);
-    depth = floatBitsToUint(p.z);
-
     vec3 direction = world - camera.eye.xyz;
+    // VkSplat sorts by distance but reports optical-axis depth.
+    depth = floatBitsToUint(surface_view() ? dot(direction, direction) : p.z);
     float distance = length(direction);
     direction = distance > 0 ? direction / distance : vec3(0);
     splat.center = center;
     splat.support = extent + support_padding;
     splat.conic_opacity = vec4(conic, opacity);
-    // Reuse the red accumulator for weighted depth outside RGB mode.
+    // Accumulate both depth moments with the same contribution weights.
     vec3 value = camera.mode == rgb_mode ? spherical_color(base+11, direction)
-                                         : vec3(p.z, 0, 0);
+                                         : vec3(p.z, 1, 0);
     splat.color = vec4(value, p.z);
     return true;
 }
