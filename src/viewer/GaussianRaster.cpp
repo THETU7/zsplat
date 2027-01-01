@@ -663,7 +663,8 @@ void GaussianRaster::record_composite(VkCommandBuffer cmd) const {
 
 void GaussianRaster::copy_pixels(VkCommandBuffer cmd,
                                  Buffer& host,
-                                 VkDeviceSize offset) {
+                                 VkDeviceSize offset,
+                                 Buffer* expected) {
     memory_barrier(cmd,
                    kCompute,
                    VK_ACCESS_SHADER_WRITE_BIT,
@@ -671,6 +672,10 @@ void GaussianRaster::copy_pixels(VkCommandBuffer cmd,
                    VK_ACCESS_TRANSFER_READ_BIT);
     const VkBufferCopy copy{offset, 0, host.size()};
     vkCmdCopyBuffer(cmd, image_.get(), host.get(), 1, &copy);
+    if (expected) {
+        const VkBufferCopy plane{kCounterBytes, 0, expected->size()};
+        vkCmdCopyBuffer(cmd, counter_.get(), expected->get(), 1, &plane);
+    }
     memory_barrier(cmd,
                    VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -690,6 +695,23 @@ float GaussianRaster::read_depth(uint32_t x, uint32_t y) {
     float depth = 0;
     counter_readback_.read(&depth, sizeof(depth));
     return depth;
+}
+
+GaussianRaster::GeometryFrame GaussianRaster::read_geometry() {
+    ZT_CHECK(mode_ == RenderMode::Normal, "Prepare Normal mode first");
+    Buffer host(
+        context_, image_.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    Buffer expected(
+        context_, image_.size() / 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    auto cmd = context_.begin();
+    record_composite(cmd);
+    copy_pixels(cmd, host, 0, &expected);
+    GeometryFrame frame;
+    frame.pixels.resize(host.size() / sizeof(float));
+    frame.expected_depth.resize(expected.size() / sizeof(float));
+    host.read(frame.pixels.data(), host.size());
+    expected.read(frame.expected_depth.data(), expected.size());
+    return frame;
 }
 
 std::vector<float> GaussianRaster::read_rgb() {

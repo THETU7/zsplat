@@ -29,6 +29,12 @@ public:
                  const DisplaySettings& display = {});
     void record_composite(VkCommandBuffer cmd) const;
     std::vector<float> read_rgb();
+    // Render one Normal frame and copy both float buffers to the host.
+    struct GeometryFrame {
+        std::vector<float> pixels;  // Interleaved normal RGB and median Z.
+        std::vector<float> expected_depth;
+    };
+    GeometryFrame read_geometry();
     // Read one camera-space median Z from the last completed composite.
     // Coordinates are render pixels. Zero means no surface at 50% opacity.
     float read_depth(uint32_t x, uint32_t y);
@@ -65,7 +71,10 @@ private:
     void compute(VkCommandBuffer cmd,
                  VkPipeline pipeline,
                  const Work& work) const;
-    void copy_pixels(VkCommandBuffer cmd, Buffer& host, VkDeviceSize offset);
+    void copy_pixels(VkCommandBuffer cmd,
+                     Buffer& host,
+                     VkDeviceSize offset,
+                     Buffer* expected = nullptr);
     void dispatch_linear(VkCommandBuffer cmd, uint32_t groups) const;
     uint32_t record_radix_sort(VkCommandBuffer cmd) const;
 

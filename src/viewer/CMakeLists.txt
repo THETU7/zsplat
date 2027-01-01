@@ -65,6 +65,11 @@ target_link_libraries(zsplat_viewer_check PRIVATE zsplat_viewer_vulkan zt::warni
 set_target_properties(zsplat_viewer zsplat_viewer_check PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 if(BUILD_CUDA_MODULE)
+    add_executable(zsplat_geometry_check GeometryCheck.cpp)
+    target_link_libraries(zsplat_geometry_check PRIVATE
+                          zsplat_viewer_vulkan Qt6::Gui zt::warnings)
+    set_target_properties(zsplat_geometry_check PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
     target_compile_definitions(zsplat_viewer_check PRIVATE ZSPLAT_VIEWER_CHECK_CUDA)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(zsplat_viewer_vulkan PRIVATE ModelExchange.cpp cuda/PackModelCUDA.cu)
