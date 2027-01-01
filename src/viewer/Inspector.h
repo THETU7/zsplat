@@ -28,7 +28,7 @@ public:
     void set_scene(const QString& filter, bool expanded);
     void clear_cameras();
     void add_camera(int64_t id, const QString& name);
-    void update_model(const QString& name);
+    void update_model(const QString& name, bool training = false);
     void update_camera();
     void refresh();
     void set_busy(bool busy);
@@ -51,6 +51,8 @@ private:
     QWidget* rendering_;
     QLabel* summary_;
     QDoubleSpinBox* mip_control_ = nullptr;
+    QString model_name_;
+    bool training_ = false;
     bool busy_ = false;
     bool updating_ = false;
     std::vector<std::function<void()>> sync_;

@@ -28,6 +28,8 @@
 // Include Qt's Vulkan wrapper after VulkanContext has loaded the prototypes.
 #include <QVulkanInstance>
 
+#include "Language.h"
+
 namespace zsplat::viewer {
 namespace {
 
@@ -970,11 +972,11 @@ void Viewport::mouseMoveEvent(QMouseEvent* event) {
             if (index < 0)
                 QToolTip::hideText();
             else {
-                const QString labels[] = {tr("Orbit"),
-                                          tr("Pan"),
-                                          tr("Zoom"),
-                                          tr("Frame model (F)"),
-                                          tr("Focus view (F11 to exit)")};
+                const QString labels[] = {ui_text("Orbit"),
+                                          ui_text("Pan"),
+                                          ui_text("Zoom"),
+                                          ui_text("Frame model (F)"),
+                                          ui_text("Focus view (F11 to exit)")};
                 QToolTip::showText(event->globalPosition().toPoint(),
                                    labels[index]);
             }

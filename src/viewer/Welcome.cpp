@@ -8,6 +8,8 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
+#include "Language.h"
+
 namespace zsplat::viewer {
 namespace {
 class Mark final : public QWidget {
@@ -51,13 +53,16 @@ Welcome::Welcome(QAction* open, QAction* cameras) {
     auto* title = new QLabel("zsplat");
     title->setObjectName("brand");
     layout->addWidget(title, 0, Qt::AlignCenter);
-    auto* hint = new QLabel(tr("Drop a PLY file or COLMAP folder here"));
+    auto* hint = ui_label("Drop a PLY file or COLMAP folder here");
     hint->setObjectName("hint");
     layout->addWidget(hint, 0, Qt::AlignCenter);
     layout->addSpacing(8);
     auto* row = new QHBoxLayout;
     for (auto* action : {open, cameras}) {
         auto* button = new QPushButton(action->icon(), action->text());
+        connect(action, &QAction::changed, button, [action, button] {
+            button->setText(action->text());
+        });
         button->setMinimumHeight(30);
         connect(button, &QPushButton::clicked, action, &QAction::trigger);
         row->addWidget(button);
@@ -65,7 +70,7 @@ Welcome::Welcome(QAction* open, QAction* cameras) {
     layout->addLayout(row);
     recent_ = new QVBoxLayout;
     layout->addLayout(recent_);
-    auto* empty = new QPushButton(tr("Continue to viewport  →"));
+    auto* empty = ui_caption(new QPushButton, "Continue to viewport  →");
     empty->setFlat(true);
     connect(empty, &QPushButton::clicked, this, [this] { browse(); });
     layout->addWidget(empty, 0, Qt::AlignCenter);
@@ -75,7 +80,7 @@ Welcome::Welcome(QAction* open, QAction* cameras) {
 }
 void Welcome::set_recent(const QStringList& paths) {
     if (paths.isEmpty()) return;
-    auto* label = new QLabel(tr("Recently opened"));
+    auto* label = ui_label("Recently opened");
     label->setObjectName("hint");
     recent_->addSpacing(10);
     recent_->addWidget(label);

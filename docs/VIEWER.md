@@ -93,6 +93,22 @@ CUDA 训练构建中，`viewer.set_training_panel` 的 `visible` 控制面板显
 `training.open_output` 只接受已完成任务的 ID（默认最近任务），由桌面打开
 保存目录。返回值表示系统接受了打开请求，产物路径以任务状态为准。
 
+### 界面语言
+
+在菜单栏的 **Language / 语言** 菜单选择跟随系统、简体中文或 English。切换立即生效，
+保存在本机 Qt 设置中，不重新加载场景或重启训练。默认跟随系统，中文系统显示简体中文，
+其他系统显示英文。原生文件对话框的系统按钮取决于桌面语言，底层库诊断保留原文。
+
+Agent 调用 `viewer.set_language`，参数 `language` 取 `system`、`zh_CN` 或 `en`。
+命令结果和 `viewer.get_state` 用 `language` 返回偏好，`effective_language` 返回实际
+生效的 `zh_CN` 或 `en`。MCP 的命令和参数标识、预设名称等数据值始终保持不变。
+
+新增界面文案时，在 [zh_CN.ts](../src/viewer/translations/zh_CN.ts) 的 `Viewer`
+上下文维护简体中文翻译。使用 `ui_text` 翻译即时文本，常驻控件用 `bind_ui` 或
+`ui_label`、`ui_caption`、`ui_item`、`ui_tip` 绑定到语言变更信号。构建时若有
+Qt Linguist 的 `lrelease` 则生成并嵌入 QM，否则嵌入同一份 TS。两条路径均使用
+单一上下文，不使用复数或消歧义形式。
+
 ### 工作区和性能
 
 - `viewer.get_state.workspace` 包含欢迎页状态、最近路径、左键工具、方向指示器、

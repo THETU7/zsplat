@@ -39,7 +39,8 @@ public:
     std::function<void()> show_viewport;
     void populate_menu(QMenu* menu);
     QJsonObject open_output(const QString& id = {});
-    std::function<void(const QString&)> status_changed;
+    std::function<void()> status_changed;
+    QString status_text() const;
     QJsonObject link_dataset(const QString& output,
                              const QString& scene,
                              const QString& images);
@@ -65,7 +66,12 @@ private:
     void tick();
     void finish(TrainingTask task);
     void fail(const QString& error);
-    void set_status(const QString& text);
+    void set_status(const QString& source, bool error = false);
+    void render_status();
+    QString status_label() const;
+    void render_metrics(const TrainingProgress& progress);
+    QString status_source_;
+    bool status_error_ = false;
 
     Viewport& viewport_;
     int cuda_ordinal_;

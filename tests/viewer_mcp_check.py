@@ -115,6 +115,27 @@ def check_evaluation(client, state, corrected):
                 assert math.isclose(float(summary[metric]), mean, rel_tol=1e-7)
 
 
+def check_language(client):
+    before = client.call("viewer.get_state")
+    try:
+        for language in ("zh_CN", "en", "system"):
+            result = client.call("viewer.set_language", language=language)
+            assert result["language"] == language
+            assert result["effective_language"] in ("zh_CN", "en")
+            if language != "system":
+                assert result["effective_language"] == language
+            client.call("viewer.set_language", language="unknown", error="invalid_argument")
+            after = client.call("viewer.get_state")
+            for key, value in result.items():
+                assert after[key] == value
+            for key in ("model_path", "inspector", "rendering", "training_panel"):
+                assert before.get(key) == after.get(key)
+            for key in ("camera_id", "translation", "rotation_wxyz"):
+                assert before["camera"][key] == after["camera"][key]
+    finally:
+        client.call("viewer.set_language", language=before["language"])
+
+
 def check_training(client, scene, images, output):
     output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="viewer-mcp-", dir=output))
@@ -173,6 +194,7 @@ def check_training(client, scene, images, output):
     assert custom["sh_dc_lr"] != defaults["sh_dc_lr"]
     client.call(edit, min_opacity=0.2, max_gaussians=100, error="invalid_argument")
     assert client.call("viewer.get_state")["training_panel"]["parameters"] == custom
+    check_language(client)
     reset = client.call(edit, reset="max_gaussians")["parameters"]
     assert reset["max_gaussians"] == 5000000 and reset["densify_interval"] == 40
     client.call(edit, preset="legacy", reset="all")
@@ -378,7 +400,8 @@ def main():
     tools = {tool["name"] for tool in client.rpc("tools/list")["tools"]}
     assert {"scene.open_ply", "scene.open_colmap", "camera.list", "camera.jump_to",
             "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
-            "viewer.get_state", "viewport.set_guides", "viewport.capture"} <= tools
+            "viewer.get_state", "viewer.set_language", "viewport.set_guides",
+            "viewport.capture"} <= tools
     client.call("scene.open_ply", path=str(args.ply.resolve()))
     state = client.call("viewer.get_state")
     assert not state["workspace"]["welcome"] and state["mip_variance"] == 0
@@ -408,6 +431,7 @@ def main():
     client.call("camera.jump_to", camera_id=max(camera["camera_id"] for camera in cameras) + 1,
                 error="invalid_argument")
     state = client.call("camera.jump_to", camera_id=camera_id)
+    check_language(client)
     client.call("viewport.set_guides", visible=True)
     frame, with_guides = client.capture()
     assert frame["frame_id"] > state["frame_id"]

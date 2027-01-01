@@ -29,7 +29,22 @@ target_include_directories(zsplat_viewer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_
 target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
                       PRIVATE zt::warnings)
 
-add_executable(zsplat_viewer Main.cpp Inspector.cpp Viewport.cpp ViewportOverlay.cpp Welcome.cpp McpServer.cpp)
+add_executable(zsplat_viewer Main.cpp Language.cpp Inspector.cpp Viewport.cpp ViewportOverlay.cpp Welcome.cpp McpServer.cpp)
+set_target_properties(zsplat_viewer PROPERTIES AUTOMOC ON)
+find_program(ZSPLAT_LRELEASE NAMES lrelease-qt6 lrelease6 lrelease
+             HINTS /usr/lib64/qt6/bin /usr/lib/qt6/bin)
+if(ZSPLAT_LRELEASE)
+    set(viewer_qm "${CMAKE_CURRENT_BINARY_DIR}/zh_CN.qm")
+    add_custom_command(OUTPUT "${viewer_qm}"
+        COMMAND "${ZSPLAT_LRELEASE}" "${CMAKE_CURRENT_SOURCE_DIR}/translations/zh_CN.ts"
+                -qm "${viewer_qm}"
+        DEPENDS translations/zh_CN.ts VERBATIM)
+    target_compile_definitions(zsplat_viewer PRIVATE ZSPLAT_VIEWER_QM)
+    qt_add_resources(zsplat_viewer viewer_language PREFIX "/translations"
+                     BASE "${CMAKE_CURRENT_BINARY_DIR}" FILES "${viewer_qm}")
+else()
+    qt_add_resources(zsplat_viewer viewer_language PREFIX "/" FILES translations/zh_CN.ts)
+endif()
 qt_add_resources(zsplat_viewer viewer_icons PREFIX "/" FILES
     icons/folder.svg icons/camera.svg icons/frame.svg icons/guides.svg
     icons/down.svg icons/up.svg)

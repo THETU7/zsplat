@@ -17,12 +17,13 @@
 #include <QTreeWidget>
 #include <QVBoxLayout>
 
+#include "Language.h"
 #include "Viewport.h"
 
 namespace zsplat::viewer {
 
 Inspector::Inspector(Viewport& viewport, QWidget* parent)
-    : QDockWidget(tr("Scene and properties"), parent),
+    : QDockWidget(parent),
       viewport_(viewport),
       tree_(new QTreeWidget),
       model_(new QTreeWidgetItem(tree_)),
@@ -32,14 +33,16 @@ Inspector::Inspector(Viewport& viewport, QWidget* parent)
       summary_(new QLabel) {
     setFeatures(QDockWidget::DockWidgetClosable);
     setMinimumWidth(368);
-    auto* title = new QLabel(tr("Scene"));
+    auto* title = ui_label("Scene");
     title->setObjectName("title");
     setTitleBarWidget(title);
     auto* splitter = new QSplitter(Qt::Vertical);
     auto* scene = new QWidget;
     auto* layout = new QVBoxLayout(scene);
     layout->setContentsMargins(10, 8, 10, 4);
-    search_->setPlaceholderText(tr("Search cameras by name or ID"));
+    bind_ui(search_, [this] {
+        search_->setPlaceholderText(ui_text("Search cameras by name or ID"));
+    });
     search_->setClearButtonEnabled(true);
     layout->addWidget(search_);
     layout->addWidget(tree_);
@@ -75,30 +78,31 @@ Inspector::Inspector(Viewport& viewport, QWidget* parent)
                     jump(item->data(0, Qt::UserRole).toLongLong());
             });
     tree_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(tree_,
-            &QTreeWidget::customContextMenuRequested,
-            this,
-            [this](QPoint pos) {
-                auto* item = tree_->itemAt(pos);
-                if (!item) return;
-                QMenu menu(this);
-                if (item == model_) {
-                    menu.addAction(
-                        tr("Frame model"), this, [this] { frame(); });
-                    menu.addAction(tr("Rendering properties"), this, [this] {
-                        set_page("rendering");
-                    });
-                } else if (item == cameras_) {
-                    menu.addAction(tr("Toggle camera frustums"), this, [this] {
-                        change({{"frustums", !viewport_.display().frustums}});
-                    });
-                } else {
-                    const auto id = item->data(0, Qt::UserRole).toLongLong();
-                    menu.addAction(
-                        tr("Jump to camera"), this, [this, id] { jump(id); });
-                }
-                menu.exec(tree_->viewport()->mapToGlobal(pos));
-            });
+    connect(
+        tree_,
+        &QTreeWidget::customContextMenuRequested,
+        this,
+        [this](QPoint pos) {
+            auto* item = tree_->itemAt(pos);
+            if (!item) return;
+            QMenu menu(this);
+            if (item == model_) {
+                menu.addAction(
+                    ui_text("Frame model"), this, [this] { frame(); });
+                menu.addAction(ui_text("Rendering properties"), this, [this] {
+                    set_page("rendering");
+                });
+            } else if (item == cameras_) {
+                menu.addAction(ui_text("Toggle camera frustums"), this, [this] {
+                    change({{"frustums", !viewport_.display().frustums}});
+                });
+            } else {
+                const auto id = item->data(0, Qt::UserRole).toLongLong();
+                menu.addAction(
+                    ui_text("Jump to camera"), this, [this, id] { jump(id); });
+            }
+            menu.exec(tree_->viewport()->mapToGlobal(pos));
+        });
     connect(tree_,
             &QTreeWidget::itemChanged,
             this,
@@ -110,7 +114,13 @@ Inspector::Inspector(Viewport& viewport, QWidget* parent)
             });
     splitter->addWidget(scene);
     rendering_ = rendering();
-    tabs_->addTab(rendering_, tr("Rendering"));
+    tabs_->addTab(rendering_, QString());
+    bind_ui(this, [this] {
+        setWindowTitle(ui_text("Scene and properties"));
+        tabs_->setTabText(tabs_->indexOf(rendering_), ui_text("Rendering"));
+        filter_cameras();
+        update_model(model_name_, training_);
+    });
     splitter->addWidget(tabs_);
     splitter->setChildrenCollapsible(false);
     splitter->setSizes({205, 560});
@@ -141,7 +151,8 @@ void Inspector::restore_split(const QByteArray& state) {
 }
 
 void Inspector::add_training(QWidget* training) {
-    tabs_->insertTab(0, training, tr("Training"));
+    tabs_->insertTab(0, training, QString());
+    bind_ui(training, [this] { tabs_->setTabText(0, ui_text("Training")); });
     tabs_->setCurrentWidget(training);
 }
 
@@ -176,7 +187,7 @@ void Inspector::clear_cameras() {
 }
 
 QString Inspector::camera_label(int64_t id, const QString& name) {
-    return tr("%1   ·   %2").arg(id).arg(name);
+    return ui_text("%1   ·   %2").arg(id).arg(name);
 }
 
 void Inspector::set_busy(bool busy) {
@@ -209,18 +220,23 @@ void Inspector::filter_cameras() {
     }
     cameras_->setText(
         0,
-        matches == count ? tr("Cameras   ·   %1").arg(count)
-                         : tr("Cameras   ·   %1 / %2").arg(matches).arg(count));
+        matches == count
+            ? ui_text("Cameras   ·   %1").arg(count)
+            : ui_text("Cameras   ·   %1 / %2").arg(matches).arg(count));
 }
 
-void Inspector::update_model(const QString& name) {
-    const auto info = viewport_.has_model() ? tr("%L1 Gaussians   ·   SH %2")
-                                                  .arg(viewport_.model_count())
-                                                  .arg(viewport_.model_degree())
-                                            : tr("No model loaded");
+void Inspector::update_model(const QString& model_name, bool training) {
+    training_ = training;
+    model_name_ = model_name;
+    const auto name = training ? ui_text("Training") : model_name_;
+    const auto info = viewport_.has_model()
+                          ? ui_text("%L1 Gaussians   ·   SH %2")
+                                .arg(viewport_.model_count())
+                                .arg(viewport_.model_degree())
+                          : ui_text("No model loaded");
     model_->setText(0,
                     name.isEmpty() ? info
-                                   : tr("%1   ·   %2 Gaussians")
+                                   : ui_text("%1   ·   %2 Gaussians")
                                          .arg(name)
                                          .arg(viewport_.model_count()));
     model_->setToolTip(0, info);
@@ -248,8 +264,8 @@ QWidget* Inspector::rendering() {
     auto* layout = new QVBoxLayout(body);
     layout->setSpacing(4);
     layout->setContentsMargins(10, 8, 10, 10);
-    auto group = [layout](const QString& text) {
-        auto* title = new QLabel(text);
+    auto group = [layout](const char* text) {
+        auto* title = ui_label(text);
         title->setObjectName("group");
         layout->addWidget(title);
         auto* form = new QFormLayout;
@@ -259,14 +275,14 @@ QWidget* Inspector::rendering() {
         layout->addLayout(form);
         return form;
     };
-    auto* display = group(tr("Display"));
+    auto* display = group("Display");
     auto* toggles = new QGridLayout;
     toggles->setVerticalSpacing(4);
     display->addRow(toggles);
-    auto check = [this, toggles](const QString& label,
+    auto check = [this, toggles](const char* label,
                                  const QString& key,
                                  bool DisplaySettings::* field) {
-        auto* box = new QCheckBox(label);
+        auto* box = ui_caption(new QCheckBox, label);
         const int index = toggles->count();
         toggles->addWidget(box, index / 2, index % 2);
         connect(box, &QCheckBox::toggled, this, [this, key](bool on) {
@@ -276,12 +292,12 @@ QWidget* Inspector::rendering() {
             box->setChecked(viewport_.display().*field);
         });
     };
-    check(tr("Gaussian model"), "model_visible", &DisplaySettings::model);
-    check(tr("Coordinate axes"), "axes", &DisplaySettings::axes);
-    check(tr("Camera frustums"), "frustums", &DisplaySettings::frustums);
-    check(tr("Ground grid"), "grid", &DisplaySettings::grid);
+    check("Gaussian model", "model_visible", &DisplaySettings::model);
+    check("Coordinate axes", "axes", &DisplaySettings::axes);
+    check("Camera frustums", "frustums", &DisplaySettings::frustums);
+    check("Ground grid", "grid", &DisplaySettings::grid);
     auto* background = new QPushButton;
-    display->addRow(tr("Background"), background);
+    display->addRow(ui_label("Background"), background);
     sync_.push_back([this, background] {
         const auto& rgb = viewport_.render_options().background;
         const auto color = QColor::fromRgbF(rgb[0], rgb[1], rgb[2]);
@@ -293,22 +309,23 @@ QWidget* Inspector::rendering() {
     });
     connect(background, &QPushButton::clicked, this, [this, background] {
         const auto color = QColorDialog::getColor(
-            QColor(background->text()), this, tr("Preview background"));
+            QColor(background->text()), this, ui_text("Preview background"));
         if (color.isValid()) change({{"background", color.name()}});
     });
-    auto* splats = group(tr("Gaussians"));
+    auto* splats = group("Gaussians");
     splats->addRow(summary_);
     auto* sh = new QComboBox;
-    sh->addItems({tr("Model default"), "0", "1", "2", "3"});
-    sh->setToolTip(tr("Maximum SH degree, limited by the current model"));
-    splats->addRow(tr("SH degree"), sh);
+    ui_item(sh, "Model default");
+    sh->addItems({"0", "1", "2", "3"});
+    ui_tip(sh, "Maximum SH degree, limited by the current model");
+    splats->addRow(ui_label("SH degree"), sh);
     connect(sh, &QComboBox::activated, this, [this](int index) {
         change({{"sh_degree", index - 1}});
     });
     sync_.push_back(
         [this, sh] { sh->setCurrentIndex(viewport_.display().sh_degree + 1); });
     auto number = [this](QFormLayout* form,
-                         const QString& label,
+                         const char* label,
                          double min,
                          double max,
                          double step,
@@ -320,7 +337,7 @@ QWidget* Inspector::rendering() {
         box->setRange(min, max);
         box->setSingleStep(step);
         box->setKeyboardTracking(false);
-        form->addRow(label, box);
+        form->addRow(ui_label(label), box);
         connect(box,
                 &QDoubleSpinBox::valueChanged,
                 this,
@@ -332,7 +349,7 @@ QWidget* Inspector::rendering() {
     };
     mip_control_ = number(
         splats,
-        tr("Mip variance (px²)"),
+        "Mip variance (px²)",
         0,
         1e6,
         0.1,
@@ -342,17 +359,17 @@ QWidget* Inspector::rendering() {
     set_busy(false);
     number(
         splats,
-        tr("Render scale"),
+        "Render scale",
         0.25,
         1,
         0.05,
         2,
         [this] { return viewport_.display().render_scale; },
         [this](double v) { change({{"render_scale", v}}); });
-    auto* camera = group(tr("Camera"));
+    auto* camera = group("Camera");
     number(
         camera,
-        tr("Vertical FOV"),
+        "Vertical FOV",
         1,
         179,
         1,
@@ -362,24 +379,26 @@ QWidget* Inspector::rendering() {
         ->setSuffix("°");
     number(
         camera,
-        tr("Near plane"),
+        "Near plane",
         0.001,
         1e6,
         0.05,
         3,
         [this] { return viewport_.display().near_plane; },
         [this](double v) { change({{"near_plane", v}}); });
-    number(
+    auto* far_plane = number(
         camera,
-        tr("Far plane"),
+        "Far plane",
         0,
         1e7,
         1,
         3,
         [this] { return viewport_.display().far_plane; },
-        [this](double v) { change({{"far_plane", v}}); })
-        ->setSpecialValueText(tr("Infinite"));
-    auto* reset = new QPushButton(tr("Frame model"));
+        [this](double v) { change({{"far_plane", v}}); });
+    bind_ui(far_plane, [far_plane] {
+        far_plane->setSpecialValueText(ui_text("Infinite"));
+    });
+    auto* reset = ui_caption(new QPushButton, "Frame model");
     connect(reset, &QPushButton::clicked, this, [this] { frame(); });
     layout->addWidget(reset);
     layout->addStretch();

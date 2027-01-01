@@ -5,13 +5,15 @@
 #include <QPainter>
 #include <QWidget>
 
+#include "Language.h"
+
 namespace zsplat::viewer {
 
 class LossChart final : public QWidget {
 public:
     LossChart() {
         setFixedHeight(84);
-        setToolTip(tr("Loss by iteration · sampled at preview refresh"));
+        ui_tip(this, "Loss by iteration · sampled at preview refresh");
     }
 
     void reset() {
@@ -50,7 +52,8 @@ protected:
         }
         if (points_.isEmpty()) {
             painter.setPen(QColor("#8993a5"));
-            painter.drawText(rect(), Qt::AlignCenter, tr("Loss by iteration"));
+            painter.drawText(
+                rect(), Qt::AlignCenter, ui_text("Loss by iteration"));
             return;
         }
         const auto range = points_.boundingRect();

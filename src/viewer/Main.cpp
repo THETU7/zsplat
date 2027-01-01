@@ -2,6 +2,7 @@
 #include <functional>
 #include <limits>
 #include <QAction>
+#include <QActionGroup>
 #include <QApplication>
 #include <QBuffer>
 #include <QCloseEvent>
@@ -40,6 +41,8 @@
 #ifdef ZSPLAT_VIEWER_TRAINING
 #include "TrainingPanel.h"
 #endif
+
+#include "Language.h"
 
 namespace zsplat::viewer {
 namespace {
@@ -213,7 +216,13 @@ class ViewerWindow : public QMainWindow {
 public:
     explicit ViewerWindow(QVulkanInstance& instance, int cuda_ordinal)
         : viewport_(new Viewport(instance)), cameras_(new QComboBox(this)) {
-        setWindowTitle("zsplat Viewer");
+        bind_ui(this, [this] {
+            setWindowTitle(model_path_.isEmpty()
+                               ? ui_text("zsplat Viewer")
+                               : ui_text("%1 — zsplat Viewer")
+                                     .arg(QFileInfo(model_path_).fileName()));
+            if (status_message_) statusBar()->showMessage(status_message_());
+        });
         resize(1380, 880);
         setAcceptDrops(true);
         pages_ = new QStackedWidget;
@@ -242,7 +251,7 @@ public:
             inspector_->refresh();
         };
         viewport_->model_changed = [this] {
-            inspector_->update_model(tr("Training"));
+            inspector_->update_model({}, true);
         };
         viewport_->camera_changed = [this] {
             inspector_->update_camera();
@@ -250,30 +259,48 @@ public:
             cameras_->setCurrentIndex(index ? static_cast<int>(*index) : -1);
         };
 
-        auto* file = menuBar()->addMenu(tr("&File"));
-        auto* view = menuBar()->addMenu(tr("&View"));
+        auto menu = [this](const char* title) {
+            auto* item = menuBar()->addMenu(QString());
+            bind_ui(item, [item, title] { item->setTitle(ui_text(title)); });
+            return item;
+        };
+        auto* file = menu("&File");
+        auto* view = menu("&View");
         view->addAction(inspector_->toggleViewAction());
-        view->addAction(tr("Rendering"), this, [this] {
-            inspector_->set_page("rendering");
-        });
-        toolbar_ = addToolBar(tr("Viewer"));
+        ui_caption(
+            view->addAction(
+                QString(), this, [this] { inspector_->set_page("rendering"); }),
+            "Rendering");
+        toolbar_ = addToolBar(QString());
+        bind_ui(toolbar_,
+                [this] { toolbar_->setWindowTitle(ui_text("Viewer")); });
         auto* toolbar = toolbar_;
         toolbar->setObjectName("viewerTools");
         toolbar->setMovable(false);
-        auto* open = file->addAction(tr("Open PLY…"), this, [this] {
-            const auto path =
-                QFileDialog::getOpenFileName(this,
-                                             tr("Open Gaussian model"),
-                                             {},
-                                             tr("Gaussian models (*.ply)"));
-            if (!path.isEmpty()) run([&] { load_model(path); });
-        });
+        auto* open = ui_caption(
+            file->addAction(QString(),
+                            this,
+                            [this] {
+                                const auto path = QFileDialog::getOpenFileName(
+                                    this,
+                                    ui_text("Open Gaussian model"),
+                                    {},
+                                    ui_text("Gaussian models (*.ply)"));
+                                if (!path.isEmpty())
+                                    run([&] { load_model(path); });
+                            }),
+            "Open PLY…");
         open->setShortcut(QKeySequence::Open);
-        auto* open_cameras = file->addAction(tr("Open COLMAP…"), this, [this] {
-            const auto path = QFileDialog::getExistingDirectory(
-                this, tr("Open COLMAP sparse directory"));
-            if (!path.isEmpty()) run([&] { open_path(path); });
-        });
+        auto* open_cameras = ui_caption(
+            file->addAction(
+                QString(),
+                this,
+                [this] {
+                    const auto path = QFileDialog::getExistingDirectory(
+                        this, ui_text("Open COLMAP sparse directory"));
+                    if (!path.isEmpty()) run([&] { open_path(path); });
+                }),
+            "Open COLMAP…");
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_ =
             std::make_unique<TrainingPanel>(*viewport_, cuda_ordinal, this);
@@ -286,13 +313,14 @@ public:
             else if (training_->isVisible())
                 inspector_->set_page("rendering");
         };
-        view->addAction(tr("Training panel"), this, [this] {
-            inspector_->set_page("training");
-        });
-        auto* train = menuBar()->addMenu(tr("&Training"));
+        ui_caption(
+            view->addAction(
+                QString(), this, [this] { inspector_->set_page("training"); }),
+            "Training panel");
+        auto* train = menu("&Training");
         training_->populate_menu(train);
-        training_->status_changed = [this](const QString& text) {
-            statusBar()->showMessage(text);
+        training_->status_changed = [this] {
+            show_status([this] { return training_->status_text(); });
         };
         training_->busy_changed = [this, open, open_cameras](bool busy) {
             inspector_->set_busy(busy);
@@ -313,13 +341,33 @@ public:
             colmap_path_ = QString::fromStdString(
                 (training_->scene_path() / "sparse/0").string());
             model_path_.clear();
-            setWindowTitle(tr("zsplat Viewer"));
-            statusBar()->showMessage(
-                tr("%1 registered cameras").arg(camera_entries_.size()));
+            setWindowTitle(ui_text("zsplat Viewer"));
+            show_status([this] {
+                return ui_text("%1 registered cameras")
+                    .arg(camera_entries_.size());
+            });
         };
 #else
         (void)cuda_ordinal;
 #endif
+        auto* languages = menu("Language");
+        auto* group = new QActionGroup(languages);
+        for (const QString& id :
+             {QString("system"), QString("zh_CN"), QString("en")}) {
+            auto* choice = languages->addAction(QString());
+            group->addAction(choice);
+            choice->setCheckable(true);
+            bind_ui(choice, [choice, id] {
+                choice->setText(id == "system"  ? ui_text("System default")
+                                : id == "zh_CN" ? "简体中文"
+                                                : "English");
+                choice->setChecked(
+                    Language::instance().state().value("language") == id);
+            });
+            connect(choice, &QAction::triggered, this, [id] {
+                Language::instance().set(id);
+            });
+        }
         toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         toolbar->setIconSize(QSize(17, 17));
         open->setIcon(QIcon(":/icons/folder.svg"));
@@ -335,12 +383,15 @@ public:
         toolbar->addAction(open);
         toolbar->addAction(open_cameras);
         toolbar->addSeparator();
-        auto* frame = toolbar->addAction(tr("Frame model"), this, [this] {
-            run([this] { viewport_->frame_model(); });
-        });
+        auto* frame = ui_caption(
+            toolbar->addAction(
+                QString(),
+                this,
+                [this] { run([this] { viewport_->frame_model(); }); }),
+            "Frame model");
         frame->setIcon(QIcon(":/icons/frame.svg"));
         frame->setShortcut(Qt::Key_F);
-        guides_ = toolbar->addAction(tr("Guides"));
+        guides_ = ui_caption(toolbar->addAction(QString()), "Guides");
         guides_->setIcon(QIcon(":/icons/guides.svg"));
         guides_->setCheckable(true);
         guides_->setChecked(true);
@@ -348,11 +399,13 @@ public:
             run([this, on] { set_guides(on); });
         });
         toolbar->addSeparator();
-        toolbar->addWidget(new QLabel(tr("Camera  "), toolbar));
+        toolbar->addWidget(ui_label("Camera  "));
         cameras_->setSizeAdjustPolicy(
             QComboBox::AdjustToMinimumContentsLengthWithIcon);
         cameras_->setMinimumContentsLength(20);
-        cameras_->setPlaceholderText(tr("Select COLMAP camera"));
+        bind_ui(cameras_, [this] {
+            cameras_->setPlaceholderText(ui_text("Select COLMAP camera"));
+        });
         cameras_->setEnabled(false);
         toolbar->addWidget(cameras_);
         view->addAction(frame);
@@ -363,7 +416,7 @@ public:
             });
         });
 
-        focus_action_ = view->addAction(tr("Focus view"));
+        focus_action_ = ui_caption(view->addAction(QString()), "Focus view");
         focus_action_->setCheckable(true);
         focus_action_->setAutoRepeat(false);
         focus_action_->setShortcut(Qt::Key_F11);
@@ -376,19 +429,21 @@ public:
             set_focus(active);
         });
         viewport_->toggle_focus = [this] { set_focus(!focused_); };
-        compass_action_ = view->addAction(tr("Orientation indicator"));
+        compass_action_ =
+            ui_caption(view->addAction(QString()), "Orientation indicator");
         compass_action_->setCheckable(true);
         connect(
             compass_action_, &QAction::triggered, this, [this](bool checked) {
                 set_navigation(viewport_->navigation().tool, checked);
             });
-        view->addAction(tr("Reset layout"), this, [this] { reset_layout(); });
+        ui_caption(view->addAction(QString(), this, [this] { reset_layout(); }),
+                   "Reset layout");
         auto* size = new QLabel(this);
         const auto dimensions = [this, size] {
             const auto pixels =
                 viewport_->size() * viewport_->devicePixelRatio();
             size->setText(
-                tr("%1 × %2").arg(pixels.width()).arg(pixels.height()));
+                ui_text("%1 × %2").arg(pixels.width()).arg(pixels.height()));
         };
         connect(viewport_, &QWindow::widthChanged, this, dimensions);
         connect(viewport_, &QWindow::heightChanged, this, dimensions);
@@ -401,10 +456,10 @@ public:
         });
         stats_ = new QLabel(this);
         stats_->setObjectName("stats");
-        stats_->setToolTip(
-            tr("GPU-wide VRAM used and total on the active device, including "
+        ui_tip(stats_,
+               "GPU-wide VRAM used and total on the active device, including "
                "CUDA training, rendering and other processes. Updated every "
-               "second."));
+               "second.");
         statusBar()->addPermanentWidget(stats_);
         auto* timer = new QTimer(this);
         frame_clock_.start();
@@ -416,7 +471,7 @@ public:
             pages_, &QStackedWidget::currentChanged, this, [size](int index) {
                 size->setVisible(index == 0);
             });
-        statusBar()->showMessage(tr("Ready"));
+        show_status([] { return ui_text("Ready"); });
         restore_layout();
     }
 
@@ -448,9 +503,9 @@ public:
 #ifdef ZSPLAT_VIEWER_TRAINING
         training_->show_static_model(model_path_);
 #endif
-        statusBar()->showMessage(tr("%1 Gaussians").arg(count));
+        show_status([count] { return ui_text("%1 Gaussians").arg(count); });
         setWindowTitle(
-            tr("%1 — zsplat Viewer").arg(QFileInfo(path).fileName()));
+            ui_text("%1 — zsplat Viewer").arg(QFileInfo(path).fileName()));
         return {{"path", model_path_},
                 {"gaussians", static_cast<qint64>(count)}};
     }
@@ -475,8 +530,9 @@ public:
         training_->show_dataset(colmap_path_);
 #endif
         remember(colmap_path_);
-        statusBar()->showMessage(
-            tr("%1 registered cameras").arg(camera_entries_.size()));
+        show_status([this] {
+            return ui_text("%1 registered cameras").arg(camera_entries_.size());
+        });
         return {{"path", colmap_path_},
                 {"camera_count", static_cast<qint64>(camera_entries_.size())}};
     }
@@ -633,15 +689,15 @@ private:
         memory_ = viewport_->memory();
         QStringList parts;
         if (pages_->currentIndex() == 0) {
-            parts << (fps_ > 0 ? tr("%1 FPS").arg(fps_, 0, 'f', 1)
-                               : tr("Idle"));
+            parts << (fps_ > 0 ? ui_text("%1 FPS").arg(fps_, 0, 'f', 1)
+                               : ui_text("Idle"));
             if (memory_.vram_total && memory_.vram_used) {
                 constexpr double gib = 1073741824.;
-                parts << tr("VRAM %1 / %2 GiB")
+                parts << ui_text("VRAM %1 / %2 GiB")
                              .arg(*memory_.vram_used / gib, 0, 'f', 2)
                              .arg(*memory_.vram_total / gib, 0, 'f', 2);
             } else {
-                parts << tr("VRAM unavailable");
+                parts << ui_text("VRAM unavailable");
             }
         }
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -652,7 +708,7 @@ private:
                 const auto remaining =
                     static_cast<qint64>((progress.target - progress.iteration) /
                                         progress.steps_per_second);
-                parts.prepend(tr("%1 it/s    ETA %2:%3")
+                parts.prepend(ui_text("%1 it/s    ETA %2:%3")
                                   .arg(progress.steps_per_second, 0, 'f', 1)
                                   .arg(remaining / 60)
                                   .arg(remaining % 60, 2, 10, QChar('0')));
@@ -675,7 +731,7 @@ private:
         inspector_->set_scene({}, true);
         cameras_->clear();
         for (const auto& entry : camera_entries_)
-            cameras_->addItem(tr("%1 · %2").arg(entry.id).arg(entry.name));
+            cameras_->addItem(ui_text("%1 · %2").arg(entry.id).arg(entry.name));
         cameras_->setCurrentIndex(-1);
         cameras_->setEnabled(!camera_entries_.empty());
     }
@@ -766,8 +822,13 @@ private:
 
     QJsonObject state() const;
 
+    std::function<QString()> status_message_;
+    void show_status(std::function<QString()> message) {
+        status_message_ = std::move(message);
+        statusBar()->showMessage(status_message_());
+    }
     void show_error(const QString& error) {
-        statusBar()->showMessage(error);
+        show_status([error] { return ui_error(error); });
         qWarning().noquote() << error;
     }
 
@@ -849,6 +910,9 @@ QJsonObject ViewerWindow::state() const {
 #else
     result["training_available"] = false;
 #endif
+    const auto language = Language::instance().state();
+    result["language"] = language.value("language");
+    result["effective_language"] = language.value("effective_language");
     return result;
 }
 
@@ -878,6 +942,12 @@ void ViewerWindow::register_tools(McpServer& server) {
                 }
             });
     };
+    add("viewer.set_language",
+        "Change the user interface language and save this preference.",
+        {{"language", "string", "system (follow OS), en or zh_CN", true}},
+        [](const auto& args) {
+            return Language::instance().set(args.value("language").toString());
+        });
     add("viewer.set_workspace",
         "Set viewport interaction and workspace appearance.",
         {{"tool", "string", "Left drag: orbit, pan or zoom", false},
@@ -1280,8 +1350,9 @@ void ViewerWindow::register_tools(McpServer& server) {
             {field.name,
              field.integer() ? "integer" : "number",
              QString::fromUtf8(field.help) +
-                 (field.scheduled_only ? tr(" Non-legacy presets only.")
-                                       : QString()),
+                 (field.scheduled_only
+                      ? QStringLiteral(" Non-legacy presets only.")
+                      : QString()),
              false,
              0});
         tuning.push_back(start_parameters.back());
@@ -1389,6 +1460,7 @@ void ViewerWindow::register_tools(McpServer& server) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
+    zsplat::viewer::Language::instance();
     zsplat::viewer::apply_theme(app);
     QCoreApplication::setApplicationName("zsplat_viewer");
     QCommandLineParser parser;
@@ -1476,7 +1548,9 @@ int main(int argc, char** argv) {
         instance.setApiVersion(QVersionNumber(1, 1));
     if (!instance.create()) {
         QMessageBox::critical(
-            nullptr, "zsplat Viewer", "Could not create a Vulkan instance.");
+            nullptr,
+            zsplat::viewer::ui_text("zsplat Viewer"),
+            zsplat::viewer::ui_text("Could not create a Vulkan instance."));
         return 1;
     }
     zsplat::viewer::ViewerWindow window(instance, cuda_ordinal);

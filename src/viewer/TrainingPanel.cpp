@@ -27,6 +27,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "Language.h"
 #include "LossChart.h"
 #include "Viewport.h"
 
@@ -57,12 +58,13 @@ void remember_dataset(const QString& output,
 class ParameterEdit final : public QWidget {
 public:
     ParameterEdit(QFormLayout& form,
-                  const QString& label,
+                  const char* label,
                   const QString& name,
-                  const QString& help,
+                  const char* help,
                   bool integer,
                   bool cap = false,
-                  int minimum = 0) {
+                  int minimum = 0,
+                  bool scheduled_only = false) {
         auto* row = new QHBoxLayout(this);
         row->setSpacing(3);
         row->setContentsMargins(0, 0, 0, 0);
@@ -75,14 +77,18 @@ public:
         box_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         box_->setMinimumWidth(106);
         box_->setLocale(QLocale(QLocale::English, QLocale::UnitedStates));
-        reset_ = new QPushButton(tr("↶"), this);
+        reset_ = new QPushButton(ui_text("↶"), this);
         reset_->setFixedSize(28, 26);
-        reset_->setToolTip(tr("Restore preset value"));
+        ui_tip(reset_, "Restore preset value");
         reset_->setEnabled(false);
         row->addWidget(box_, 1);
         row->addWidget(reset_);
-        setToolTip(help);
-        form.addRow(label, this);
+        bind_ui(this, [this, help, scheduled_only] {
+            setToolTip(ui_text(help) +
+                       (scheduled_only ? ui_text(" Select a non-legacy preset.")
+                                       : QString()));
+        });
+        form.addRow(ui_label(label), this);
         connect(
             box_, &QDoubleSpinBox::valueChanged, this, [this](double value) {
                 override_ = value;
@@ -134,31 +140,33 @@ private:
 };
 
 QLineEdit* path_field(QFormLayout& form,
-                      const QString& label,
+                      const char* label,
                       const std::filesystem::path& value,
                       bool checkpoint = false) {
     auto* row = new QWidget;
     auto* layout = new QHBoxLayout(row);
     layout->setContentsMargins(0, 0, 0, 0);
     auto* edit = new QLineEdit(QString::fromStdString(value.string()), row);
-    auto* browse = new QPushButton(QObject::tr("…"), row);
+    auto* browse = new QPushButton(ui_text("…"), row);
     browse->setFixedSize(30, 26);
-    browse->setToolTip(QObject::tr("Browse for %1").arg(label));
-    edit->setPlaceholderText(checkpoint ? QObject::tr("Optional")
-                                        : QObject::tr("Choose folder"));
+    bind_ui(row, [=] {
+        browse->setToolTip(ui_text("Browse for %1").arg(ui_text(label)));
+        edit->setPlaceholderText(checkpoint ? ui_text("Optional")
+                                            : ui_text("Choose folder"));
+    });
     layout->addWidget(edit);
     layout->addWidget(browse);
-    form.addRow(label, row);
+    form.addRow(ui_label(label), row);
     QObject::connect(
         browse, &QPushButton::clicked, row, [row, label, edit, checkpoint] {
             const auto path =
                 checkpoint ? QFileDialog::getOpenFileName(
                                  row,
-                                 label,
+                                 ui_text(label),
                                  edit->text(),
-                                 QObject::tr("Training checkpoints (*.ckpt)"))
+                                 ui_text("Training checkpoints (*.ckpt)"))
                            : QFileDialog::getExistingDirectory(
-                                 row, label, edit->text());
+                                 row, ui_text(label), edit->text());
             if (!path.isEmpty()) edit->setText(path);
         });
     return edit;
@@ -179,12 +187,12 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
       gaussians_(new QLabel),
       density_(new QLabel),
       evaluation_(new QLabel),
-      artifacts_(new QPushButton(tr("Open output folder"))),
+      artifacts_(ui_caption(new QPushButton, "Open output folder")),
       settings_(new QWidget),
       progress_(new QProgressBar),
       chart_(new LossChart),
-      start_(new QPushButton(tr("▶   Start training"))),
-      stop_(new QPushButton(tr("Stop training"))),
+      start_(new QPushButton(ui_text("▶   Start training"))),
+      stop_(ui_caption(new QPushButton, "Stop training")),
       timer_(new QTimer(this)) {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(10, 8, 10, 10);
@@ -218,14 +226,14 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
     monitor_->hide();
     monitoring->addWidget(progress_);
     auto* metrics = new QHBoxLayout;
-    for (auto pair : {std::make_pair(tr("Loss"), loss_),
-                      {tr("Gaussians"), gaussians_},
-                      {tr("Displayed step"), model_iteration_}}) {
+    for (auto pair : {std::make_pair("Loss", loss_),
+                      {"Gaussians", gaussians_},
+                      {"Displayed step", model_iteration_}}) {
         auto* column = new QVBoxLayout;
         column->setSpacing(2);
-        column->addWidget(new QLabel(pair.first));
+        column->addWidget(ui_label(pair.first));
         pair.second->setObjectName("metric");
-        pair.second->setText(tr("—"));
+        pair.second->setText(ui_text("—"));
         column->addWidget(pair.second);
         metrics->addLayout(column, 1);
     }
@@ -241,20 +249,25 @@ TrainingPanel::TrainingPanel(Viewport& viewport,
         try {
             open_output();
         } catch (const std::exception& error) {
-            QMessageBox::warning(
-                this, tr("Output"), QString::fromUtf8(error.what()));
+            QMessageBox::warning(this,
+                                 ui_text("Output"),
+                                 ui_error(QString::fromUtf8(error.what())));
         }
     });
     layout->addWidget(artifacts_);
     artifacts_->hide();
 
-    set_status(tr("Ready"));
+    connect(&Language::instance(), &Language::changed, this, [this] {
+        render_status();
+        if (!session_ && !task_.id.isEmpty()) render_metrics(task_.progress);
+    });
+    set_status("Ready");
     stop_->setEnabled(false);
     timer_->setInterval(33);
     connect(timer_, &QTimer::timeout, this, [this] { tick(); });
     connect(stop_, &QPushButton::clicked, this, [this] { stop(); });
     viewport_.training_surface_lost = [this] {
-        if (session_) fail(tr("Training preview closed"));
+        if (session_) fail("Training preview closed");
     };
 }
 
@@ -265,9 +278,11 @@ TrainingPanel::~TrainingPanel() {
 
 void TrainingPanel::populate_menu(QMenu* menu) {
     auto* start =
-        menu->addAction(tr("Start training"), start_, &QPushButton::click);
+        ui_caption(menu->addAction(QString(), start_, &QPushButton::click),
+                   "Start training");
     auto* stop =
-        menu->addAction(tr("Stop training"), stop_, &QPushButton::click);
+        ui_caption(menu->addAction(QString(), stop_, &QPushButton::click),
+                   "Stop training");
     connect(menu, &QMenu::aboutToShow, this, [this, start, stop] {
         start->setEnabled(start_->isEnabled());
         stop->setEnabled(stop_->isEnabled());
@@ -332,7 +347,7 @@ QJsonObject TrainingPanel::loss_history() const {
 
 void TrainingPanel::build_form(QVBoxLayout* layout) {
     auto section = [this, layout](const QString& id,
-                                  const QString& label,
+                                  const char* label,
                                   bool open = false) {
         auto* button = new QPushButton;
         sections_.insert(id, button);
@@ -349,57 +364,58 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         auto expand = [body, button, label](bool expanded) {
             button->setText(
                 (expanded ? QStringLiteral("▾    ") : QStringLiteral("▸    ")) +
-                label);
+                ui_text(label));
             body->setVisible(expanded);
         };
         connect(button, &QPushButton::toggled, body, expand);
         button->setChecked(open);
-        expand(open);
+        bind_ui(button, [expand, button] { expand(button->isChecked()); });
         return fields;
     };
-    auto* basic = section("training", tr("Training settings"), true);
-    auto* form = section("dataset", tr("Dataset"), true);
-    auto* schedule = section("schedule", tr("Refinement schedule"));
-    auto* density = section("density", tr("Densification && pruning"));
-    auto* rates = section("rates", tr("Learning rates"));
-    auto* init = section("initialization", tr("Initialization"));
-    auto* loss = section("loss", tr("Loss && regularization"));
-    auto* render = section("rendering", tr("Rendering"));
-    auto* advanced = section("advanced", tr("Advanced"));
+    auto* basic = section("training", "Training settings", true);
+    auto* form = section("dataset", "Dataset", true);
+    auto* schedule = section("schedule", "Refinement schedule");
+    auto* density = section("density", "Densification && pruning");
+    auto* rates = section("rates", "Learning rates");
+    auto* init = section("initialization", "Initialization");
+    auto* loss = section("loss", "Loss && regularization");
+    auto* render = section("rendering", "Rendering");
+    auto* advanced = section("advanced", "Advanced");
     auto* cap = new ParameterEdit(
         *basic,
-        tr("Max Gaussians"),
+        "Max Gaussians",
         "max_gaussians",
-        tr("Growth ceiling. Larger initial point clouds are not truncated."),
+        "Growth ceiling. Larger initial point clouds are not truncated.",
         true,
         true);
-    auto* scene = path_field(*form, tr("Scene"), config_.scene);
-    auto* images = path_field(*form, tr("Images"), config_.images);
-    auto* output = path_field(*form, tr("Output"), config_.output);
+    auto* scene = path_field(*form, "Scene", config_.scene);
+    auto* images = path_field(*form, "Images", config_.images);
+    auto* output = path_field(*form, "Output", config_.output);
     auto* checkpoint =
-        path_field(*form, tr("Checkpoint"), config_.checkpoint, true);
-    auto* link = new QPushButton(tr("Link dataset"), settings_);
-    link->setToolTip(
-        tr("Remember Scene and Images on this computer for an existing output "
-           "folder containing model.ply."));
+        path_field(*form, "Checkpoint", config_.checkpoint, true);
+    auto* link = ui_caption(new QPushButton(settings_), "Link dataset");
+    ui_tip(link,
+           "Remember Scene and Images on this computer for an existing output "
+           "folder containing model.ply.");
     form->addRow(link);
     connect(link, &QPushButton::clicked, this, [=] {
         try {
             link_dataset(output->text().trimmed(),
                          scene->text().trimmed(),
                          images->text().trimmed());
-            set_status(tr("Dataset linked"));
+            set_status("Dataset linked");
         } catch (const std::exception& e) {
-            QMessageBox::warning(
-                this, tr("Dataset"), QString::fromUtf8(e.what()));
+            QMessageBox::warning(this,
+                                 ui_text("Dataset"),
+                                 ui_error(QString::fromUtf8(e.what())));
         }
     });
     auto* steps = new ParameterEdit(
         *basic,
-        tr("Run steps"),
+        "Run steps",
         "steps",
-        tr("Additional iterations. Reset to the full plan for new training, "
-           "or 1,000 additional steps for a checkpoint."),
+        "Additional iterations. Reset to the full plan for new training, "
+        "or 1,000 additional steps for a checkpoint.",
         true,
         false,
         1);
@@ -408,71 +424,77 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     mip->setDecimals(6);
     mip->setRange(0, 1e6);
     mip->setSingleStep(0.1);
-    render->addRow(tr("Mip variance (px²)"), mip);
+    render->addRow(ui_label("Mip variance (px²)"), mip);
     auto* balanced = new QCheckBox(settings_);
-    render->addRow(tr("StopThePop binning"), balanced);
+    render->addRow(ui_label("StopThePop binning"), balanced);
     auto* sh_mode = new QComboBox(settings_);
-    sh_mode->addItems({tr("Preset default"),
-                       tr("FP32"),
-                       tr("FP16 + BF16 Adam"),
-                       tr("FP16 + BF16 Adam, sparse"),
-                       tr("FP16 + compact Adam"),
-                       tr("FP16 + compact Adam, sparse")});
+    ui_item(sh_mode, "Preset default");
+    ui_item(sh_mode, "FP32");
+    ui_item(sh_mode, "FP16 + BF16 Adam");
+    ui_item(sh_mode, "FP16 + BF16 Adam, sparse");
+    ui_item(sh_mode, "FP16 + compact Adam");
+    ui_item(sh_mode, "FP16 + compact Adam, sparse");
 
-    advanced->addRow(tr("Higher SH"), sh_mode);
+    advanced->addRow(ui_label("Higher SH"), sh_mode);
     auto* smooth = new QCheckBox(settings_);
-    render->addRow(tr("3D smoothing"), smooth);
+    render->addRow(ui_label("3D smoothing"), smooth);
     auto* preset = new QComboBox(settings_);
-    for (auto name : preset_names) preset->addItem(QString::fromLatin1(name));
+    for (auto name : preset_names)
+        ui_item(preset, name, QString::fromLatin1(name));
 
     auto* total = new QSpinBox(settings_);
     total->setRange(1, 2147483647);
-    basic->addRow(tr("Plan steps"), total);
+    basic->addRow(ui_label("Plan steps"), total);
     auto* policy = new QComboBox(settings_);
-    policy->addItem(tr("Preset default"));
-    for (auto name : policy_names) policy->addItem(QString::fromLatin1(name));
+    ui_item(policy, "Preset default");
+    for (auto name : policy_names)
+        ui_item(policy, name, QString::fromLatin1(name));
     auto* losses =
         new QLineEdit(QString::fromStdString(config_.losses), settings_);
-    losses->setPlaceholderText(tr("Automatic, or e.g. log_radius=0.0001"));
-    losses->setToolTip(
-        tr("Optional preset followed by comma-separated name=weight overrides. "
+    bind_ui(losses, [losses] {
+        losses->setPlaceholderText(
+            ui_text("Automatic, or e.g. log_radius=0.0001"));
+    });
+    ui_tip(losses,
+           "Optional preset followed by comma-separated name=weight overrides. "
            "Zero disables. Names: exposure, scale, scale_decay (0–1), "
            "gradient, fine, rank, depth, sh, dc, entropy, opacity, log_scale "
            "(per axis), log_radius (RMS radius). Only one log weight may be "
            "positive. MRNF chooses log_radius (0–0.0001) unless preset, "
-           "scale or either log weight is set."));
+           "scale or either log weight is set.");
     auto* exposure = new QComboBox(settings_);
     exposure->setObjectName("exposure_mode");
-    exposure->addItem(tr("Off"), "off");
-    exposure->addItem(tr("Simple"), "simple");
-    exposure->addItem(tr("PPISP"), "ppisp");
-    exposure->addItem(tr("Exposure Correction"), "exposure_correction");
+    ui_item(exposure, "Off", "off");
+    ui_item(exposure, "Simple", "simple");
+    ui_item(exposure, "PPISP", "ppisp");
+    ui_item(exposure, "Exposure Correction", "exposure_correction");
     exposure->setSizeAdjustPolicy(
         QComboBox::AdjustToMinimumContentsLengthWithIcon);
-    exposure->setToolTip(tr(
+    ui_tip(
+        exposure,
         "Simple learns one gain per image. PPISP also learns color, lens "
         "shading and response. Exposure Correction replaces the response curve "
-        "with a local residual grid. Preview and PLY stay uncorrected."));
-    loss->addRow(tr("Exposure"), exposure);
+        "with a local residual grid. Preview and PLY stay uncorrected.");
+    loss->addRow(ui_label("Exposure"), exposure);
     auto* grid = new QSpinBox(settings_);
     grid->setObjectName("grid_start");
     grid->setRange(1, 2147483647);
     grid->setValue(1000);
-    grid->setToolTip(
-        tr("First step with the 16 × 16 × 8 residual grid. For shorter runs, "
-           "choose a step within the plan."));
-    loss->addRow(tr("Grid start"), grid);
+    ui_tip(grid,
+           "First step with the 16 × 16 × 8 residual grid. For shorter runs, "
+           "choose a step within the plan.");
+    loss->addRow(ui_label("Grid start"), grid);
     auto* weight = new QDoubleSpinBox(settings_);
     weight->setDecimals(9);
     weight->setRange(0, 1e9);
     weight->setSingleStep(.001);
-    weight->setSpecialValueText(tr("Off"));
+    bind_ui(weight, [weight] { weight->setSpecialValueText(ui_text("Off")); });
     weight->setKeyboardTracking(false);
-    weight->setToolTip(
-        tr("Regularization of per-image log gain. Zero disables exposure "
-           "optimization."));
-    loss->addRow(tr("Simple weight"), weight);
-    loss->addRow(tr("Loss weights"), losses);
+    ui_tip(weight,
+           "Regularization of per-image log gain. Zero disables exposure "
+           "optimization.");
+    loss->addRow(ui_label("Simple weight"), weight);
+    loss->addRow(ui_label("Loss weights"), losses);
     auto set_exposure = [=](double value) {
         auto spec = losses->text().trimmed();
         auto fields = spec.isEmpty() ? QStringList{} : spec.split(',');
@@ -505,37 +527,40 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     });
     connect(weight, &QDoubleSpinBox::valueChanged, settings_, set_exposure);
     auto* sampling = new QComboBox(settings_);
-    sampling->addItems({"error", "opacity"});
-    density->addRow(tr("MCMC sampling"), sampling);
+    ui_item(sampling, "Error", "error");
+    ui_item(sampling, "Opacity", "opacity");
+    density->addRow(ui_label("MCMC sampling"), sampling);
     auto* noise = new QComboBox(settings_);
-    noise->addItems({tr("Preset default"), tr("On"), tr("Off")});
+    ui_item(noise, "Preset default");
+    ui_item(noise, "On");
+    ui_item(noise, "Off");
 
     auto* seed = new QSpinBox(settings_);
     seed->setRange(0, 2147483647);
-    advanced->addRow(tr("Training seed"), seed);
+    advanced->addRow(ui_label("Training seed"), seed);
     auto* benchmark = new QCheckBox(settings_);
-    advanced->addRow(tr("Benchmark"), benchmark);
+    advanced->addRow(ui_label("Benchmark"), benchmark);
     auto* memory = new QSpinBox(settings_);
     memory->setRange(0, 2147483647);
-    memory->setSpecialValueText(tr("Auto"));
-    advanced->addRow(tr("Refine budget (MiB)"), memory);
-    advanced->addRow(tr("Position noise"), noise);
+    bind_ui(memory, [memory] { memory->setSpecialValueText(ui_text("Auto")); });
+    advanced->addRow(ui_label("Refine budget (MiB)"), memory);
+    advanced->addRow(ui_label("Position noise"), noise);
 
     auto* abs_gradient = new QCheckBox(settings_);
-    density->addRow(tr("AbsGS"), abs_gradient);
+    density->addRow(ui_label("AbsGS"), abs_gradient);
     auto* interval = new QSpinBox(settings_);
     interval->setRange(1, 1000000000);
-    advanced->addRow(tr("Preview interval"), interval);
-    basic->insertRow(0, tr("Preset"), preset);
-    density->insertRow(0, tr("Density policy"), policy);
-    benchmark->setToolTip(tr("Hold out every eighth view"));
+    advanced->addRow(ui_label("Preview interval"), interval);
+    basic->insertRow(0, ui_label("Preset"), preset);
+    density->insertRow(0, ui_label("Density policy"), policy);
+    ui_tip(benchmark, "Hold out every eighth view");
 
-    total->setToolTip(tr("Full schedule length across runs"));
-    interval->setToolTip(tr("Publish a preview every N iterations"));
-    balanced->setToolTip(tr("Pixel-center culling and warp load balancing"));
-    smooth->setToolTip(tr("Smooth using training cameras"));
-    abs_gradient->setToolTip(tr("Absolute pixel gradients"));
-    mip->setToolTip(tr("2D filter variance in pixels squared, zero disables"));
+    ui_tip(total, "Full schedule length across runs");
+    ui_tip(interval, "Publish a preview every N iterations");
+    ui_tip(balanced, "Pixel-center culling and warp load balancing");
+    ui_tip(smooth, "Smooth using training cameras");
+    ui_tip(abs_gradient, "Absolute pixel gradients");
+    ui_tip(mip, "2D filter variance in pixels squared, zero disables");
     const std::map<ParameterGroup, QFormLayout*> groups{
         {ParameterGroup::Schedule, schedule},
         {ParameterGroup::Density, density},
@@ -545,14 +570,14 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
     std::array<ParameterEdit*, std::size(training_parameters)> edits{};
     for (size_t i = 0; i < edits.size(); ++i) {
         const auto& field = training_parameters[i];
-        edits[i] = new ParameterEdit(
-            *groups.at(field.group),
-            tr(field.label),
-            field.name,
-            tr(field.help) + (field.scheduled_only
-                                  ? tr(" Select a non-legacy preset.")
-                                  : QString()),
-            field.integer());
+        edits[i] = new ParameterEdit(*groups.at(field.group),
+                                     field.label,
+                                     field.name,
+                                     field.help,
+                                     field.integer(),
+                                     false,
+                                     0,
+                                     field.scheduled_only);
     }
     dataset_state_ = [=] {
         return QJsonObject{{"scene_path", scene->text()},
@@ -596,9 +621,10 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
             {"exposure", weight->value()},
             {"exposure_mode", mode_name()},
             {"grid_start", grid->value()},
-            {"preset", preset->currentText()},
+            {"preset", preset->currentData().toString()},
             {"total_steps",
-             preset->currentText() == "legacy" ? 0 : total->value()}};
+             preset->currentData().toString() == "legacy" ? 0
+                                                          : total->value()}};
         for (size_t i = 0; i < edits.size(); ++i)
             result[training_parameters[i].name] = edits[i]->displayed();
         return result;
@@ -611,10 +637,21 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         for (size_t i = 0; i < edits.size(); ++i)
             edits[i]->refresh(progress.parameters[i], false, true);
         const QSignalBlocker preset_block(preset), total_block(total);
-        preset->setCurrentText(QString::fromStdString(progress.preset));
+        preset->setCurrentIndex(
+            preset->findData(QString::fromStdString(progress.preset)));
         if (progress.total_steps)
             total->setValue(static_cast<int>(progress.total_steps));
     };
+    const auto start_text = [=] {
+        start_->setText(!checkpoint->text().trimmed().isEmpty()
+                            ? ui_text("▶   Resume training")
+                            : ui_text("▶   Start training"));
+        start_->setToolTip(
+            start_->isEnabled()
+                ? QString()
+                : ui_text("Select scene, images and output folders to start"));
+    };
+    bind_ui(start_, start_text);
     validate_ = [=] {
         mip->setEnabled(checkpoint->text().trimmed().isEmpty());
         balanced->setEnabled(mip->isEnabled());
@@ -623,7 +660,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         policy->setEnabled(mip->isEnabled());
         losses->setEnabled(mip->isEnabled());
         preset->setEnabled(mip->isEnabled());
-        auto kind = parse_preset(preset->currentText().toStdString());
+        auto kind =
+            parse_preset(preset->currentData().toString().toStdString());
         total->setEnabled(mip->isEnabled() && kind != TrainingPreset::Legacy);
         const bool resume = !checkpoint->text().trimmed().isEmpty();
         steps->refresh(resume                           ? 1000
@@ -667,7 +705,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         }
         auto effective =
             (policy->currentIndex()
-                 ? parse_density_policy(policy->currentText().toStdString())
+                 ? parse_density_policy(
+                       policy->currentData().toString().toStdString())
                  : defaults.density_policy);
         bool maps = uses_maps(effective);
         sampling->setEnabled(mip->isEnabled() && kind == TrainingPreset::Mcmc &&
@@ -680,15 +719,10 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         link->setVisible(
             !output->text().isEmpty() &&
             QFileInfo(QDir(output->text()).filePath("model.ply")).isFile());
-        start_->setText(resume ? tr("▶   Resume training")
-                               : tr("▶   Start training"));
         start_->setEnabled(!active() && !scene->text().trimmed().isEmpty() &&
                            !images->text().trimmed().isEmpty() &&
                            !output->text().trimmed().isEmpty());
-        start_->setToolTip(
-            start_->isEnabled()
-                ? QString()
-                : tr("Select scene, images and output folders to start"));
+        start_text();
     };
     cap->changed = validate_;
     for (auto* edit : edits) edit->changed = validate_;
@@ -728,7 +762,8 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         if (!checkpoint->text().trimmed().isEmpty())
             throw std::invalid_argument(
                 "Resume restores parameters from the checkpoint");
-        const auto name = args.value("preset").toString(preset->currentText());
+        const auto name =
+            args.value("preset").toString(preset->currentData().toString());
         const auto kind = parse_preset(name.toStdString());
         const auto length = args.value("total_steps").toInteger(total->value());
         if (length > 2147483647 ||
@@ -787,7 +822,7 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
         display_exposure(exposure_name(options), options.exposure);
         if (args.contains("exposure_mode")) set_exposure(options.exposure);
         const QSignalBlocker preset_block(preset), total_block(total);
-        preset->setCurrentText(name);
+        preset->setCurrentIndex(preset->findData(name));
         total->setValue(static_cast<int>(length));
         cap->load(limit);
         for (size_t i = 0; i < edits.size(); ++i)
@@ -804,13 +839,12 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                                   : std::nullopt);
         total->setValue(static_cast<int>(
             config_.total_steps ? config_.total_steps : 30000));
-        preset->setCurrentText(QString::fromStdString(config_.preset));
-        policy->setCurrentIndex(0);
-        policy->setCurrentText(QString::fromStdString(config_.density_policy));
-        sampling->setCurrentText(
-            config_.mcmc_sampling.empty()
-                ? "error"
-                : QString::fromStdString(config_.mcmc_sampling));
+        preset->setCurrentIndex(
+            preset->findData(QString::fromStdString(config_.preset)));
+        policy->setCurrentIndex(std::max(
+            0,
+            policy->findData(QString::fromStdString(config_.density_policy))));
+        sampling->setCurrentIndex(config_.mcmc_sampling == "opacity" ? 1 : 0);
         noise->setCurrentIndex(
             config_.position_noise ? (*config_.position_noise ? 1 : 2) : 0);
         sh_mode->setCurrentIndex(0);
@@ -873,16 +907,17 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
                 config.exposure_mode = mode_name().toStdString();
                 if (mode_name() == "exposure_correction")
                     config.grid_start = grid->value();
-                config.preset = preset->currentText().toStdString();
+                config.preset = preset->currentData().toString().toStdString();
                 if (total->isEnabled())
                     config.total_steps = static_cast<uint64_t>(total->value());
                 if (policy->currentIndex())
-                    config.density_policy = policy->currentText().toStdString();
+                    config.density_policy =
+                        policy->currentData().toString().toStdString();
                 config.abs_gradient =
                     abs_gradient->isEnabled() && abs_gradient->isChecked();
                 if (sampling->isEnabled())
                     config.mcmc_sampling =
-                        sampling->currentText().toStdString();
+                        sampling->currentData().toString().toStdString();
                 if (noise->isEnabled() && noise->currentIndex())
                     config.position_noise = noise->currentIndex() == 1;
                 if (auto limit = cap->value())
@@ -895,8 +930,9 @@ void TrainingPanel::build_form(QVBoxLayout* layout) {
             }
             launch(std::move(config), static_cast<uint64_t>(interval->value()));
         } catch (const std::exception& error) {
-            QMessageBox::warning(
-                this, tr("Training"), QString::fromUtf8(error.what()));
+            QMessageBox::warning(this,
+                                 ui_text("Training"),
+                                 ui_error(QString::fromUtf8(error.what())));
         }
     });
 }
@@ -941,13 +977,13 @@ QString TrainingPanel::launch(ColmapTrainingConfig config,
     start_->hide();
     stop_->show();
     for (auto* label : {model_iteration_, loss_, gaussians_, density_})
-        label->setText(tr("—"));
+        label->setText(ui_text("—"));
     config_ = std::move(config);
     restored_shown_ = false;
     publish_every_ = publish_every;
     sync_form_();
     for (auto* form : forms_) form->setEnabled(false);
-    set_status(tr("Loading scene…"));
+    set_status("Loading scene…");
     stop_->setEnabled(true);
     if (busy_changed) busy_changed(true);
     timer_->start();
@@ -1000,12 +1036,12 @@ TrainingTask TrainingPanel::stop(const QString& id) {
     if (!current.can_stop || !session_->stop()) return task(id);
     task_.stopping = true;
     stop_->setEnabled(false);
-    set_status(tr("Stopping…"));
+    set_status("Stopping…");
     return task(id);
 }
 
 void TrainingPanel::show_static_model(const QString& path) {
-    model_iteration_->setText(tr("—"));
+    model_iteration_->setText(ui_text("—"));
     const QFileInfo model(path);
     if (model.fileName() == "model.ply")
         fill_dataset_({}, model.absolutePath());
@@ -1020,6 +1056,82 @@ void TrainingPanel::show_dataset(const QString& sparse) {
 void TrainingPanel::shutdown() {
     timer_->stop();
     session_.reset();
+}
+
+void TrainingPanel::render_metrics(const TrainingProgress& progress) {
+    if (progress.target)
+        gaussians_->setToolTip(
+            ui_text("Growth ceiling: %1").arg(progress.max_gaussians));
+    if (progress.evaluation) {
+        const auto& e = *progress.evaluation;
+        auto scores = [](const QString& label, double psnr, double ssim) {
+            return ui_text("%1   PSNR %2 dB   SSIM %3")
+                .arg(label)
+                .arg(psnr, 0, 'f', 2)
+                .arg(ssim, 0, 'f', 4);
+        };
+        evaluation_->setText(
+            scores(e.corrected ? ui_text("Corrected") : ui_text("Raw"),
+                   e.psnr,
+                   e.ssim));
+        auto details = ui_text("Step %1 · Held-out views %2")
+                           .arg(e.iteration)
+                           .arg(e.views);
+        if (e.corrected) {
+            details += "\n" + scores(ui_text("Raw"), e.raw_psnr, e.raw_ssim);
+            details += ui_text(
+                "\nCorrected scores use RGB8 and complete SSIM "
+                "windows.\nRaw scores use float RGB and include "
+                "image borders.");
+        }
+        evaluation_->setToolTip(details);
+        evaluation_->show();
+    }
+    if (progress.loss) {
+        density_->show();
+        loss_->setText(QString::number(*progress.loss, 'g', 5));
+        QString details = ui_text("Photometric %1, gain %2")
+                              .arg(progress.photometric)
+                              .arg(progress.gain);
+        for (auto f : loss_fields)
+            if ((progress.weights.*f.value > 0 ||
+                 progress.terms.*f.value != 0) &&
+                f.value != &LossWeights::scale_decay)
+                details +=
+                    QString("\n%1 %2").arg(f.name).arg(progress.terms.*f.value);
+        loss_->setToolTip(details);
+        density_->setText(ui_text("Clone %1   Split %2   Prune %3   Move %4")
+                              .arg(progress.cloned)
+                              .arg(progress.split)
+                              .arg(progress.pruned)
+                              .arg(progress.relocated));
+        density_->setToolTip(
+            ui_text("Candidates %1, exchanged %2, refilled %3, "
+                    "appended %4, retired %5")
+                .arg(progress.candidates)
+                .arg(progress.exchanged)
+                .arg(progress.refilled)
+                .arg(progress.appended)
+                .arg(progress.retired));
+        if (progress.memory.row_bytes)
+            density_->setToolTip(
+                density_->toolTip() +
+                ui_text("\nLast Refine: appended %1 of %2, limit %3, capacity "
+                        "%4")
+                    .arg(progress.last_appended)
+                    .arg(progress.memory.requested)
+                    .arg(QString::fromLatin1(progress.memory.limit))
+                    .arg(progress.memory.capacity));
+        if (progress.igs_target)
+            density_->setToolTip(
+                density_->toolTip() +
+                ui_text("\nIGS+ target %1, recovery %2, edge fallback %3, "
+                        "uniform fallback %4")
+                    .arg(progress.igs_target)
+                    .arg(progress.igs_recovery ? ui_text("yes") : ui_text("no"))
+                    .arg(progress.edge_fallback)
+                    .arg(progress.uniform_fallback));
+    }
 }
 
 void TrainingPanel::tick() {
@@ -1042,95 +1154,27 @@ void TrainingPanel::tick() {
                 config_.steps - std::min(remaining, config_.steps);
             progress_->setValue(
                 static_cast<int>(1000.0 * done / config_.steps));
-            training_iteration_->setText(tr("%1 / %2    ·    %3%")
+            training_iteration_->setText(ui_text("%1 / %2    ·    %3%")
                                              .arg(progress.iteration)
                                              .arg(progress.target)
                                              .arg(progress_->value() / 10));
             gaussians_->setText(QString::number(progress.gaussians));
-            gaussians_->setToolTip(
-                tr("Growth ceiling: %1").arg(progress.max_gaussians));
         }
         if (displayed) model_iteration_->setText(QString::number(*displayed));
-        if (progress.evaluation) {
-            const auto& e = *progress.evaluation;
-            auto scores = [](const QString& label, double psnr, double ssim) {
-                return tr("%1   PSNR %2 dB   SSIM %3")
-                    .arg(label)
-                    .arg(psnr, 0, 'f', 2)
-                    .arg(ssim, 0, 'f', 4);
-            };
-            evaluation_->setText(scores(
-                e.corrected ? tr("Corrected") : tr("Raw"), e.psnr, e.ssim));
-            auto details =
-                tr("Step %1 · Held-out views %2").arg(e.iteration).arg(e.views);
-            if (e.corrected) {
-                details += "\n" + scores(tr("Raw"), e.raw_psnr, e.raw_ssim);
-                details +=
-                    tr("\nCorrected scores use RGB8 and complete SSIM "
-                       "windows.\nRaw scores use float RGB and include "
-                       "image borders.");
-            }
-            evaluation_->setToolTip(details);
-            evaluation_->show();
-        }
-        if (progress.loss) {
-            chart_->append(progress.iteration, *progress.loss);
-            density_->show();
-            loss_->setText(QString::number(*progress.loss, 'g', 5));
-            QString details = tr("Photometric %1, gain %2")
-                                  .arg(progress.photometric)
-                                  .arg(progress.gain);
-            for (auto f : loss_fields)
-                if ((progress.weights.*f.value > 0 ||
-                     progress.terms.*f.value != 0) &&
-                    f.value != &LossWeights::scale_decay)
-                    details += QString("\n%1 %2").arg(f.name).arg(
-                        progress.terms.*f.value);
-            loss_->setToolTip(details);
-            density_->setText(tr("Clone %1   Split %2   Prune %3   Move %4")
-                                  .arg(progress.cloned)
-                                  .arg(progress.split)
-                                  .arg(progress.pruned)
-                                  .arg(progress.relocated));
-            density_->setToolTip(tr("Candidates %1, exchanged %2, refilled %3, "
-                                    "appended %4, retired %5")
-                                     .arg(progress.candidates)
-                                     .arg(progress.exchanged)
-                                     .arg(progress.refilled)
-                                     .arg(progress.appended)
-                                     .arg(progress.retired));
-            if (progress.memory.row_bytes)
-                density_->setToolTip(
-                    density_->toolTip() +
-                    tr("\nLast Refine: appended %1 of %2, limit %3, capacity "
-                       "%4")
-                        .arg(progress.last_appended)
-                        .arg(progress.memory.requested)
-                        .arg(QString::fromLatin1(progress.memory.limit))
-                        .arg(progress.memory.capacity));
-            if (progress.igs_target)
-                density_->setToolTip(
-                    density_->toolTip() +
-                    tr("\nIGS+ target %1, recovery %2, edge fallback %3, "
-                       "uniform fallback %4")
-                        .arg(progress.igs_target)
-                        .arg(progress.igs_recovery ? tr("yes") : tr("no"))
-                        .arg(progress.edge_fallback)
-                        .arg(progress.uniform_fallback));
-        }
+        if (progress.loss) chart_->append(progress.iteration, *progress.loss);
+        render_metrics(progress);
         switch (progress.phase) {
             case TrainingPhase::Loading:
                 break;
             case TrainingPhase::Running:
-                if (!current.stopping) set_status(tr("Training"));
+                if (!current.stopping) set_status("Training");
                 break;
             case TrainingPhase::PublishingFinal:
-                if (!current.stopping)
-                    set_status(tr("Publishing final model…"));
+                if (!current.stopping) set_status("Publishing final model…");
                 break;
             case TrainingPhase::Saving:
                 stop_->setEnabled(false);
-                set_status(tr("Saving model and checkpoint…"));
+                set_status("Saving model and checkpoint…");
                 break;
             case TrainingPhase::Complete: {
                 artifacts_->setToolTip(current.model_path + "\n" +
@@ -1138,34 +1182,38 @@ void TrainingPanel::tick() {
                 stop_->setEnabled(false);
                 if (!current.waiting_for_preview) {
                     artifacts_->show();
-                    set_status(tr("Complete"));
+                    set_status("Complete");
                     const auto timing = viewport_.preview_timing();
+                    qInfo().noquote() << ui_text(
+                                             "Training complete. Displayed "
+                                             "model iteration %1 "
+                                             "· %2 Gaussians · cloned %3, "
+                                             "split %4, pruned %5")
+                                             .arg(*displayed)
+                                             .arg(progress.gaussians)
+                                             .arg(progress.cloned)
+                                             .arg(progress.split)
+                                             .arg(progress.pruned);
                     qInfo().noquote()
-                        << tr("Training complete. Displayed model iteration %1 "
-                              "· %2 Gaussians · cloned %3, split %4, pruned %5")
-                               .arg(*displayed)
-                               .arg(progress.gaussians)
-                               .arg(progress.cloned)
-                               .arg(progress.split)
-                               .arg(progress.pruned);
-                    qInfo().noquote()
-                        << tr("%1 steps/s · %2 presented frames/s · %3 ms mean "
-                              "publication to present")
+                        << ui_text(
+                               "%1 steps/s · %2 presented frames/s · %3 ms "
+                               "mean "
+                               "publication to present")
                                .arg(progress.steps_per_second, 0, 'f', 1)
                                .arg(timing.frames_per_second, 0, 'f', 1)
                                .arg(timing.mean_publication_ms, 0, 'f', 1);
                     finish(current);
                 } else {
-                    set_status(tr("Saved · waiting for final preview"));
+                    set_status("Saved · waiting for final preview");
                 }
                 break;
             }
             case TrainingPhase::Stopped:
-                set_status(tr("Stopped"));
+                set_status("Stopped");
                 finish(current);
                 break;
             case TrainingPhase::Failed:
-                set_status(QString::fromStdString(progress.error));
+                set_status(QString::fromStdString(progress.error), true);
                 qWarning().noquote() << QString::fromStdString(progress.error);
                 finish(current);
                 break;
@@ -1180,7 +1228,7 @@ void TrainingPanel::fail(const QString& error) {
     failed.progress.phase = TrainingPhase::Failed;
     failed.progress.error = error.toStdString();
     failed.can_stop = failed.waiting_for_preview = false;
-    set_status(error);
+    set_status(error, true);
     qWarning().noquote() << error;
     finish(std::move(failed));
 }
@@ -1202,16 +1250,31 @@ void TrainingPanel::finish(TrainingTask task) {
     if (busy_changed) busy_changed(false);
 }
 
-void TrainingPanel::set_status(const QString& text) {
+void TrainingPanel::set_status(const QString& source, bool error) {
+    status_source_ = source;
+    status_error_ = error;
+    render_status();
+    if (status_changed) status_changed();
+}
+
+QString TrainingPanel::status_label() const {
+    return status_error_ ? ui_error(status_source_)
+                         : ui_text(status_source_.toUtf8().constData());
+}
+
+QString TrainingPanel::status_text() const {
+    const auto text = status_label();
+    return training_iteration_->text().isEmpty()
+               ? text
+               : ui_text("%1    ·    %2    ·    %3 Gaussians")
+                     .arg(
+                         text, training_iteration_->text(), gaussians_->text());
+}
+
+void TrainingPanel::render_status() {
+    const auto text = status_label();
     state_->setText(text);
     state_->setToolTip(text);
-    if (status_changed)
-        status_changed(training_iteration_->text().isEmpty()
-                           ? text
-                           : tr("%1    ·    %2    ·    %3 Gaussians")
-                                 .arg(text,
-                                      training_iteration_->text(),
-                                      gaussians_->text()));
 }
 
 }  // namespace zsplat::viewer
