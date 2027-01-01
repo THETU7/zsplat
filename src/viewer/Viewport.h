@@ -55,6 +55,15 @@ public:
     int64_t model_count() const { return model_count_; }
     int model_degree() const { return model_degree_; }
     std::function<void()> model_changed;
+    struct Pick {
+        QVector3D position;
+        float depth;
+    };
+    // Top-left origin, [0, 1) on both axes. Only samples a presented frame.
+    std::optional<Pick> pick(QPointF normalized);
+    void set_pivot(QVector3D position, bool animate = true);
+    QVector3D pivot() const { return pivot_; }
+    bool centering() const { return centering_; }
     void orbit(double yaw_degrees, double pitch_degrees);
     void pan(double dx_pixels, double dy_pixels);
     void zoom(double factor);
@@ -90,6 +99,7 @@ protected:
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
@@ -100,6 +110,7 @@ private:
     void update_bounds(const zt::Tensor& points);
     void update_guides();
     void free_camera();
+    void update_centering();
     PinholeCamera camera(uint32_t width, uint32_t height) const;
 
     std::unique_ptr<FramePresenter> presenter_;
@@ -121,9 +132,15 @@ private:
     QQuaternion orientation_;
     QVector3D model_center_;
     QVector3D pivot_;
+    // Position of pivot_ in camera space. For off-axis COLMAP intrinsics
+    // the ray through the middle of the viewport differs from the Z axis.
+    QVector3D offset_{0, 0, 3};
+    QVector3D start_offset_, end_offset_;
+    bool centering_ = false;
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> center_start_;
     QPointF pointer_;
     float model_radius_ = 1;
-    float distance_ = 3;
     DisplaySettings display_;
     ViewportOverlay overlay_;
     bool tool_pressed_ = false;

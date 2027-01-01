@@ -115,6 +115,82 @@ def check_evaluation(client, state, corrected):
                 assert math.isclose(float(summary[metric]), mean, rel_tol=1e-7)
 
 
+def check_pivot(client):
+    # A hidden viewport has no draw loop to advance a glide.
+    if not client.call("viewer.get_state")["viewport_exposed"]:
+        result = client.call("camera.set_pivot", position=[1, 0, 0])
+        assert result["applied"] and not result["camera"]["centering"]
+        assert result["camera"]["pivot"] == [1, 0, 0]
+        client.call("camera.frame_model")
+
+    # A symmetric pair gives a known off-axis target and an empty center.
+    fields = ("x y z f_dc_0 f_dc_1 f_dc_2 opacity scale_0 scale_1 scale_2 "
+              "rot_0 rot_1 rot_2 rot_3").split()
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "pair.ply"
+        with path.open("wb") as out:
+            out.write(b"ply\nformat binary_little_endian 1.0\nelement vertex 2\n")
+            for name in fields:
+                out.write(f"property float {name}\n".encode())
+            out.write(b"end_header\n")
+            for x in (-1, 1):
+                out.write(struct.pack("<14f", x, 0, 0, 0, 0, 0, 9, -2, -2, -2, 1, 0, 0, 0))
+        client.call("scene.open_ply", path=str(path))
+
+    pick, center = "viewport.pick", "camera.set_pivot"
+    for invalid in ({}, {"x": 0}, {"position": [1, 2]}, {"position": [1, "2", 3]},
+                    {"position": [1, 2, 3], "x": 0}, {"position": [1e100, 2, 3]}):
+        client.call(center, error="invalid_argument", **invalid)
+    for tool in (pick, center):
+        for x, y in ((-1, 0), (0, 1)):
+            client.call(tool, x=x, y=y, error="invalid_argument")
+
+    for scale in (1, 0.5):
+        client.call("viewport.set_rendering", render_scale=scale)
+        frame, _ = client.capture()
+        original = client.call("viewer.get_state")["camera"]
+        assert not client.call(pick, x=0.5, y=0.5)["hit"]
+        miss = client.call(center, x=0.5, y=0.5)
+        assert not miss["applied"] and miss["camera"] == original
+        k = original["intrinsics"]
+        distance = original["translation"][2]
+        point = dict(x=(k["cx"] + k["fx"] / distance) / k["width"], y=0.5)
+        hit = client.call(pick, **point)
+        assert hit["hit"] and hit["frame_id"] >= frame["frame_id"]
+        assert math.isclose(hit["depth"], distance)
+        assert math.dist(hit["position"], [1, 0, 0]) <= distance / (k["fx"] * scale)
+        moved = client.call(center, animate=False, **point)
+        camera = moved["camera"]
+        assert moved["applied"] and not camera["centering"]
+        assert camera["pivot"] == hit["position"]
+        assert camera["rotation_wxyz"] == original["rotation_wxyz"]
+        assert math.isclose(camera["translation"][2], distance)
+        assert math.isclose(camera["translation"][0], -hit["position"][0])
+        assert client.call("camera.frame_model")["camera"] == original
+
+    client.call("viewport.set_rendering", render_scale=1)
+    target = [1, 0, 0]
+    assert client.call(center, position=target)["camera"]["centering"]
+    deadline = time.monotonic() + 3
+    while (camera := client.call("viewer.get_state")["camera"])["centering"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert camera["pivot"] == target
+    camera = client.call("camera.orbit", yaw_degrees=30, pitch_degrees=10)["camera"]
+    # R * [1, 0, 0] + t must stay on the optical axis at the same distance.
+    w, x, y, z = camera["rotation_wxyz"]
+    tx, ty, tz = camera["translation"]
+    view = [1 - 2 * (y*y + z*z) + tx, 2 * (x*y + w*z) + ty, 2 * (x*z - w*y) + tz]
+    assert math.dist(view, [0, 0, distance]) < 1e-5
+    for command, args in (("camera.orbit", dict(yaw_degrees=4, pitch_degrees=6)),
+                          ("camera.pan", dict(dx_pixels=2, dy_pixels=3)),
+                          ("camera.zoom", dict(factor=0.9))):
+        client.call("camera.frame_model")
+        assert client.call(center, position=target)["camera"]["centering"]
+        assert not client.call(command, **args)["camera"]["centering"]
+    assert client.call("camera.frame_model")["camera"] == original
+
+
 def check_language(client):
     before = client.call("viewer.get_state")
     try:
@@ -401,7 +477,8 @@ def main():
     assert {"scene.open_ply", "scene.open_colmap", "camera.list", "camera.jump_to",
             "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
             "viewer.get_state", "viewer.set_language", "viewport.set_guides",
-            "viewport.capture"} <= tools
+            "viewport.capture", "viewport.pick", "camera.set_pivot"} <= tools
+    check_pivot(client)
     client.call("scene.open_ply", path=str(args.ply.resolve()))
     state = client.call("viewer.get_state")
     assert not state["workspace"]["welcome"] and state["mip_variance"] == 0

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <QAction>
@@ -47,6 +48,22 @@
 
 namespace zsplat::viewer {
 namespace {
+
+QJsonArray coordinates(QVector3D point) {
+    return {point.x(), point.y(), point.z()};
+}
+
+QVector3D world_point(const QJsonArray& xyz) {
+    // The MCP array schema enforces three finite numbers before dispatch.
+    QVector3D point;
+    for (int i = 0; i < 3; ++i) {
+        auto value = xyz.at(i).toDouble();
+        if (std::abs(value) > std::numeric_limits<float>::max())
+            throw std::invalid_argument("Position exceeds the camera range");
+        point[i] = static_cast<float>(value);
+    }
+    return point;
+}
 
 QJsonValue iteration_value(std::optional<uint64_t> iteration) {
     if (!iteration) return QJsonValue::Null;
@@ -905,6 +922,8 @@ QJsonObject ViewerWindow::state() const {
     const auto& pose = camera.pose();
     const QJsonObject camera_state{
         {"camera_id", selected_camera_id()},
+        {"pivot", coordinates(viewport_->pivot())},
+        {"centering", viewport_->centering()},
         {"rotation_wxyz",
          QJsonArray{pose.rotation_wxyz[0],
                     pose.rotation_wxyz[1],
@@ -1172,6 +1191,53 @@ void ViewerWindow::register_tools(McpServer& server) {
         [this](const auto&) {
             viewport_->frame_model();
             return state();
+        });
+    const auto pick = [this](const QJsonObject& args) {
+        return viewport_->pick(
+            {args.value("x").toDouble(), args.value("y").toDouble()});
+    };
+    add(
+        "viewport.pick",
+        "Read median depth and world position from the presented viewport. "
+        "After changing the view, await viewport.capture first.",
+        {{"x", "number", "Normalized viewport X from left, 0 <= x < 1"},
+         {"y", "number", "Normalized viewport Y from top, 0 <= y < 1"}},
+        [this, pick](const auto& args) {
+            const auto sample = pick(args);
+            QJsonObject result{
+                {"hit", sample.has_value()},
+                {"frame_id", iteration_value(viewport_->frame_id())}};
+            if (sample) {
+                result["position"] = coordinates(sample->position);
+                result["depth"] = sample->depth;
+            }
+            return result;
+        },
+        false);
+    add("camera.set_pivot",
+        "Center the orbit on either a viewport point (x and y) or a world "
+        "position. Background leaves the camera unchanged. Poll "
+        "camera.centering in viewer.get_state until false.",
+        {{"x", "number", "Normalized viewport X from left, 0 <= x < 1", false},
+         {"y", "number", "Normalized viewport Y from top, 0 <= y < 1", false},
+         {"position", "array", "World coordinates [x, y, z]", false, 0, 3},
+         {"animate", "boolean", "Glide to the target (default true)", false}},
+        [this, pick](const auto& args) {
+            const bool world = args.contains("position");
+            if (args.contains("x") == world || args.contains("y") == world)
+                throw std::invalid_argument(
+                    "Specify either x and y or position");
+            std::optional<QVector3D> target;
+            if (world)
+                target = world_point(args.value("position").toArray());
+            else if (auto sample = pick(args))
+                target = sample->position;
+            if (target)
+                viewport_->set_pivot(*target,
+                                     args.value("animate").toBool(true));
+            auto result = state();
+            result["applied"] = target.has_value();
+            return result;
         });
     add("camera.orbit",
         "Orbit the live camera around its pivot.",

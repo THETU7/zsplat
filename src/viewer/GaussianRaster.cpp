@@ -697,7 +697,7 @@ std::vector<float> GaussianRaster::read_rgb() {
 void GaussianRaster::set_overlay(const void* data, VkDeviceSize bytes) {
     overlay_rects_ = {};
     if (!bytes) return;
-    static_assert(sizeof(overlay_rects_) == 32);
+    static_assert(sizeof(overlay_rects_) == 48);
     ZT_CHECK(bytes >= sizeof(overlay_rects_), "Missing overlay rectangles");
     std::memcpy(overlay_rects_.data(), data, sizeof(overlay_rects_));
     if (bytes > overlay_pixels_.size()) {

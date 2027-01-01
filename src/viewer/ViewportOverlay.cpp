@@ -118,6 +118,13 @@ int ViewportOverlay::hit(QPoint point) const {
     return (point.y() - tools_.top() - kInset) / kStep;
 }
 
+void ViewportOverlay::set_marker(QPointF point, float opacity) {
+    if (point == marker_ && opacity == opacity_) return;
+    marker_ = point;
+    opacity_ = opacity;
+    dirty = true;
+}
+
 void ViewportOverlay::update(GaussianRaster& raster,
                              QSize size,
                              double scale,
@@ -135,11 +142,20 @@ void ViewportOverlay::update(GaussianRaster& raster,
         return;
     }
     tools_ = QRect(14, 14, 48, 5 * kStep + 2 * kInset);
+    const QRect canvas(QPoint(), size);
+    QRect marker;
+    if (opacity_ > 0 && QRectF(canvas).contains(marker_))
+        marker = QRect(marker_.toPoint() - QPoint(10, 10), QSize(21, 21))
+                     .intersected(canvas);
     const QRect rects[] = {
-        tools_, QRect(size.width() - 116, size.height() - 116, 104, 104)};
-    // Two small RGBA images, preceded by their physical screen rectangles.
-    QByteArray data(8 * sizeof(uint32_t), 0);
-    for (int i = 0; i < (compass ? 2 : 1); ++i) {
+        tools_,
+        compass ? QRect(size.width() - 116, size.height() - 116, 104, 104)
+                : QRect(),
+        marker};
+    // Small RGBA images, preceded by their physical screen rectangles.
+    QByteArray data(12 * sizeof(uint32_t), 0);
+    for (int i = 0; i < 3; ++i) {
+        if (rects[i].isEmpty()) continue;
         const auto physical =
             QRect(rects[i].topLeft() * scale, rects[i].size() * scale);
         const uint32_t header[] = {static_cast<uint32_t>(physical.x()),
@@ -154,8 +170,18 @@ void ViewportOverlay::update(GaussianRaster& raster,
         painter.setRenderHint(QPainter::Antialiasing);
         if (i == 0)
             draw_tools(painter, tool, hover);
-        else
+        else if (i == 1)
             draw_compass(painter, orientation);
+        else {
+            painter.setOpacity(opacity_);
+            painter.translate(marker_ - marker.topLeft());
+            painter.setPen(QPen(QColor(0, 0, 0, 180), 4));
+            painter.drawEllipse(QPointF(), 6, 6);
+            painter.setPen(QPen(QColor("#ffdb70"), 2));
+            painter.drawEllipse(QPointF(), 6, 6);
+            painter.setBrush(Qt::white);
+            painter.drawEllipse(QPointF(), 1, 1);
+        }
         painter.end();
         data.append(reinterpret_cast<const char*>(image.constBits()),
                     image.sizeInBytes());

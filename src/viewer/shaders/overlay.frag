@@ -2,14 +2,14 @@
 
 layout(constant_id = 0) const bool srgb_attachment = false;
 layout(set = 0, binding = 8, std430) readonly buffer Overlay {
-    uvec4 rects[2]; // x, y, width, height in swapchain pixels
+    uvec4 rects[3]; // x, y, width, height in swapchain pixels
     uint rgba[];
 };
 layout(location = 0) out vec4 color;
 
 void main() {
     uint offset = 0;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 3; ++i) {
         uvec2 p = uvec2(gl_FragCoord.xy) - rects[i].xy;
         uvec2 size = rects[i].zw;
         if (all(lessThan(p, size))) {

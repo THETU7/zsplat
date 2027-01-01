@@ -141,6 +141,14 @@ bool valid_argument(const QJsonValue& value, const ToolParameter& parameter) {
                    parameter.minimum;
     if (type == "number")
         return value.isDouble() && std::isfinite(value.toDouble());
+    if (type == "array") {
+        const auto array = value.toArray();
+        return value.isArray() && array.size() == parameter.length &&
+               std::all_of(
+                   array.begin(), array.end(), [](const QJsonValue& item) {
+                       return item.isDouble() && std::isfinite(item.toDouble());
+                   });
+    }
     return type == "boolean" && value.isBool();
 }
 
@@ -210,6 +218,11 @@ void McpServer::add_tool(QString name,
                            {"description", parameter.description}};
         if (parameter.type == "integer") schema["minimum"] = parameter.minimum;
         if (parameter.type == "string") schema["minLength"] = parameter.minimum;
+        if (parameter.type == "array") {
+            schema["items"] = QJsonObject{{"type", "number"}};
+            schema["minItems"] = parameter.length;
+            schema["maxItems"] = parameter.length;
+        }
         properties[parameter.name] = schema;
         if (parameter.required) required.append(parameter.name);
     }

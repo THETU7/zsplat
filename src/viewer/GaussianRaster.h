@@ -33,7 +33,7 @@ public:
     // Coordinates are render pixels. Zero means no surface at 50% opacity.
     float read_depth(uint32_t x, uint32_t y);
 
-    // Two VkRect2D headers followed by tightly packed RGBA8 pixels.
+    // Three VkRect2D headers followed by tightly packed RGBA8 pixels.
     void set_overlay(const void* data, VkDeviceSize bytes);
     void create_display(VkRenderPass pass, bool srgb);
     void release_display();
@@ -73,7 +73,7 @@ private:
     Buffer camera_, model_, projected_, bins_, merge_bins_, counter_,
         counter_readback_;
     Buffer image_, guides_, radix_scratch_, overlay_pixels_;
-    std::array<VkRect2D, 2> overlay_rects_{};
+    std::array<VkRect2D, 3> overlay_rects_{};
     DeviceObject<VkDescriptorSetLayout, vkDestroyDescriptorSetLayout>
         descriptors_;
     DeviceObject<VkDescriptorPool, vkDestroyDescriptorPool> pool_;

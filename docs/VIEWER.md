@@ -80,7 +80,7 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | 能力 | 工具 |
 | --- | --- |
 | 场景 | `scene.open_ply`、`scene.open_colmap` |
-| 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.set_guides`、`viewport.capture` |
+| 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`camera.set_pivot`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.pick`、`viewport.set_guides`、`viewport.capture` |
 | 训练与续训 | `training.start`、`training.stop`、`training.get_status`、`training.get_loss_history`、`training.open_output` |
 | 训练面板 | `training.link_dataset`、`training.set_parameters`、`viewer.set_training_panel`、`viewer.get_state` |
 
@@ -108,6 +108,24 @@ Agent 调用 `viewer.set_language`，参数 `language` 取 `system`、`zh_CN` �
 `ui_label`、`ui_caption`、`ui_item`、`ui_tip` 绑定到语言变更信号。构建时若有
 Qt Linguist 的 `lrelease` 则生成并嵌入 QM，否则嵌入同一份 TS。两条路径均使用
 单一上下文，不使用复数或消歧义形式。
+
+### 双击设置旋转中心
+
+在视口中左键双击模型，选中的三维点成为新的旋转中心，视图保持朝向和观察距离，
+约 250 毫秒内平滑居中，短暂显示标记。旋转、平移或缩放可以中断过渡。双击背景
+保持原视角，按 `F` 或调用 `camera.frame_model` 恢复整个模型居中。
+
+- `viewport.pick` 和 `camera.set_pivot` 接收视口归一化坐标 `x`、`y`，
+  从左上角向右、向下递增，取值为 `[0, 1)`。截图像素 `(i, j)` 对应
+  `x = (i + 0.5) / width`、`y = (j + 0.5) / height`，不需要再乘显示缩放比例。
+  更改模型、相机或渲染参数后，先等待 `viewport.capture` 成功再拾取。
+- `viewport.pick` 返回 `frame_id` 和 `hit`。命中时还返回相机空间 Z 值 `depth`
+  和世界坐标 `position`（三个数的数组）。所有显示模式均取累计不透明度首次达到
+  0.5 的深度，忽略辅助线。没有可用帧或像素未达到该阈值时，`hit` 为假。
+- `camera.set_pivot` 可以直接传 `position`，此时省略 `x`、`y`。默认平滑居中，
+  `animate=false` 可立即完成。命令返回查看器状态和是否接受目标的 `applied`，
+  屏幕坐标未命中时为假。读取 `viewer.get_state` 的 `camera.pivot` 获取当前中心，
+  `camera.centering` 为假时表示没有进行中的居中过渡。
 
 ### 工作区和性能
 

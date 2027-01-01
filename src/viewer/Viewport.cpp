@@ -409,6 +409,23 @@ public:
         return extent_;
     }
 
+    void invalidate_pick() { presented_.reset(); }
+
+    std::optional<Viewport::Pick> pick(QPointF normalized) {
+        if (!presented_) return std::nullopt;
+        const auto& k = presented_->intrinsics();
+        const auto x = static_cast<uint32_t>(normalized.x() * k.width);
+        const auto y = static_cast<uint32_t>(normalized.y() * k.height);
+        const float z = raster_.read_depth(x, y);
+        if (!(z > 0) || !std::isfinite(z)) return std::nullopt;
+        const auto& pose = presented_->pose();
+        const auto rotation = camera_orientation(pose);
+        const QVector3D point(
+            (x + 0.5F - k.cx) * z / k.fx, (y + 0.5F - k.cy) * z / k.fy, z);
+        return Viewport::Pick{
+            camera_center(pose, rotation) + rotation.rotatedVector(point), z};
+    }
+
     bool draw(const PinholeCamera& camera,
               const RenderOptions& options,
               const DisplaySettings& display,
@@ -426,7 +443,10 @@ public:
         k.fy *= sy;
         k.cx *= sx;
         k.cy *= sy;
-        raster_.prepare(PinholeCamera(k, camera.pose()), options, display);
+        // Preparation can replace the pixel buffer even on failed acquire.
+        invalidate_pick();
+        const PinholeCamera render_camera(k, camera.pose());
+        raster_.prepare(render_camera, options, display);
         Buffer readback;
         if (capture) {
             *capture = QImage(frame_size(), QImage::Format_RGBA8888);
@@ -496,6 +516,7 @@ public:
             check_vk(result, "Present Vulkan viewport");
         }
         if (result == VK_ERROR_OUT_OF_DATE_KHR) return false;
+        if (display.model) presented_ = render_camera;
         if (capture) {
             readback.read(capture->bits(), readback.size());
             if (bgra_) capture->rgbSwap();
@@ -514,6 +535,7 @@ private:
     DeviceObject<VkRenderPass, vkDestroyRenderPass> pass_;
     std::vector<SwapImage> images_;
     GaussianRaster raster_;
+    std::optional<PinholeCamera> presented_;
     Semaphore acquired_;
     QSize size_;
     VkExtent2D extent_{};
@@ -546,6 +568,7 @@ void Viewport::set_mip_variance(float value) {
     if (!std::isfinite(value) || value < 0)
         throw std::invalid_argument(
             "Mip variance must be finite and nonnegative");
+    if (presenter_) presenter_->invalidate_pick();
     render_options_.mip_variance = value;
     requestUpdate();
 }
@@ -668,9 +691,13 @@ void Viewport::jump_to(size_t index) {
     orientation_ = camera_orientation(target.pose());
     const auto forward = orientation_.rotatedVector(QVector3D(0, 0, 1));
     const auto center = camera_center(target.pose(), orientation_);
-    distance_ = QVector3D::dotProduct(model_center_ - center, forward);
-    if (distance_ < 0.25F) distance_ = std::max(0.25F, model_radius_ * 2);
-    pivot_ = center + forward * distance_;
+    float distance = QVector3D::dotProduct(model_center_ - center, forward);
+    if (distance < 0.25F) distance = std::max(0.25F, model_radius_ * 2);
+    pivot_ = center + forward * distance;
+    offset_ = {0, 0, distance};
+    centering_ = false;
+    center_start_.reset();
+    if (presenter_) presenter_->invalidate_pick();
     guides_dirty_ = true;
     requestUpdate();
     if (camera_changed) camera_changed();
@@ -679,7 +706,10 @@ void Viewport::jump_to(size_t index) {
 void Viewport::frame_model() {
     orientation_ = {};
     pivot_ = model_center_;
-    distance_ = 3.5F * model_radius_ + 0.25F;
+    offset_ = {0, 0, 3.5F * model_radius_ + 0.25F};
+    centering_ = false;
+    center_start_.reset();
+    if (presenter_) presenter_->invalidate_pick();
     dataset_pose_.reset();
     dataset_intrinsics_.reset();
     vertical_fov_.reset();
@@ -697,6 +727,8 @@ double Viewport::fov() const {
 void Viewport::set_fov(double degrees) {
     if (!std::isfinite(degrees) || degrees < 1 || degrees > 179)
         throw std::invalid_argument("Vertical FOV must be 1–179 degrees");
+    centering_ = false;
+    offset_ = {0, 0, offset_.length()};
     vertical_fov_ = static_cast<float>(degrees);
     dataset_intrinsics_.reset();
     free_camera();
@@ -715,6 +747,12 @@ void Viewport::set_display(const DisplaySettings& display,
         display.sh_degree < -1 || display.sh_degree > 3)
         throw std::invalid_argument(
             "Invalid clipping planes, render scale or SH degree");
+    if (presenter_ && (display.model != display_.model ||
+                       display.render_scale != display_.render_scale ||
+                       display.near_plane != display_.near_plane ||
+                       display.far_plane != display_.far_plane ||
+                       options.mip_variance != render_options_.mip_variance))
+        presenter_->invalidate_pick();
     display_ = display;
     render_options_ = options;
     guides_dirty_ = true;
@@ -827,8 +865,7 @@ PinholeCamera Viewport::camera(uint32_t width, uint32_t height) const {
     }
     if (dataset_pose_) return PinholeCamera(k, *dataset_pose_);
     const auto world_to_view = orientation_.conjugated();
-    const auto translation =
-        world_to_view.rotatedVector(-pivot_) + QVector3D(0, 0, distance_);
+    const auto translation = world_to_view.rotatedVector(-pivot_) + offset_;
     return PinholeCamera(k,
                          {{world_to_view.scalar(),
                            world_to_view.x(),
@@ -858,6 +895,7 @@ void Viewport::draw() {
         if (extent.width && extent.height) {
             if (capture_ && !presenter_->can_capture())
                 cancel_capture("The Vulkan surface does not support readback");
+            update_centering();
             overlay_.update(
                 presenter_->raster(), size(), devicePixelRatio(), orientation_);
             QImage captured;
@@ -920,10 +958,21 @@ bool Viewport::event(QEvent* event) {
 }
 
 void Viewport::exposeEvent(QExposeEvent*) {
-    if (isExposed()) requestUpdate();
+    if (isExposed()) {
+        requestUpdate();
+    } else {
+        // Hidden surfaces receive no animation frames.
+        if (centering_) offset_ = end_offset_;
+        centering_ = false;
+        center_start_.reset();
+        if (presenter_) presenter_->invalidate_pick();
+    }
 }
 
-void Viewport::resizeEvent(QResizeEvent*) { requestUpdate(); }
+void Viewport::resizeEvent(QResizeEvent*) {
+    if (presenter_) presenter_->invalidate_pick();
+    requestUpdate();
+}
 
 void Viewport::keyPressEvent(QKeyEvent* event) {
     // Native window containers can receive key presses directly, bypassing
@@ -963,6 +1012,20 @@ void Viewport::mousePressEvent(QMouseEvent* event) {
                                   : "zoom",
                        overlay_.compass,
                        true);
+}
+
+void Viewport::mouseDoubleClickEvent(QMouseEvent* event) {
+    pointer_ = event->position();
+    if (event->button() != Qt::LeftButton || tool_pressed_ ||
+        overlay_.hit(pointer_.toPoint()) >= 0 || width() <= 0 || height() <= 0)
+        return;
+    try {
+        if (const auto hit =
+                pick({pointer_.x() / width(), pointer_.y() / height()}))
+            set_pivot(hit->position);
+    } catch (const std::exception& error) {
+        if (report_error) report_error(QString::fromUtf8(error.what()));
+    }
 }
 
 void Viewport::mouseReleaseEvent(QMouseEvent*) { tool_pressed_ = false; }
@@ -1016,6 +1079,64 @@ void Viewport::wheelEvent(QWheelEvent* event) {
     if (scroll) zoom(std::exp(-0.0015 * std::clamp(scroll, -100000, 100000)));
 }
 
+std::optional<Viewport::Pick> Viewport::pick(QPointF normalized) {
+    if (!(normalized.x() >= 0 && normalized.x() < 1 && normalized.y() >= 0 &&
+          normalized.y() < 1))
+        throw std::invalid_argument(
+            "Expected normalized coordinates in [0, 1)");
+    if (!presenter_ || !isExposed() || !display_.model || !has_model())
+        return std::nullopt;
+    return presenter_->pick(normalized);
+}
+
+void Viewport::set_pivot(QVector3D position, bool animate) {
+    if (!std::isfinite(position.lengthSquared()))
+        throw std::invalid_argument("Invalid pivot position");
+    const auto view = current_camera();
+    const auto& k = view.intrinsics();
+    const auto start = orientation_.conjugated().rotatedVector(
+        position - camera_center(view.pose(), orientation_));
+    const QVector3D ray(
+        (0.5F * k.width - k.cx) / k.fx, (0.5F * k.height - k.cy) / k.fy, 1);
+    start_offset_ = start;
+    end_offset_ = ray.normalized() * offset_.length();
+    pivot_ = position;
+    centering_ = animate && isExposed() && start.z() > 1e-5F;
+    offset_ = centering_ ? start_offset_ : end_offset_;
+    center_start_ = Clock::now();
+    // The marker stays still between the end of the glide and the fade.
+    QTimer::singleShot(750, Qt::PreciseTimer, this, [this] {
+        if (center_start_) requestUpdate();
+    });
+    free_camera();
+}
+
+void Viewport::update_centering() {
+    float opacity = 0;
+    QPointF point;
+    if (center_start_) {
+        const std::chrono::duration<float> elapsed =
+            Clock::now() - *center_start_;
+        const float seconds = elapsed.count();
+        if (centering_) {
+            const float t = std::min(seconds / 0.25F, 1.F);
+            const float u = t * t * (3 - 2 * t);
+            offset_ = (1 - u) * start_offset_ + u * end_offset_;
+            centering_ = t < 1;
+        }
+        if (seconds >= 1)
+            center_start_.reset();
+        else {
+            const auto k = camera(width(), height()).intrinsics();
+            point = {k.cx + k.fx * offset_.x() / offset_.z(),
+                     k.cy + k.fy * offset_.y() / offset_.z()};
+            opacity = std::min(1.F, (1 - seconds) * 4);
+            if (centering_ || seconds >= 0.75F) requestUpdate();
+        }
+    }
+    overlay_.set_marker(point, opacity);
+}
+
 void Viewport::orbit(double yaw_degrees, double pitch_degrees) {
     if (!std::isfinite(yaw_degrees) || !std::isfinite(pitch_degrees))
         throw std::invalid_argument("Orbit angles must be finite");
@@ -1024,6 +1145,7 @@ void Viewport::orbit(double yaw_degrees, double pitch_degrees) {
         0, 1, 0, static_cast<float>(std::remainder(yaw_degrees, 360)));
     const auto pitch = QQuaternion::fromAxisAndAngle(
         1, 0, 0, static_cast<float>(std::remainder(pitch_degrees, 360)));
+    centering_ = false;
     orientation_ = (yaw * orientation_ * pitch).normalized();
     free_camera();
 }
@@ -1035,8 +1157,8 @@ void Viewport::pan(double dx_pixels, double dy_pixels) {
     const auto k = camera(static_cast<uint32_t>(std::max(1, width())),
                           static_cast<uint32_t>(std::max(1, height())))
                        .intrinsics();
-    const auto dx = -dx_pixels * distance_ / k.fx;
-    const auto dy = -dy_pixels * distance_ / k.fy;
+    const auto dx = -dx_pixels * offset_.z() / k.fx;
+    const auto dy = -dy_pixels * offset_.z() / k.fy;
     if (std::hypot(dx, dy) > std::numeric_limits<float>::max() / 4.0)
         throw std::invalid_argument("Pan offsets exceed the camera range");
     const auto pivot =
@@ -1045,6 +1167,8 @@ void Viewport::pan(double dx_pixels, double dy_pixels) {
     if (!std::isfinite(pivot.x()) || !std::isfinite(pivot.y()) ||
         !std::isfinite(pivot.z()))
         throw std::invalid_argument("Pan offsets exceed the camera range");
+    centering_ = false;
+    center_start_.reset();
     pivot_ = pivot;
     free_camera();
 }
@@ -1053,12 +1177,16 @@ void Viewport::zoom(double factor) {
     if (!std::isfinite(factor) || factor <= 0)
         throw std::invalid_argument("Zoom factor must be finite and positive");
     if (factor == 1) return;
-    distance_ = static_cast<float>(std::clamp(
-        distance_ * factor, 0.02, std::max(100.0, 10000.0 * model_radius_)));
+    centering_ = false;
+    const auto distance = std::clamp(offset_.length() * factor,
+                                     0.02,
+                                     std::max(100.0, 10000.0 * model_radius_));
+    offset_ = offset_.normalized() * static_cast<float>(distance);
     free_camera();
 }
 
 void Viewport::free_camera() {
+    if (presenter_) presenter_->invalidate_pick();
     dataset_pose_.reset();
     if (selected_) {
         selected_.reset();
