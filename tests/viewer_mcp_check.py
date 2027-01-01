@@ -159,6 +159,17 @@ def check_pivot(client):
         assert hit["hit"] and hit["frame_id"] >= frame["frame_id"]
         assert math.isclose(hit["depth"], distance)
         assert math.dist(hit["position"], [1, 0, 0]) <= distance / (k["fx"] * scale)
+        # Switching visualization must not change the camera or pick surface.
+        images = set()
+        for mode in ("depth", "normal", "alpha", "rgb"):
+            client.call("viewport.set_rendering", mode=mode)
+            frame, png = client.capture()
+            images.add(png)
+            sample = client.call(pick, **point)
+            assert sample["hit"] and sample["frame_id"] >= frame["frame_id"]
+            assert sample["position"] == hit["position"] and sample["depth"] == hit["depth"]
+            assert client.call("viewer.get_state")["camera"] == original
+        assert len(images) == 4
         moved = client.call(center, animate=False, **point)
         camera = moved["camera"]
         assert moved["applied"] and not camera["centering"]
@@ -206,7 +217,7 @@ def check_language(client):
                 assert after[key] == value
             for key in ("model_path", "inspector", "rendering", "training_panel"):
                 assert before.get(key) == after.get(key)
-            for key in ("camera_id", "translation", "rotation_wxyz"):
+            for key in ("camera_id", "translation", "rotation_wxyz", "pivot", "centering"):
                 assert before["camera"][key] == after["camera"][key]
     finally:
         client.call("viewer.set_language", language=before["language"])
@@ -298,8 +309,11 @@ def check_training(client, scene, images, output):
     assert complete["training_iteration"] == complete["displayed_model_iteration"] == 40
     for artifact in complete["artifacts"].values():
         assert Path(artifact).stat().st_size > 0
-    frame, _ = client.capture()
-    assert frame["model_iteration"] == 40
+    final_camera = client.call("viewer.get_state")["camera"]
+    for mode in ("normal", "alpha", "depth", "rgb"):
+        client.call("viewport.set_rendering", mode=mode)
+        assert client.capture()[0]["model_iteration"] == 40
+        assert client.call("viewer.get_state")["camera"] == final_camera
 
     client.call("scene.open_path", path=str(output / "train"))
     restored = client.call("viewer.get_state")["training_panel"]
@@ -436,7 +450,33 @@ def check_training(client, scene, images, output):
     blocked = client.call("scene.open_ply", path=str(output / "unused.ply"),
                           error="operation_failed")
     assert "during training" in blocked["error"]["message"]
-    stopping = client.call("training.stop", task_id=cancelled)
+    # Use the long cancellation run for live preview checks. Short runs may
+    # already have completed before the client can submit the next command.
+    language = client.call("viewer.get_state")["language"]
+    try:
+        client.call("viewport.set_rendering", mode="depth")
+        alternate = "en" if language == "zh_CN" else "zh_CN"
+        client.call("viewer.set_language", language=alternate)
+        deadline = time.monotonic() + 90
+        while True:
+            live = client.call("training.get_status", task_id=cancelled)
+            assert live["phase"] in ("loading", "running"), live
+            if live["displayed_model_iteration"]:
+                break
+            assert time.monotonic() < deadline, live
+            time.sleep(0.05)
+        preview = client.call("viewer.get_state")
+        assert preview["language"] == alternate and preview["rendering"]["mode"] == "depth"
+        for mode in ("depth", "normal"):
+            client.call("viewport.set_rendering", mode=mode)
+            frame, _ = client.capture()
+            assert frame["model_iteration"] >= live["displayed_model_iteration"]
+            sample = client.call("viewport.pick", x=0.5, y=0.5)
+            assert sample["frame_id"] >= frame["frame_id"]
+    finally:
+        stopping = client.call("training.stop", task_id=cancelled)
+        client.call("viewer.set_language", language=language)
+        client.call("viewport.set_rendering", mode="rgb")
     assert stopping["stop_requested"]
     stopped = wait_for_task(client, cancelled, "stopped")
     assert "artifacts" not in stopped
@@ -477,7 +517,8 @@ def main():
     assert {"scene.open_ply", "scene.open_colmap", "camera.list", "camera.jump_to",
             "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
             "viewer.get_state", "viewer.set_language", "viewport.set_guides",
-            "viewport.capture", "viewport.pick", "camera.set_pivot"} <= tools
+            "viewport.capture", "viewport.pick", "camera.set_pivot",
+            "viewport.set_rendering"} <= tools
     check_pivot(client)
     client.call("scene.open_ply", path=str(args.ply.resolve()))
     state = client.call("viewer.get_state")
