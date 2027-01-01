@@ -106,12 +106,13 @@
 
 **2E 实现记录**
 
-[操作与预设](../README.md#曝光和可选损失) · [损失和导数](../src/training/TrainingLoss.cpp) · [训练循环](../src/training/Training.cpp) · [断点](../src/training/TrainingCheckpoint.cpp)。以下是 zsplat 独立选择的实验定义与权重，未移植或验证 LichtFeld 的具体损失实现。全部关闭时沿用原光度损失和梯度。各项先归一化再乘权重，没有有效样本时该项贡献为零。
+[操作与预设](../README.md#曝光和可选损失) · [损失和导数](../src/training/TrainingLoss.cpp) · [训练循环](../src/training/Training.cpp) · [断点](../src/training/TrainingCheckpoint.cpp)。下表列出 zsplat 的损失定义与权重。除新增的对数尺度约束外，原实验组合的定义与权重不变。全部关闭时沿用原光度损失和梯度。各项先归一化再乘权重，没有有效样本时该项贡献为零。
 
 | 项 | 定义与反传 |
 | --- | --- |
 | `exposure` | 每个训练图像 ID 一个标量 e，初值 0。JPEG RGB 按 255 归一化，不做伽马变换。渲染结果乘 exp(e)，不截断，送入光度、结构损失和图像评分。权重乘 e² 作为先验。局部 Adam 按该 ID 访问次数修偏，学习率 0.01，β 为 0.9、0.999，ε 为 1e-8，e 限制在 [−4,4]。V13 保存 ID、e、两阶动量和次数，与高斯行重排无关。留出最小 ID 始终用单位增益，真值仅在训练后评估。 |
 | `scale`、`scale_decay` | 对原始 log 尺度取 exp，除以世界坐标场景半径 `scene_extent`，再对 3N 个轴长取均值。第 i 步乘 1 − decay × (i−1)/(总步数−1)，单步计划用初值。 |
+| `log_scale` | 对 3N 个轴取 mean(max(log_scales − log(1e−5 × scene_extent), 0))。阈值以上的导数等于权重除以 3N，阈值及以下为零。包含被相机剔除的行。新 COLMAP MRNF 任务按初始点云与训练相机的相对范围选取权重，见[双场景对照](mrnf-detail/README.md)。 |
 | `gradient`、`fine` | 分别对校正 RGB 残差做水平、竖直一阶前差分和二阶差分 [1,−2,1]，取绝对值。分母为 3 × (H max(W−k,0) + W max(H−k,0))，k 为阶数。边界只计完整邻域，反传用差分转置，零点取零。与选点用的 SSIM 对比度图分开。 |
 | `rank` | 每行用三轴方差占比 p 计算有效秩 r = exp(−Σ p log p)，对 N 行平均 max(2−r,0)²，抑制退化到一条线的高斯。 |
 | `depth` | 同一像素、不同混合项的深度一致性。z 为中心相机前向深度除以场景半径，w 为 Tα。通过零背景、零阶 SH 额外渲染 (1,z,z²) 得 A、B、C 三个加权和。对 HW 个像素平均 max(AC−B²,0)，即按 wᵢwⱼ 加权的无序对深度差平方和。反传包括混合、投影和中心深度。此项不依赖深度真值，也不施加跨相机重投影约束。 |

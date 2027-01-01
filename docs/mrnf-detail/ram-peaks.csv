@@ -1,0 +1,9 @@
+scene,engine,seed,training_samples,median_including_warmup_MiB,peak_MiB,peak_samples,samples_above_median,longest_run_above_median
+bicycle,before,17,6228,342.0,374,149,149,90
+room,before,17,5661,338,370,1,1,1
+bicycle,before,42,6743,342,374,137,137,55
+room,before,42,5537,338,338,5517,0,0
+bicycle,zs,17,6878,342.0,374,366,367,150
+room,zs,17,6261,338,370,2,2,1
+bicycle,zs,42,7413,374,374,6612,0,0
+room,zs,42,6063,338,338,6042,0,0

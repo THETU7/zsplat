@@ -37,6 +37,23 @@ constexpr std::array<char, 8> kMagicV18{'Z', 'S', 'T', 'R', 'A', 'I', '1', '8'};
 // Same payload as V10. The tag selects the sampling, SH gradient and Adam
 // rules.
 constexpr std::array<char, 8> kMagicV19{'Z', 'S', 'T', 'R', 'A', 'I', '1', '9'};
+constexpr std::array<char, 8> kMagicV20{'Z', 'S', 'T', 'R', 'A', 'I', '2', '0'};
+
+// The V13 exposure count immediately follows these eleven floats. Keep
+// their wire order independent of new entries in loss_fields.
+constexpr std::array<LossField::Member, 11> kV13Weights{
+    &LossWeights::exposure,
+    &LossWeights::scale_regularization,
+    &LossWeights::scale_decay,
+    &LossWeights::gradient,
+    &LossWeights::fine,
+    &LossWeights::rank,
+    &LossWeights::depth,
+    &LossWeights::sh,
+    &LossWeights::dc,
+    &LossWeights::entropy,
+    &LossWeights::opacity_regularization};
+
 template<typename Options, typename Visit>
 void visit_schedule(Options& o, const Visit& visit) {
     visit(o.preset);
@@ -174,6 +191,10 @@ void Trainer::save_checkpoint(const std::string& path) const {
     } else if (mode & kTightTiles) {
         magic = kMagicV2;
     }
+    if (options_.log_scale != 0.F) {
+        write_value(stream, kMagicV20);
+        write_value(stream, options_.log_scale);
+    }
     // V18 records dense PPISP rows in their original reduction order.
     // Grid timestamps are one-based steps since activation, not visit counts.
     if (options_.uses_isp()) {
@@ -213,10 +234,10 @@ void Trainer::save_checkpoint(const std::string& path) const {
     }
     // V13 prefixes the unchanged V1–V12 payload with image-level state.
     bool extended = false;
-    for (auto f : loss_fields) extended |= options_.*f.value != 0;
+    for (auto weight : kV13Weights) extended |= options_.*weight != 0;
     if (extended) {
         write_value(stream, kMagicV13);
-        for (auto f : loss_fields) write_value(stream, options_.*f.value);
+        for (auto weight : kV13Weights) write_value(stream, options_.*weight);
         write_value(stream, static_cast<uint64_t>(exposures_.size()));
         for (const auto& [id, e] : exposures_) {
             write_value(stream, id);
@@ -297,6 +318,10 @@ Trainer Trainer::load_checkpoint(const std::string& path,
     std::array<char, kMagicV1.size()> magic{};
     read_value(stream, magic);
     TrainingOptions options;
+    if (magic == kMagicV20) {
+        read_value(stream, options.log_scale);
+        read_value(stream, magic);
+    }
     std::map<int64_t, Exposure> exposures;
     uint64_t updates = 0;
     decltype(frames_) frames, cameras, grids;
@@ -426,7 +451,7 @@ Trainer Trainer::load_checkpoint(const std::string& path,
         read_value(stream, magic);
     }
     if (magic == kMagicV13) {
-        for (auto f : loss_fields) read_value(stream, options.*f.value);
+        for (auto weight : kV13Weights) read_value(stream, options.*weight);
         uint64_t count = 0;
         read_value(stream, count);
         ZT_CHECK(!count || options.exposure > 0, "unexpected exposure state");

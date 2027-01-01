@@ -1,6 +1,7 @@
 #pragma once
 #include <vector>
 
+#include "kernel/Photometric.h"
 #include "raster/RasterInternal.h"
 
 namespace zsplat::kernel {
@@ -53,6 +54,7 @@ struct GeometryAdam {
     std::array<zt::Tensor, 6>& second;
     const std::array<float, 6>& rates;
     RasterWorkspace& work;
+    LogScalePrior log_scale{};
 };
 // Finish DeferredSH before any other parameter changes. DeferredGeometry
 // also updates the five remaining groups after SH on the same stream.

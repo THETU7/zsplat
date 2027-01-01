@@ -27,17 +27,18 @@ enum class TrainingPreset : uint8_t { Legacy, Vanilla, Mrnf, Mcmc, Igs };
 enum class McmcSampling : uint8_t { Legacy, Opacity, Error };
 // Zero disables each term. Exposure weights the squared log-gain prior.
 // scale_decay is the fraction removed linearly over the complete plan.
+// log_scale weights the mean of max(log_scales - log(1e-5 * scene_extent), 0).
 struct LossWeights {
     float exposure = 0, scale_regularization = 0, scale_decay = 0, gradient = 0,
           fine = 0, rank = 0, depth = 0, sh = 0, dc = 0, entropy = 0,
-          opacity_regularization = 0;
+          opacity_regularization = 0, log_scale = 0;
 };
 struct LossField {
     const char* name;
     using Member = float LossWeights::*;
     Member value;
 };
-inline constexpr std::array<LossField, 11> loss_fields{
+inline constexpr std::array<LossField, 12> loss_fields{
     {{"exposure", &LossWeights::exposure},
      {"scale", &LossWeights::scale_regularization},
      {"scale_decay", &LossWeights::scale_decay},
@@ -48,7 +49,8 @@ inline constexpr std::array<LossField, 11> loss_fields{
      {"sh", &LossWeights::sh},
      {"dc", &LossWeights::dc},
      {"entropy", &LossWeights::entropy},
-     {"opacity", &LossWeights::opacity_regularization}}};
+     {"opacity", &LossWeights::opacity_regularization},
+     {"log_scale", &LossWeights::log_scale}}};
 // Optional experimental profile. training_preset alone keeps these off.
 LossWeights loss_preset(TrainingPreset);
 void validate_losses(const LossWeights&, uint64_t total_steps);

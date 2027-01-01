@@ -142,9 +142,10 @@ CUDA 训练使用[融合 Adam](docs/FUSED_ADAM.md)。没有外部快照或训练
 
 [训练性能基线](docs/lf-baseline/README.md)记录了 zsplat 和 LichtFeld Studio 在相同数据上运行 MRNF 前 3000 步的吞吐率、显存和复测命令。
 
-[SH 和几何 Adam 优化对照](docs/mrnf-optim/README.md)记录 Room 和 Bicycle
+[高斯尺度与 Bicycle 细节对照](docs/mrnf-detail/README.md)记录 Room 和 Bicycle
 各 30000 步的校正与原始画质、训练速度和显存，并与 LichtFeld-Studio 比较。
-前几轮结果见[光栅与曝光提速](docs/mrnf-speed/README.md)和[显存对照](docs/mrnf-memory/README.md)。
+前几轮结果见 [SH 和几何 Adam 优化](docs/mrnf-optim/README.md)、
+[光栅与曝光提速](docs/mrnf-speed/README.md)和[显存对照](docs/mrnf-memory/README.md)。
 
 新建有调度的训练可加 `--seed 0 --benchmark`。例如以下命令在同一条 30000 步轨迹上采集 7000 和 30000 步结果。
 
@@ -234,10 +235,15 @@ C++ 调用 `training_preset(preset, scene_extent, total_steps, cap)` 获取配�
 设置 `ZSPLAT_GRID_CACHE=all` 可恢复全显存驻留。两种策略都在 GPU 上更新网格。
 续训时省略模式及网格参数。[实现和双场景实测](docs/EXPOSURE.md)说明了与参考实现的区别。
 
-新任务可用 `--losses` 传逗号分隔的 `名称=权重`。省略时所有新增项关闭。
+新任务可用 `--losses` 传逗号分隔的 `名称=权重`。
+新建 COLMAP 训练时，MRNF 预设搭配 MRNF 增密策略会根据初始点云和训练相机
+自动选择 `log_scale`（0 到 0.0001）。`--losses log_scale=0` 关闭，
+`--losses log_scale=.00005` 固定权重。直接使用 C++ `training_preset` 时默认关闭。
+显式设置 `scale` 或加载实验组合时也关闭自动选择，仍可单独指定 `log_scale`。
+其他附加项默认关闭。
 首项写 `preset` 可先加载下表中的实验组合，再覆盖单项。权重须有限且非负，0 关闭。
-续训省略此选项。V13 保存权重及按图像 ID 索引的曝光和 Adam 状态。
-新增项全部关闭时仍写原版本，V1–V12 恢复时也全部关闭。
+续训省略此选项。V13 保存原有权重及按图像 ID 索引的曝光和 Adam 状态。
+`log_scale` 非零时才写 V20 前缀。旧断点续训保持该项关闭。
 
 ```sh
 ./build-cuda/zsplat_train colmap "$SCENE" "$SCENE/images_8" build-cuda/loss-test 200 \

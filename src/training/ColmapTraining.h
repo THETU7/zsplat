@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -58,7 +59,9 @@ struct ColmapTrainingConfig {
     std::optional<bool> stop_the_pop_binning = std::nullopt;
 };
 
-inline void configure_losses(TrainingOptions& o, const std::string& spec) {
+inline void configure_losses(TrainingOptions& o,
+                             const std::string& spec,
+                             float camera_extent = 0.F) {
     std::istringstream input(spec);
     std::string token;
     std::set<std::string> seen;
@@ -90,6 +93,13 @@ inline void configure_losses(TrainingOptions& o, const std::string& spec) {
         }
         if (!found) throw std::invalid_argument("unknown loss: " + key);
     }
+    // Broad point clouds relative to the camera path tend to lose fine
+    // detail. Ramp up from one camera radius to a full diameter. Explicit
+    // scale settings and the experimental loss preset take precedence.
+    if (camera_extent > 0 && o.use_mrnf_updates() && !seen.count("preset") &&
+        !seen.count("scale") && !seen.count("log_scale"))
+        o.log_scale =
+            .0001F * std::clamp(o.scene_extent / camera_extent - 1.F, 0.F, 1.F);
     validate_losses(o, o.total_steps);
 }
 
@@ -122,7 +132,8 @@ inline void configure_exposure(TrainingOptions& o,
 }
 
 inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
-                                        float extent) {
+                                        float extent,
+                                        float camera_extent = 0.F) {
     if (c.seed < 0 || c.seed > 2147483647)
         throw std::invalid_argument("invalid training seed");
     if (c.benchmark && (c.preset == "legacy" || !c.checkpoint.empty()))
@@ -173,7 +184,7 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
     else if (!c.mcmc_sampling.empty() && c.mcmc_sampling != "error")
         throw std::invalid_argument("mcmc_sampling must be error or opacity");
     o.position_noise = c.position_noise.value_or(o.multi_mcmc());
-    configure_losses(o, c.losses);
+    configure_losses(o, c.losses, camera_extent);
     configure_exposure(o, c.exposure_mode, c.grid_start);
     o.abs_gradient = c.abs_gradient;
     apply_training_parameters(o, c.parameters);

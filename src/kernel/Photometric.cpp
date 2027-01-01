@@ -320,6 +320,28 @@ zt::Tensor photometric_tensor(const zt::Tensor& prediction,
            (0.5F * dssim_weight) * (1.0F - ssim.mean());
 }
 
+LogScalePrior log_scale_prior(const TrainingOptions& o, int64_t rows) {
+    if (!rows || !o.log_scale) return {};
+    // Stop shrinking very thin axes. A relative floor keeps the penalty
+    // invariant to a uniform change of the reconstruction's world units.
+    return {o.log_scale / (3.F * static_cast<float>(rows)),
+            std::log(o.scene_extent) + std::log(1e-5F)};
+}
+
+float log_scale_loss(const zt::Tensor& logs,
+                     LogScalePrior prior,
+                     zt::Tensor& gradient,
+                     const zt::Tensor* radii) {
+#ifdef BUILD_CUDA_MODULE
+    if (logs.device().is_cuda())
+        return cuda::log_scale_loss(logs, prior, gradient, radii);
+#endif
+    ZT_CHECK(!radii && gradient.defined(), "expected dense scale gradients");
+    gradient += (logs > prior.floor).to(zt::kFloat) * prior.coefficient;
+    return (logs - prior.floor).maximum(0.F).sum().item<float>() *
+           prior.coefficient;
+}
+
 std::array<float, 2> evaluation_mse(const zt::Tensor& image,
                                     const zt::Tensor& target) {
 #ifdef BUILD_CUDA_MODULE

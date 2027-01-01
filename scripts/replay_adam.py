@@ -90,6 +90,9 @@ def main():
         parser.error("provide a positive step count for timing or profiling")
     with args.checkpoint.open("rb") as stream:
         header = stream.read(9)
+        if header.startswith(b"ZSTRAI20"):
+            stream.seek(12)  # Skip the tag and the log-scale weight.
+            header = stream.read(9)
     if header not in (b"ZSTRAI15\x01", b"ZSTRAI16\x01"):
         parser.error("expected a sparse SH checkpoint with BF16 or packed moments")
     args.output.mkdir(parents=True)

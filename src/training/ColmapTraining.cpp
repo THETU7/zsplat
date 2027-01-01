@@ -329,7 +329,7 @@ float camera_extent(const std::vector<ColmapTrainingView>& views, size_t held) {
                                      center[1] - average[1],
                                      center[2] - average[2]));
     }
-    return extent > 0.0F ? 1.1F * extent : 1.0F;
+    return 1.1F * extent;
 }
 
 }  // namespace
@@ -386,11 +386,12 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         return hooks.stop_requested && hooks.stop_requested();
     };
     if (stopped()) return {};
-    auto extent = camera_extent(views, held);
+    const auto camera_radius = camera_extent(views, held);
+    auto extent = camera_radius > 0.F ? camera_radius : 1.F;
     if (config.preset == "mrnf" &&
         (config.density_policy.empty() || config.density_policy == "mrnf"))
         extent = mrnf_scene_extent(scene.points, extent);
-    auto settings = resolve_training(config, extent);
+    auto settings = resolve_training(config, extent, camera_radius);
     ZT_CHECK(config.checkpoint.empty() ||
                  (config.mip_variance == 0 && !config.smooth_3d &&
                   !config.stop_the_pop_binning.has_value()),

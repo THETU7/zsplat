@@ -160,7 +160,8 @@ void depth_loss(const GaussianCloud& cloud,
 void regularize(const GaussianCloud& raw,
                 const TrainingOptions& o,
                 RenderGradients& g,
-                TrainingStep& step) {
+                TrainingStep& step,
+                const zt::Tensor* masked_radii) {
     auto& losses = step.losses;
     const auto progress =
         o.total_steps > 1
@@ -170,6 +171,12 @@ void regularize(const GaussianCloud& raw,
     if (!raw.size()) return;
     const auto rows = static_cast<float>(raw.size());
     const auto& logs = raw.log_scales();
+    if (o.log_scale)
+        losses.log_scale =
+            kernel::log_scale_loss(logs,
+                                   kernel::log_scale_prior(o, raw.size()),
+                                   g.log_scales,
+                                   masked_radii);
     if (step.scale_weight) {
         auto s = logs.exp() * (step.scale_weight / o.scene_extent);
         losses.scale_regularization = s.mean().item<float>();

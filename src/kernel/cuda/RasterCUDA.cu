@@ -20,6 +20,7 @@
 #include "kernel/common/AdamStep.h"
 #include "kernel/common/Quaternion.h"
 #include "kernel/common/SHBasis.h"
+#include "kernel/Photometric.h"
 #include "kernel/Raster.h"
 #include "training/TrainingInternal.h"
 #include "WarpGradients.cuh"
@@ -1461,7 +1462,8 @@ __global__ void geometry_adam(int count,
                               AdamGroup scales,
                               AdamGroup rotations,
                               AdamGroup opacity,
-                              AdamGroup dc) {
+                              AdamGroup dc,
+                              LogScalePrior prior) {
     const int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= count) return;
     float dm[3]{}, ds[3]{}, dr[4]{}, dop[1]{}, color[3]{};
@@ -1488,6 +1490,11 @@ __global__ void geometry_adam(int count,
             dm[c] = __fadd_rn(g, direction_grad[3 * idx + c]);
             if (row >= 0) color[c] = screen.rgb[3 * row + c];
         }
+    }
+    if (prior.coefficient > 0.F) {
+        for (int c = 0; c < 3; ++c)
+            if (scales.parameter[3 * idx + c] > prior.floor)
+                ds[c] += prior.coefficient;
     }
     means.update(idx, dm);
     scales.update(idx, ds);
@@ -2402,7 +2409,8 @@ void backward_sh_adam(RenderContext& context,
         group(kLogScales),
         group(kRotations),
         group(kOpacity),
-        group(kShDc));
+        group(kShDc),
+        geometry->log_scale);
     ZT_CUDA_GET_LAST_ERROR("MRNF geometry backward Adam");
 }
 

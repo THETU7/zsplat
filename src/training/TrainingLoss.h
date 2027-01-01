@@ -23,5 +23,6 @@ void depth_loss(const GaussianCloud&,
 void regularize(const GaussianCloud& raw,
                 const TrainingOptions&,
                 RenderGradients&,
-                TrainingStep&);
+                TrainingStep&,
+                const zt::Tensor* masked_radii = nullptr);
 }  // namespace zsplat::detail

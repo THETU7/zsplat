@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -178,6 +179,25 @@ TEST(ColmapTraining, RejectInvalidCustomParameters) {
     c.preset = "vanilla";
     c.parameters = {{"grow_until", 17000}};
     EXPECT_THROW(resolve_training(c, 1), std::invalid_argument);
+}
+
+TEST(ColmapTraining, MrnfLogScaleUsesRelativeExtentAndHonorsOverrides) {
+    zsplat::ColmapTrainingConfig c;
+    c.preset = "mrnf";
+    EXPECT_EQ(resolve_training(c, 3, 0).log_scale, 0);
+    EXPECT_EQ(resolve_training(c, 3, 4).log_scale, 0);
+    EXPECT_FLOAT_EQ(resolve_training(c, 3, 2).log_scale, .00005F);
+    EXPECT_FLOAT_EQ(resolve_training(c, 30, 20).log_scale, .00005F);
+    EXPECT_FLOAT_EQ(resolve_training(c, 3, 1).log_scale, .0001F);
+    for (auto spec : {"preset", "scale=.001", "log_scale=0"}) {
+        c.losses = spec;
+        EXPECT_EQ(resolve_training(c, 3, 1).log_scale, 0);
+    }
+    c.losses = "log_scale=.0002";
+    EXPECT_FLOAT_EQ(resolve_training(c, 3, 4).log_scale, .0002F);
+    c.losses.clear();
+    c.density_policy = "topk";
+    EXPECT_EQ(resolve_training(c, 3, 1).log_scale, 0);
 }
 
 TEST(ColmapTraining, MrnfDefaultsAndPrecisionOverrides) {
@@ -614,13 +634,31 @@ TEST_F(TrainingTest, OptionalLossConfigurationAndCheckpoint) {
     EXPECT_FLOAT_EQ(o.opacity_regularization, .02F);
     EXPECT_GT(o.exposure, 0);
     const zt::Device cpu(zt::kCPU);
-    zsplat::Trainer(test_cloud(cpu, 1), o).save_checkpoint(path_.string());
-    auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
-    for (auto f : zsplat::loss_fields)
-        EXPECT_EQ(o.*f.value, restored.options().*f.value);
+    const auto roundtrip = [&] {
+        zsplat::Trainer(test_cloud(cpu, 1), o).save_checkpoint(path_.string());
+        auto restored = zsplat::Trainer::load_checkpoint(path_.string(), cpu);
+        for (auto f : zsplat::loss_fields)
+            EXPECT_EQ(o.*f.value, restored.options().*f.value);
+        std::ifstream file(path_, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    EXPECT_EQ(o.log_scale, 0);
+    const auto legacy = roundtrip();
+    const auto v13 = legacy.find("ZSTRAI13");
+    ASSERT_NE(v13, std::string::npos);
+    // V13 has exactly eleven weights followed by an empty exposure table.
+    EXPECT_EQ(legacy.substr(v13 + 8 + 11 * sizeof(float) + sizeof(uint64_t), 8),
+              "ZSTRAI19");
+    config.losses += ",log_scale=.09";
+    o = resolve_training(config, 2);
+    EXPECT_FLOAT_EQ(o.log_scale, .09F);
+    const auto extended = roundtrip();
+    EXPECT_EQ(extended.substr(0, 8), "ZSTRAI20");
+    EXPECT_EQ(extended.substr(8 + sizeof(float)), legacy);
     for (auto bad : {"unknown=1",
                      "sh=1,sh=2",
                      "gradient=-1",
+                     "log_scale=-1",
                      "scale_decay=1.1",
                      "exposure=nan",
                      "fine=1x",
@@ -757,9 +795,71 @@ TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
     EXPECT_EQ(eval(1).scale_weight, 1);
     EXPECT_EQ(eval(6).scale_weight, .5F);
     EXPECT_EQ(eval(11).losses.scale_regularization, 0);
+
+    o.scale_regularization = 0;
+    o.log_scale = .09F;
+    const float cutoff = std::log(o.scene_extent) + std::log(1e-5F);
+    cloud.log_scales()[0][0].fill_(cutoff - 1.F);
+    cloud.log_scales()[0][1].fill_(cutoff);
+    EXPECT_FLOAT_EQ(eval(6).losses.log_scale, .01F * (-13.F - 7.F * cutoff));
+    for (int i = 0; i < 9; ++i)
+        EXPECT_FLOAT_EQ(g.log_scales.data_ptr<float>()[i], i < 2 ? 0.F : .01F);
+
+    auto logs = cloud.log_scales();
+    auto& axis = logs.data_ptr<float>()[2];
+    const auto derivative = g.log_scales.data_ptr<float>()[2];
+    axis += .1F;
+    const float plus = eval(6).losses.log_scale;
+    axis -= .2F;
+    const float minus = eval(6).losses.log_scale;
+    axis += .1F;
+    EXPECT_NEAR((plus - minus) / .2F, derivative, 1e-6F);
+    const float original = eval(6).losses.log_scale;
+    o.scene_extent *= 10.F;
+    logs += std::log(10.F);
+    EXPECT_NEAR(eval(6).losses.log_scale, original, 1e-6F);
 }
 
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, LogScaleIncludesCulledRowsAndRespectsFrozenRate) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    auto initial = test_cloud(cuda, 3);
+    initial.means()[0][2].fill_(-1.F);
+    const float cutoff = std::log(1e-5F);
+    initial.log_scales()[0][0].fill_(cutoff - 1.F);
+    initial.log_scales()[0][1].fill_(cutoff);
+    const auto target = zt::full({3, 1, 1}, .7F, initial.means().options());
+    auto o = training_preset(Preset::Mrnf, 1, 30000, 100);
+    o.sh_interval = 0;
+    o.compact_sh = o.sparse_sh = true;
+    o.log_scale = .09F;
+    zsplat::Trainer fused(initial, o), staged(initial, o);
+    // A held snapshot forces the reference through detached Adam.
+    const auto snapshot = staged.cloud();
+    const auto step = fused.step(camera, target);
+    const auto reference = staged.step(camera, target);
+    EXPECT_FLOAT_EQ(step.losses.log_scale, .01F * (-13.F - 7.F * cutoff));
+    EXPECT_FLOAT_EQ(step.losses.log_scale, reference.losses.log_scale);
+    EXPECT_FLOAT_EQ(step.loss, step.photometric + step.losses.log_scale);
+    const auto scales = fused.cloud().log_scales();
+    EXPECT_EQ((scales - staged.cloud().log_scales()).abs().max().item<float>(),
+              0);
+    EXPECT_EQ(scales[0][0].item<float>(), cutoff - 1.F);
+    EXPECT_EQ(scales[0][1].item<float>(), cutoff);
+    EXPECT_NEAR(scales[0][2].item<float>(), -2.F - o.log_scales_lr, 1e-6F);
+
+    o.log_scales_lr = 0;
+    zsplat::Trainer frozen(initial, o);
+    EXPECT_FLOAT_EQ(frozen.step(camera, target).losses.log_scale,
+                    step.losses.log_scale);
+    EXPECT_EQ((frozen.cloud().log_scales() - snapshot.log_scales())
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0);
+}
+
 TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::PinholeIntrinsics intrinsics{20, 16, 21, 20, 10, 8};

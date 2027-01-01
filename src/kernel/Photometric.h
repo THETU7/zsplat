@@ -2,6 +2,17 @@
 #include "zsplat/Training.h"
 
 namespace zsplat::kernel {
+struct LogScalePrior {
+    float coefficient, floor;
+};
+LogScalePrior log_scale_prior(const TrainingOptions&, int64_t rows);
+
+// A missing gradient defers the derivative to fused geometry Adam.
+// When masked, initialize culled rows before adding the prior.
+float log_scale_loss(const zt::Tensor& logs,
+                     LogScalePrior prior,
+                     zt::Tensor& gradient,
+                     const zt::Tensor* radii);
 inline constexpr int kBlurRadius = 5;
 // Tensor reference for validated inputs and the CUDA parity tests.
 zt::Tensor photometric_tensor(
@@ -37,6 +48,7 @@ zt::Tensor evaluation_dssim(const zt::Tensor&,
 
 #ifdef BUILD_CUDA_MODULE
 namespace cuda {
+decltype(kernel::log_scale_loss) log_scale_loss;
 decltype(kernel::evaluation_mse) evaluation_mse;
 zt::Tensor valid_dssim(const zt::Tensor&,
                        const zt::Tensor&,

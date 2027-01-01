@@ -143,6 +143,9 @@ def check_training(client, scene, images, output):
         assert dataset["images_path"] == str(scene / "images")
     defaults = client.call(edit, preset="mrnf", total_steps=30000, reset="all")["parameters"]
     assert defaults["steps"] == 30000
+    scale = client.call(edit, losses="log_scale=0.0001")["parameters"]
+    assert scale["losses"] == "log_scale=0.0001"
+    assert client.call("viewer.get_state")["training_panel"]["parameters"] == scale
     exp = client.call(edit, steps=400, losses="preset,dc=0")["parameters"]
     assert exp["steps"] == 400 and abs(exp["exposure"] - 0.001) < 1e-8
     exp = client.call(edit, losses="preset,exposure=0", reset="steps")["parameters"]
@@ -257,8 +260,9 @@ def check_training(client, scene, images, output):
     fp32 = start("fp32", 1, preset="mrnf", compact_sh=False, max_gaussians=58000)
     state = wait_for_task(client, fp32, "complete")
     assert not state["compact_sh"] and not state["sparse_sh"]
+    assert 0 <= state["loss_weights"]["log_scale"] <= .0001
     planned = start("planned", 2, preset="mrnf", total_steps=8, max_gaussians=58000,
-                    losses="preset,dc=0", benchmark=True, seed=17)
+                    losses="preset,dc=0,log_scale=.00005", benchmark=True, seed=17)
     state = wait_for_task(client, planned, "complete")
     assert state["preset"] == state["density_policy"] == "mrnf"
     assert state["compact_sh"] and state["sparse_sh"] and not state["compact_adam"]
@@ -277,6 +281,8 @@ def check_training(client, scene, images, output):
     final = wait_for_task(client, resumed, "complete")
     assert final["compact_sh"] and final["sparse_sh"] and not final["compact_adam"]
     assert final["loss_weights"] == state["loss_weights"]
+    assert abs(final["loss_weights"]["log_scale"] - .00005) < 1e-9
+    assert final["loss_terms"]["log_scale"] > 0
     assert final["loss_weights"]["depth"] > 0 and final["loss_weights"]["dc"] == 0
     assert final["scale_weight"] == 0 and state["scale_weight"] > 0
     assert final["seed"] == 17 and final["held_out"] == len(held)

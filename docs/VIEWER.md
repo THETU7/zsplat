@@ -334,7 +334,11 @@ Benchmark 每次对全部留出图取算术平均。普通训练和续训在启�
 新建训练时，**Loss weights** 与 `training.start` 的可选字符串 `losses`
 共用[权重解析和预设](../README.md#曝光和可选损失)。例如
 `{"preset":"mrnf","losses":"preset,depth=0,gradient=.03"}`。
-留空不加载附加损失预设。续训时输入框禁用，Agent 省略该参数。
+新建 MRNF 任务且使用 MRNF 增密策略时，留空将按初始点云与训练相机范围自动选择
+`log_scale`，最大 0.0001。输入 `log_scale=0` 关闭，或使用
+`{"preset":"mrnf","losses":"log_scale=.00005"}` 固定权重。
+显式设置 `scale` 或使用 `preset` 实验组合也会关闭自动选择。
+续训时输入框禁用，Agent 省略该参数。
 悬停 **Loss** 查看最近一步的分项。调用 `training.get_status` 读取
 `loss_weights`（解析后配置）、`scale_weight`（当前尺度权重）、
 `image_id`、`exposure_gain`（前向增益）和 `loss_terms`。

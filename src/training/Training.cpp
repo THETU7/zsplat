@@ -430,8 +430,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     }
 
     const auto& p = next.parameters;
+    const auto* radii = masked_adam ? &context.radii : nullptr;
     if (options_.smoothing_views.empty())
-        detail::regularize(active, options_, grads, result);
+        detail::regularize(active, options_, grads, result, radii);
     else
         detail::regularize({p[kMeans],
                             p[kLogScales],
@@ -463,11 +464,13 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
     // The direction derivative needs both the old means and old SH.
     // Finish it after validating the loss, before any dense update.
     if (fused_sh) {
-        const kernel::GeometryAdam geometry{next.parameters,
-                                            next.first,
-                                            next.second,
-                                            schedule.rates,
-                                            workspace};
+        const kernel::GeometryAdam geometry{
+            next.parameters,
+            next.first,
+            next.second,
+            schedule.rates,
+            workspace,
+            kernel::log_scale_prior(options_, active.size())};
         kernel::backward_sh_adam(context,
                                  active.means(),
                                  grads,
@@ -485,7 +488,6 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                                   &grads.opacity_logits,
                                   &grads.sh_dc,
                                   &grads.sh_rest};
-    const auto* radii = masked_adam ? &context.radii : nullptr;
     const auto groups = fused_geometry ? 0
                         : fused_sh     ? kShRest
                                        : gradients.size();
@@ -522,6 +524,8 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
         // Higher SH bands keep the same epsilon as packed SH replay.
         const float epsilon =
             options_.use_mrnf_updates() && i != kShRest ? 1e-15F : 1e-8F;
+        // The scale prior also supplies gradients for culled Gaussians.
+        const bool all_scales = i == kLogScales && options_.log_scale > 0.F;
         kernel::adam(next.parameters[i],
                      next.first[i],
                      next.second[i],
@@ -529,7 +533,7 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
                      schedule.rates[i],
                      next.iteration,
                      detach,
-                     radii,
+                     all_scales ? nullptr : radii,
                      epsilon);
     }
     const auto seed = options_.seed + next.iteration;

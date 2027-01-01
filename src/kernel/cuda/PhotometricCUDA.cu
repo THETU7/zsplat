@@ -210,6 +210,26 @@ __device__ float2 block_sum(float2 value) {
     return value;
 }
 
+__global__ void scale_prior(const float* logs,
+                            int64_t count,
+                            LogScalePrior prior,
+                            float* gradient,
+                            const int* radii,
+                            float* partial) {
+    float sum = 0.F;
+    for (int64_t i = blockIdx.x * kThreads + threadIdx.x; i < count;
+         i += gridDim.x * kThreads) {
+        const float value = logs[i];
+        if (value > prior.floor) sum += value - prior.floor;
+        if (gradient) {
+            const float g = radii && !radii[i / 3] ? 0.F : gradient[i];
+            gradient[i] = value > prior.floor ? g + prior.coefficient : g;
+        }
+    }
+    const float total = block_sum(make_float2(sum, 0.F)).x;
+    if (!threadIdx.x) partial[blockIdx.x] = total;
+}
+
 __global__ void evaluation_ssim(Image image,
                                 EvalWindow window,
                                 const float* pred,
@@ -480,6 +500,25 @@ zt::Tensor photometric_workspace(const zt::Tensor& image,
     return scratch;
 }
 }  // namespace
+
+float log_scale_loss(const zt::Tensor& logs,
+                     LogScalePrior prior,
+                     zt::Tensor& gradient,
+                     const zt::Tensor* radii) {
+    const zt::CUDAScopedDevice guard(logs.device());
+    const int blocks = static_cast<int>(
+        std::min<int64_t>(512, (logs.numel() + kThreads - 1) / kThreads));
+    auto partial = zt::empty({blocks}, logs.options());
+    scale_prior<<<blocks, kThreads, 0, zt::cuda::GetStream()>>>(
+        logs.data_ptr<float>(),
+        logs.numel(),
+        prior,
+        gradient.defined() ? gradient.data_ptr<float>() : nullptr,
+        radii ? radii->data_ptr<int>() : nullptr,
+        partial.data_ptr<float>());
+    ZT_CUDA_GET_LAST_ERROR("log-scale prior");
+    return partial.sum().item<float>() * prior.coefficient;
+}
 
 zt::Tensor correction_photometric(const zt::Tensor& corrected,
                                   const zt::Tensor& raw,
