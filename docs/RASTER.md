@@ -2,7 +2,7 @@
 
 社区方案、LichtFeld-Studio 对照与逐项验证计划见
 [3DGS 光栅化改进调研](RASTER_ROADMAP.md)。
-[CUDA 多通道前向渲染计划](CUDA_RENDER_OUTPUTS.md) 覆盖 Alpha、深度和法线。
+[CUDA 多通道前向渲染](CUDA_RENDER_OUTPUTS.md) 覆盖 Alpha、深度和法线。
 
 [Raster.h](../include/zsplat/Raster.h) 定义 `render`、`raster_backward` 和
 `RenderContext` 的张量契约。[Raster.cpp](../src/raster/Raster.cpp) 检查输入并分配张量，

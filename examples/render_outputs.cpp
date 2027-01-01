@@ -24,8 +24,13 @@ int main() {
     request.far_plane = 100000.0F;
     request.rgb = request.alpha = true;
     request.accumulated_depth = request.expected_depth = true;
-    request.median_depth = true;
+    request.median_depth = request.depth_normal = true;
     const auto maps = zsplat::render_outputs(cloud, camera, {}, request);
+    zsplat::DepthDisplayOptions display;
+    display.auto_range = true;
+    const auto depth_rgb =
+        zsplat::visualize_depth(maps.median_depth, maps.alpha, display);
+    const auto normal_rgb = zsplat::visualize_normals(maps.depth_normal);
     // The zero opacity logit gives alpha 0.5 at the projected center.
     std::cout << "Center red " << maps.rgb[0][24][32].item<float>()
               << ", alpha " << maps.alpha[0][24][32].item<float>()
@@ -34,5 +39,8 @@ int main() {
               << ", expected depth "
               << maps.expected_depth[0][24][32].item<float>()
               << ", median depth " << maps.median_depth[0][24][32].item<float>()
+              << ", normal Z " << maps.depth_normal[2][24][32].item<float>()
+              << ", depth red " << depth_rgb[0][24][32].item<float>()
+              << ", normal blue " << normal_rgb[2][24][32].item<float>()
               << '\n';
 }

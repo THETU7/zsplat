@@ -153,7 +153,7 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
                              const RenderOptions& options,
                              const RenderRequest& request) {
     const bool depth = request.accumulated_depth || request.expected_depth ||
-                       request.median_depth;
+                       request.median_depth || request.depth_normal;
     ZT_CHECK(request.rgb || request.alpha || depth,
              "Request at least one raster output");
     const bool viewer = request.profile == RasterProfile::ViewerGeometry;
@@ -198,17 +198,25 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
     const auto w = context.camera.width;
     const auto storage = cloud.means().options();
     if (request.rgb) outputs.rgb = zt::empty({3, h, w}, storage);
-    if (request.alpha) outputs.alpha = zt::empty({1, h, w}, storage);
+    if (request.alpha || request.depth_normal) {
+        outputs.alpha = zt::empty({1, h, w}, storage);
+    }
     if (request.accumulated_depth) {
         outputs.accumulated_depth = zt::empty({1, h, w}, storage);
     }
-    if (request.expected_depth) {
+    if (request.expected_depth || request.depth_normal) {
         outputs.expected_depth = zt::empty({1, h, w}, storage);
     }
     if (request.median_depth) {
         outputs.median_depth = zt::empty({1, h, w}, storage);
     }
     kernel::launch_outputs(context, outputs, request.profile);
+    if (request.depth_normal) {
+        outputs.depth_normal = normals_from_depth(
+            outputs.expected_depth, outputs.alpha, camera.intrinsics());
+        if (!request.expected_depth) outputs.expected_depth = {};
+        if (!request.alpha) outputs.alpha = {};
+    }
     return outputs;
 }
 

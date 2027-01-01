@@ -36,6 +36,7 @@ add_library(zsplat
     src/kernel/Photometric.cpp
     src/kernel/Raster.cpp
     src/raster/Raster.cpp
+    src/raster/Surface.cpp
     src/density/Density.cpp
     src/density/DensityBudget.cpp
     src/density/DensityStorage.cpp
@@ -75,6 +76,7 @@ if(BUILD_CUDA_MODULE)
         src/kernel/cuda/AdamCUDA.cu
         src/kernel/cuda/PhotometricCUDA.cu
         src/kernel/cuda/RasterCUDA.cu
+        src/kernel/cuda/SurfaceCUDA.cu
         src/kernel/cuda/MapCUDA.cpp
         src/kernel/cuda/StatisticsCUDA.cu
         src/kernel/cuda/TopologyCUDA.cu

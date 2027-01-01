@@ -677,6 +677,7 @@ TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
             EXPECT_FALSE(both.accumulated_depth.defined());
             EXPECT_FALSE(both.expected_depth.defined());
             EXPECT_FALSE(both.median_depth.defined());
+            EXPECT_FALSE(both.depth_normal.defined());
             for (const auto& map :
                  {both.rgb, both.alpha, color.rgb, opacity.alpha}) {
                 EXPECT_EQ(map.scalar_type(), zt::kFloat);
@@ -700,6 +701,20 @@ TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
             EXPECT_EQ((opacity.alpha[0] - expected).abs().max().item<float>(),
                       0);
             EXPECT_GT(elem_f(both.alpha, 7 * 17 + 8), 0);
+
+            request.depth_normal = request.alpha = request.expected_depth =
+                true;
+            const auto maps =
+                zsplat::render_outputs(cloud, camera, options, request);
+            EXPECT_EQ((maps.rgb - image).abs().max().item<float>(), 0);
+            const auto encoded = zsplat::visualize_normals(maps.depth_normal);
+            EXPECT_NEAR(elem_f(encoded, 2 * 17 * 19 + 7 * 17 + 8), 1, 1e-5);
+            zsplat::DepthDisplayOptions display;
+            display.auto_range = true;
+            display.colormap = zsplat::DepthPalette::Gray;
+            const auto gray = zsplat::visualize_depth(
+                maps.expected_depth, maps.alpha, display);
+            EXPECT_GT(elem_f(gray, 7 * 17 + 8), 0);
         }
         EXPECT_EQ(zt::cuda::GetStream(), stream);
     }
@@ -711,7 +726,7 @@ TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlphaAndDepth) {
     zsplat::RenderOptions options;
     options.background = {0.125F, 0.25F, 0.75F};
     zsplat::RenderRequest request;
-    request.alpha = request.rgb = true;
+    request.alpha = request.rgb = request.depth_normal = true;
     request.accumulated_depth = request.expected_depth = request.median_depth =
         true;
     CloudSpec spec{};
@@ -720,6 +735,7 @@ TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlphaAndDepth) {
         const auto maps =
             zsplat::render_outputs(make_cloud(spec), camera, options, request);
         EXPECT_EQ(maps.alpha.abs().max().item<float>(), 0);
+        EXPECT_EQ(maps.depth_normal.abs().max().item<float>(), 0);
         EXPECT_EQ(maps.accumulated_depth.abs().max().item<float>(), 0);
         EXPECT_EQ(maps.expected_depth.abs().max().item<float>(), 0);
         EXPECT_EQ(maps.median_depth.abs().max().item<float>(), 0);
@@ -1011,6 +1027,206 @@ TEST(RenderOutputs, CanRequestEachDepthIndependently) {
         check(maps.expected_depth, request.expected_depth, 3);
         check(maps.median_depth, request.median_depth, 2);
     }
+}
+
+TEST(RenderOutputs, NormalsUseExpectedDepthAndHideUnrequestedMaps) {
+    const zsplat::PinholeCamera camera({17, 5, 16, 16, 8.5F, 2.5F}, {});
+    CloudSpec spec;
+    append_splat(spec, {0, 0, 2}, 0.5F, {1, 0, 0});
+    // Opacity is below the median threshold throughout the image.
+    const auto cloud = make_cloud(spec, {-1});
+    for (auto profile : {zsplat::RasterProfile::Training,
+                         zsplat::RasterProfile::ViewerGeometry}) {
+        zsplat::RenderRequest request;
+        request.profile = profile;
+        request.depth_normal = true;
+        const auto only = zsplat::render_outputs(cloud, camera, {}, request);
+        EXPECT_FALSE(only.rgb.defined());
+        EXPECT_FALSE(only.accumulated_depth.defined());
+        EXPECT_FALSE(only.expected_depth.defined());
+        EXPECT_FALSE(only.median_depth.defined());
+        EXPECT_FALSE(only.alpha.defined());
+        EXPECT_NEAR(
+            elem_f(only.depth_normal, 2 * 17 * 5 + 2 * 17 + 8), -1, 1e-5);
+        request.median_depth = true;
+        for (int mask = 1; mask <= 3; ++mask) {
+            request.alpha = (mask & 1) != 0;
+            request.expected_depth = (mask & 2) != 0;
+            const auto maps =
+                zsplat::render_outputs(cloud, camera, {}, request);
+            EXPECT_EQ(maps.alpha.defined(), request.alpha);
+            EXPECT_EQ(maps.expected_depth.defined(), request.expected_depth);
+            EXPECT_EQ(maps.median_depth.max().item<float>(), 0);
+            EXPECT_NE(only.depth_normal.data_ptr(),
+                      maps.depth_normal.data_ptr());
+            EXPECT_EQ((only.depth_normal - maps.depth_normal)
+                          .abs()
+                          .max()
+                          .item<float>(),
+                      0);
+            if (request.alpha && request.expected_depth) {
+                const auto reconstructed = zsplat::normals_from_depth(
+                    maps.expected_depth, maps.alpha, camera.intrinsics());
+                EXPECT_EQ((reconstructed - maps.depth_normal)
+                              .abs()
+                              .max()
+                              .item<float>(),
+                          0);
+            }
+        }
+    }
+}
+
+TEST(DepthNormals, ReconstructsOffCenterTiltedPlaneAndEncodesViewerAxes) {
+    const zsplat::PinholeIntrinsics k{7, 5, 19, 26, 1.25F, 3.75F};
+    // Intersect each pixel ray with Z = 2 + 0.3 X - 0.4 Y.
+    std::vector<float> z;
+    for (int x = 0; x < 7; ++x) {
+        for (int y = 0; y < 5; ++y) {
+            z.push_back(
+                2 / (1 - 0.3F * (static_cast<float>(x) + 0.5F - k.cx) / k.fx +
+                     0.4F * (static_cast<float>(y) + 0.5F - k.cy) / k.fy));
+        }
+    }
+    const auto depth = to_cuda(z, {1, 7, 5}).transpose(1, 2);
+    const auto normals =
+        zsplat::normals_from_depth(depth, zt::ones_like(depth), k);
+    const std::array<float, 3> background{0.1F, 0.2F, 0.3F};
+    const auto rgb = zsplat::visualize_normals(normals, background);
+    EXPECT_NE(normals.data_ptr(), rgb.data_ptr());
+    const std::array<double, 3> axis{0.3, -0.4, -1};
+    for (const auto& map : {normals, rgb}) {
+        EXPECT_EQ(map.device(), depth.device());
+        EXPECT_EQ(map.scalar_type(), zt::kFloat);
+        EXPECT_TRUE(map.is_contiguous());
+        ASSERT_EQ(map.sizes(), (zt::IntArrayRef{3, 5, 7}));
+    }
+    const auto n = normals.cpu();
+    const auto color = rgb.cpu();
+    for (int c = 0; c < 3; ++c) {
+        const double value = axis[c] / std::sqrt(1.25);
+        for (int i = 0; i < 35; ++i) {
+            const bool border = i < 7 || i >= 28 || i % 7 == 0 || i % 7 == 6;
+            EXPECT_NEAR(elem_f(n, c * 35 + i), border ? 0 : value, 1e-5);
+            EXPECT_NEAR(
+                elem_f(color, c * 35 + i),
+                border ? background[c] : 0.5 + (c == 0 ? 0.5 : -0.5) * value,
+                1e-5);
+        }
+    }
+}
+
+TEST(DepthNormals, RequiresContinuousCoveredCenterAndFourNeighbors) {
+    const zsplat::PinholeIntrinsics k{3, 3, 10, 10, 1.5F, 1.5F};
+    auto sample = [&](int i, float depth, float coverage) {
+        std::vector<float> z(9, 20), alpha(9, 1);
+        z[i] = depth;
+        alpha[i] = coverage;
+        return zsplat::normals_from_depth(
+            to_cuda(z, {1, 3, 3}), to_cuda(alpha, {1, 3, 3}), k);
+    };
+    // Missing diagonals are immaterial. Exactly 5% and 2% are inclusive.
+    EXPECT_FLOAT_EQ(elem_f(sample(0, 0, 0), 22), -1);
+    EXPECT_LT(elem_f(sample(5, 21, 0.02F), 22), -0.9F);
+    for (int i : {1, 3, 4, 5, 7}) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(sample(i, 0, 1).abs().max().item<float>(), 0);
+        EXPECT_EQ(sample(i, 20, 0.019F).abs().max().item<float>(), 0);
+        EXPECT_EQ(sample(i, 18.99F, 1).abs().max().item<float>(), 0);
+    }
+    EXPECT_EQ(sample(4, std::numeric_limits<float>::quiet_NaN(), 1)
+                  .abs()
+                  .max()
+                  .item<float>(),
+              0);
+}
+
+TEST(DepthDisplay, MatchesViewerTransferFunctionsAndCoverage) {
+    zsplat::DepthDisplayOptions options;
+    options.depth_min = 1;
+    options.depth_max = 1.5F;
+    options.colormap = zsplat::DepthPalette::Gray;
+    options.background = {0.2F, 0.4F, 0.6F};
+    const auto depth = to_cuda({0.5F, 1.125F, 2, 1, 1}, {1, 1, 5});
+    const auto alpha = to_cuda({1, 1, 1, 0.02F, 0.195F}, {1, 1, 5});
+    const auto gray = zsplat::visualize_depth(depth, alpha, options);
+    ASSERT_EQ(gray.sizes(), (zt::IntArrayRef{3, 1, 5}));
+    EXPECT_EQ(gray.device(), depth.device());
+    EXPECT_TRUE(gray.is_contiguous());
+    EXPECT_EQ(gray.scalar_type(), zt::kFloat);
+    for (int c = 0; c < 3; ++c) {
+        const float bg = options.background[c];
+        EXPECT_NEAR(elem_f(gray, c * 5), 1, 1e-6);
+        EXPECT_NEAR(elem_f(gray, c * 5 + 1), 0.84375, 1e-6);
+        EXPECT_NEAR(elem_f(gray, c * 5 + 2), 0, 1e-6);
+        EXPECT_NEAR(elem_f(gray, c * 5 + 3), bg, 1e-6);
+        EXPECT_NEAR(elem_f(gray, c * 5 + 4), bg + (1 - bg) * 0.15625, 1e-6);
+    }
+    const auto z = to_cuda({1, 5, 25}, {1, 1, 3});
+    const auto opaque = zt::ones_like(z);
+    // Ratio halfway between 1.75 and 24 gives equal linear and log weights.
+    options.depth_max = 12.875F;
+    options.colormap = zsplat::DepthPalette::Palette;
+    const auto palette = zsplat::visualize_depth(z, opaque, options);
+    auto smooth = [](double t) { return t * t * (3 - 2 * t); };
+    const double proximity =
+        1 - smooth(0.5 * (4 / 11.875 + std::log(5) / std::log(12.875)));
+    const double weight = smooth((proximity - 0.43) / 0.24);
+    EXPECT_NEAR(elem_f(palette, 1), 0.36 * weight, 1e-5);
+    EXPECT_NEAR(elem_f(palette, 4), 0.5 + 0.235 * weight, 1e-5);
+    EXPECT_NEAR(elem_f(palette, 7), 0.65 - 0.24 * weight, 1e-5);
+    options.depth_max = 25;
+    options.colormap = zsplat::DepthPalette::Turbo;
+    const auto turbo = zsplat::visualize_depth(z, opaque, options);
+    // Geometric midpoint maps to the middle Turbo stop in log mode.
+    EXPECT_NEAR(elem_f(turbo, 0), 48 / 255.0, 1e-5);
+    EXPECT_NEAR(elem_f(turbo, 4), 252 / 255.0, 1e-5);
+    EXPECT_NEAR(elem_f(turbo, 8), 3 / 255.0, 1e-5);
+}
+
+TEST(DepthDisplay, AutoRangeIgnoresInvalidPixelsAndCentersFlatPlanes) {
+    zsplat::DepthDisplayOptions options;
+    options.auto_range = true;
+    options.colormap = zsplat::DepthPalette::Gray;
+    options.background = {0.25F, 0.5F, 0.75F};
+    const auto z = to_cuda(
+        {0, 1, 2, 4, 1e9F, std::numeric_limits<float>::quiet_NaN()}, {1, 1, 6});
+    const auto alpha = to_cuda({1, 0.01F, 1, 1, 1, 1}, {1, 1, 6});
+    const auto rgb = zsplat::visualize_depth(z, alpha, options);
+    for (int i : {0, 1, 4, 5}) EXPECT_FLOAT_EQ(elem_f(rgb, i), 0.25F);
+    EXPECT_FLOAT_EQ(elem_f(rgb, 2), 1);
+    EXPECT_FLOAT_EQ(elem_f(rgb, 3), 0);
+    const auto flat = to_cuda({2, 2.00001F}, {1, 1, 2});
+    const auto mid =
+        zsplat::visualize_depth(flat, zt::ones_like(flat), options);
+    EXPECT_FLOAT_EQ(elem_f(mid, 0), 0.5F);
+    EXPECT_FLOAT_EQ(elem_f(mid, 1), 0.5F);
+}
+
+TEST(DepthDisplay, RejectsInvalidMapsCameraAndDisplayOptions) {
+    const auto z = to_cuda(std::vector<float>(9, 1), {1, 3, 3});
+    const auto wrong_type = zt::zeros(z.sizes(), z.options().dtype(zt::kInt));
+    zsplat::PinholeIntrinsics k{3, 3, 10, 10, 1.5F, 1.5F};
+    for (const auto& bad :
+         {zt::Tensor{}, z.cpu(), z[0], wrong_type, to_cuda({1}, {1, 1, 1})}) {
+        EXPECT_THROW(zsplat::normals_from_depth(z, bad, k), std::runtime_error);
+        EXPECT_THROW(zsplat::visualize_depth(bad, z), std::runtime_error);
+    }
+    EXPECT_THROW(zsplat::visualize_normals(z), std::runtime_error);
+    k.width = 4;
+    EXPECT_THROW(zsplat::normals_from_depth(z, z, k), std::runtime_error);
+    k.width = 3;
+    k.fx = 0;
+    EXPECT_THROW(zsplat::normals_from_depth(z, z, k), std::runtime_error);
+    zsplat::DepthDisplayOptions options;
+    options.depth_max = 0;
+    EXPECT_THROW(zsplat::visualize_depth(z, z, options), std::runtime_error);
+    options.depth_max = 5;
+    options.colormap = static_cast<zsplat::DepthPalette>(99);
+    EXPECT_THROW(zsplat::visualize_depth(z, z, options), std::runtime_error);
+    options.colormap = zsplat::DepthPalette::Gray;
+    options.background[0] = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(zsplat::visualize_depth(z, z, options), std::runtime_error);
 }
 
 TEST(RasterRender, BlendsInDepthOrderAtPixelCenters) {

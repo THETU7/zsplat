@@ -1,8 +1,8 @@
-# 第七阶段计划 · CUDA 多通道前向渲染
+# CUDA 多通道前向渲染
 
 目标是让调用者从同一组高斯和针孔相机按需获取 RGB、Alpha、深度和表面法线。
 第一版只做前向。保留现有 `render`、`raster_backward` 和训练默认行为。
-7.1 至 7.3 已实现 RGB、Alpha、三种深度及两套光栅化配置，见[最小示例](../examples/render_outputs.cpp)。下文其余通道和配置按计划逐步接入。
+[最小示例](../examples/render_outputs.cpp) 可在 CUDA 构建目录运行 `./zsplat_render_outputs`。
 
 ## 参考路径与选择
 
@@ -17,9 +17,9 @@
   [zsplat 查看器](VIEWER.md#与-lichtfeld-studio-对照深度和法线) 为几何显示基准。
   默认深度视图与拾取用中值深度，表面法线固定用期望深度。
 
-## 目标调用契约
+## 调用契约
 
-在 [Raster.h](../include/zsplat/Raster.h) 增加独立前向入口，示例先覆盖最常用的组合。
+[Raster.h](../include/zsplat/Raster.h) 提供独立前向入口。下面的例子按视口规则生成几何图，再将其映射到 RGB。
 
 ```cpp
 zsplat::RenderRequest request;
@@ -27,6 +27,11 @@ request.profile = zsplat::RasterProfile::ViewerGeometry;
 request.alpha = request.expected_depth = request.median_depth = true;
 request.depth_normal = true;
 auto maps = zsplat::render_outputs(cloud, camera, options, request);
+zsplat::DepthDisplayOptions display;
+display.depth_min = 1;
+display.depth_max = 12;
+auto depth = zsplat::visualize_depth(maps.median_depth, maps.alpha, display);
+auto normal = zsplat::visualize_normals(maps.depth_normal);
 ```
 
 | 字段 | 形状 | 定义 |
@@ -52,6 +57,17 @@ auto maps = zsplat::render_outputs(cloud, camera, options, request);
   此项之前。分母必须单独累计。法线使用 0.02 覆盖率门限并排除无效深度。
 - 同一请求内共享一套投影、排序和合成规则。若需同时精确复现 GUI 的 RGB 和
   几何模式，分别请求两种配置。两种顺序在遮挡交界处可能选择不同的高斯。
+
+## 从现有张量生成显示图
+
+`normals_from_depth(expected_depth, alpha, intrinsics)` 可直接复用已有的期望深度图。
+对中心和上下左右四个像素检查深度、覆盖率和 5% 深度跳变，再用反投影点的
+中心差分叉积求法线，图像边界无效。显示时零向量使用背景色。
+
+`visualize_depth` 可传入中值或期望深度。将 `colormap` 设为 `DepthPalette::Gray`
+得到近白远黑的灰度图，另有 `Palette`（默认）与 `Turbo`。设 `auto_range = true`
+可在设备上统计可见深度范围，平面使用色带中点。显示图按覆盖率与背景混合。
+三个辅助函数均接收 CUDA float32，必要时复制非连续输入，返回独立的 [3,H,W] 张量。
 
 ## 分步实现与验收
 

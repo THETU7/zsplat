@@ -78,6 +78,9 @@ void backward_sh_adam(RenderContext& context,
 
 #ifdef BUILD_CUDA_MODULE
 namespace cuda {
+decltype(zsplat::normals_from_depth) normals_from_depth;
+decltype(zsplat::visualize_normals) visualize_normals;
+decltype(zsplat::visualize_depth) visualize_depth;
 decltype(kernel::launch_preprocess) launch_preprocess;
 decltype(kernel::smoothing_variance) smoothing_variance;
 decltype(kernel::flush_sh) flush_sh;

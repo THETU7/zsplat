@@ -51,6 +51,7 @@ struct RenderRequest {
     // the far plane. Training keeps its fixed Z > 0.2 cutoff.
     float near_plane = 0.2F;
     float far_plane = 0.0F;
+    bool depth_normal = false;  // Reconstruct from expected depth and alpha.
 };
 
 struct RenderOutputs {
@@ -64,6 +65,7 @@ struct RenderOutputs {
     zt::Tensor accumulated_depth;  // Sum of w * Z.
     zt::Tensor expected_depth;     // Sum of w * Z divided by sum of w.
     zt::Tensor median_depth;       // First Z at cumulative opacity >= 0.5.
+    zt::Tensor depth_normal;       // [3,H,W] as in normals_from_depth.
 };
 
 // Forward only. Requested maps own fresh contiguous float32 storage on the
@@ -74,6 +76,37 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
                              const PinholeCamera& camera,
                              const RenderOptions& options,
                              const RenderRequest& request);
+
+enum class DepthPalette { Palette, Gray, Turbo };
+
+struct DepthDisplayOptions {
+    DepthPalette colormap = DepthPalette::Palette;
+    bool auto_range = false;
+    float depth_min = 0.1F;
+    float depth_max = 100.0F;
+    std::array<float, 3> background = {};
+};
+
+// These forward-only helpers take float32 CUDA maps on one device. Strided
+// inputs are packed as needed. Each returns a fresh contiguous [3,H,W]
+// float32 tensor on the same device using the current ztensor stream.
+// Depth and alpha are [1,H,W]. Normals are [3,H,W] in COLMAP camera space.
+//
+// Back-project four neighbors. Return camera-facing unit normals, or zero
+// at borders, invalid samples, alpha < 0.02 or depth jumps above 5%.
+zt::Tensor normals_from_depth(const zt::Tensor& expected_depth,
+                              const zt::Tensor& alpha,
+                              const PinholeIntrinsics& intrinsics);
+
+// Encode right/up/toward-camera as RGB. Zero normals use the background.
+zt::Tensor visualize_normals(const zt::Tensor& normal,
+                             std::array<float, 3> background = {});
+
+// Map depth to RGB using viewer coverage blending. Automatic range uses
+// visible depths on device and maps flat surfaces to the palette midpoint.
+zt::Tensor visualize_depth(const zt::Tensor& depth,
+                           const zt::Tensor& alpha,
+                           const DepthDisplayOptions& options = {});
 
 // Camera-side snapshot consumed by the raster kernels: full intrinsics, the
 // frustum tangent limits derived from them, the row-major world-to-camera
