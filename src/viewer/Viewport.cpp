@@ -704,6 +704,10 @@ void Viewport::set_fov(double degrees) {
 
 void Viewport::set_display(const DisplaySettings& display,
                            const RenderOptions& options) {
+    if (!(display.depth_min >= 0 && display.depth_min < display.depth_max &&
+          display.depth_max <= 1e7F))
+        throw std::invalid_argument(
+            "Depth range requires 0 <= min < max <= 10000000");
     if (!(display.near_plane >= 0.001F && display.near_plane <= 1e6F) ||
         !(display.far_plane == 0 || (display.far_plane > display.near_plane &&
                                      display.far_plane <= 1e7F)) ||
@@ -925,6 +929,10 @@ void Viewport::keyPressEvent(QKeyEvent* event) {
     // Native window containers can receive key presses directly, bypassing
     // the parent widget's action shortcuts.
     if (event->modifiers() == Qt::NoModifier) {
+        if (mode_key && mode_key(event->key())) {
+            event->accept();
+            return;
+        }
         if (event->key() == Qt::Key_F11 ||
             (event->key() == Qt::Key_Escape && !overlay_.visible)) {
             if (!event->isAutoRepeat() && toggle_focus) toggle_focus();

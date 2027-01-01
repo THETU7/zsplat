@@ -95,7 +95,69 @@ void compare_pixel(const std::vector<float>& rgb,
     }
 }
 
+void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
+    const PinholeCamera camera(kCamera, {});
+    DisplaySettings display;
+    raster.set_cloud(make_cloud(sample_points()));
+    auto render_mode = [&] {
+        raster.prepare(camera, options, display);
+        auto result = raster.read_rgb();
+        if (raster.read_depth(31, 17) != 2 || raster.read_depth(94, 62) != 0)
+            throw std::runtime_error("Incorrect median depth readback");
+        return result;
+    };
+    render_mode();
+    display.mode = RenderMode::Alpha;
+    const auto alpha = render_mode();
+    compare_pixel(alpha, kCamera, 31, 17, {0.875F, 0.875F, 0.875F});
+    compare_pixel(alpha, kCamera, 94, 62, {0, 0, 0});
+
+    display.mode = RenderMode::Depth;
+    display.depth_auto = false;
+    display.depth_turbo = false;
+    display.depth_min = 1;
+    display.depth_max = 3;
+    // Weights 1/2, 1/4, 1/8 at depths 2, 2, 3: E[z] = 15/7.
+    constexpr float t = 4.F / 7;
+    const auto expected = render_mode();
+    compare_pixel(expected, kCamera, 31, 17, {t, t, t});
+    compare_pixel(expected, kCamera, 94, 62, options.background);
+    display.depth_median = true;
+    compare_pixel(render_mode(), kCamera, 31, 17, {0.5F, 0.5F, 0.5F});
+    display.depth_turbo = true;
+    compare_pixel(
+        render_mode(), kCamera, 31, 17, {164.F / 255, 252.F / 255, 60.F / 255});
+
+    // Two separate surfaces, both centered on pixel centers. Automatic
+    // normalization must ignore the empty background.
+    auto far = sample_points().front();
+    far.opacity_logit = 4;
+    far.mean[0] = 45 * far.mean[2] / kCamera.fx;
+    auto near = far;
+    near.mean = {0, 0, 2};
+    raster.set_cloud(make_cloud({near, far}));
+    display.depth_auto = true;
+    display.depth_turbo = false;
+    const auto automatic = render_mode();
+    compare_pixel(automatic, kCamera, 31, 17, {0, 0, 0});
+    compare_pixel(automatic, kCamera, 76, 17, {1, 1, 1});
+    compare_pixel(automatic, kCamera, 94, 62, options.background);
+    if (raster.read_depth(76, 17) != 3)
+        throw std::runtime_error("Incorrect far surface depth");
+
+    near.opacity_logit = -1;
+    raster.set_cloud(make_cloud({near, far}));
+    raster.prepare(camera, options, display);
+    const auto flat = raster.read_rgb();
+    compare_pixel(flat, kCamera, 31, 17, options.background);
+    compare_pixel(flat, kCamera, 76, 17, {0.5F, 0.5F, 0.5F});
+    if (raster.read_depth(31, 17) != 0)
+        throw std::runtime_error(
+            "Picked a translucent surface below threshold");
+}
+
 void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
+    check_display_modes(raster, options);
     const PinholeCamera camera(kCamera, {});
     raster.set_cloud(make_cloud({}));
     raster.prepare(camera, options);

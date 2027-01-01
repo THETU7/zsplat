@@ -44,6 +44,7 @@ public:
     void set_navigation(const QString& tool, bool compass, bool visible);
     const ViewportOverlay& navigation() const { return overlay_; }
     std::function<void()> toggle_focus;
+    std::function<bool(int)> mode_key;
     struct Performance {
         uint64_t used = 0, budget = 0;
         std::optional<uint64_t> vram_used, vram_total;

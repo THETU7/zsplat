@@ -9,6 +9,7 @@ namespace zsplat::viewer {
 namespace {
 
 #include "composite_comp.h"
+#include "depth_comp.h"
 #include "lines_frag.h"
 #include "lines_vert.h"
 #include "merge_comp.h"
@@ -34,8 +35,11 @@ struct CameraData {
     std::array<uint32_t, 4> dimensions;
     std::array<float, 4> background;
     std::array<float, 4> clipping;
+    std::array<float, 2> depth_range;
+    uint32_t mode;
+    uint32_t depth_flags;
 };
-static_assert(sizeof(CameraData) == 128);
+static_assert(sizeof(CameraData) == 144);
 
 CameraData camera_data(const PinholeCamera& camera,
                        const RenderOptions& options,
@@ -264,7 +268,7 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
     camera_ = Buffer(
         context_, sizeof(CameraData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, true);
     counter_ = storage(
-        sizeof(uint32_t),
+        3 * sizeof(uint32_t),
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     counter_readback_ = Buffer(
         context_, sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
@@ -281,6 +285,7 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
             compute_pipeline(device, layout_.get(), radix_scatter_comp);
     }
     composite_ = compute_pipeline(device, layout_.get(), composite_comp);
+    depth_ = compute_pipeline(device, layout_.get(), depth_comp);
 }
 
 Buffer GaussianRaster::upload(const void* source,
@@ -500,6 +505,15 @@ void GaussianRaster::prepare(const PinholeCamera& camera,
                      display.far_plane,
                      static_cast<float>((degree + 1) * (degree + 1)),
                      0};
+    ZT_CHECK(display.depth_min >= 0 && display.depth_max > display.depth_min &&
+                 std::isfinite(display.depth_max),
+             "Invalid depth range");
+    mode_ = display.mode;
+    data.mode = static_cast<uint32_t>(mode_);
+    data.depth_range = {display.depth_min, display.depth_max};
+    data.depth_flags = (display.depth_auto ? 1U : 0U) |
+                       (display.depth_median ? 2U : 0U) |
+                       (display.depth_turbo ? 4U : 0U);
     camera_.write(&data, sizeof(data));
     if (!shared_cloud_ && !model_.get()) {
         model_ = storage(sizeof(float));
@@ -622,19 +636,26 @@ void GaussianRaster::record_composite(VkCommandBuffer cmd) const {
                    VK_ACCESS_SHADER_READ_BIT);
     compute(cmd, composite_.get(), {instances_, 0, source, 0});
     vkCmdDispatch(cmd, grid_.width, grid_.height, 1);
+    if (mode_ == RenderMode::Depth) {
+        memory_barrier(cmd,
+                       kCompute,
+                       VK_ACCESS_SHADER_WRITE_BIT,
+                       kCompute,
+                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        compute(cmd, depth_.get(), {});
+        vkCmdDispatch(cmd, grid_.width, grid_.height, 1);
+    }
 }
 
-std::vector<float> GaussianRaster::read_rgb() {
-    Buffer host(
-        context_, image_.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-    VkCommandBuffer cmd = context_.begin();
-    record_composite(cmd);
+void GaussianRaster::copy_pixels(VkCommandBuffer cmd,
+                                 Buffer& host,
+                                 VkDeviceSize offset) {
     memory_barrier(cmd,
                    kCompute,
                    VK_ACCESS_SHADER_WRITE_BIT,
                    VK_PIPELINE_STAGE_TRANSFER_BIT,
                    VK_ACCESS_TRANSFER_READ_BIT);
-    const VkBufferCopy copy{0, 0, image_.size()};
+    const VkBufferCopy copy{offset, 0, host.size()};
     vkCmdCopyBuffer(cmd, image_.get(), host.get(), 1, &copy);
     memory_barrier(cmd,
                    VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -642,6 +663,27 @@ std::vector<float> GaussianRaster::read_rgb() {
                    VK_PIPELINE_STAGE_HOST_BIT,
                    VK_ACCESS_HOST_READ_BIT);
     context_.submit();
+}
+
+float GaussianRaster::read_depth(uint32_t x, uint32_t y) {
+    ZT_CHECK(x < extent_.width && y < extent_.height,
+             "Depth pixel outside viewport");
+    const VkDeviceSize pixel = VkDeviceSize{y} * extent_.width + x;
+    // Reuse the one-word projection readback. No full-frame copy or re-render.
+    copy_pixels(context_.begin(),
+                counter_readback_,
+                pixel * kPixelBytes + 3 * sizeof(float));
+    float depth = 0;
+    counter_readback_.read(&depth, sizeof(depth));
+    return depth;
+}
+
+std::vector<float> GaussianRaster::read_rgb() {
+    Buffer host(
+        context_, image_.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    VkCommandBuffer cmd = context_.begin();
+    record_composite(cmd);
+    copy_pixels(cmd, host, 0);
     std::vector<float> rgba(image_.size() / sizeof(float));
     host.read(rgba.data(), image_.size());
     const size_t size = static_cast<size_t>(extent_.width) * extent_.height;

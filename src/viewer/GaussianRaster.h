@@ -29,6 +29,9 @@ public:
                  const DisplaySettings& display = {});
     void record_composite(VkCommandBuffer cmd) const;
     std::vector<float> read_rgb();
+    // Read one camera-space median Z from the last completed composite.
+    // Coordinates are render pixels. Zero means no surface at 50% opacity.
+    float read_depth(uint32_t x, uint32_t y);
 
     // Two VkRect2D headers followed by tightly packed RGBA8 pixels.
     void set_overlay(const void* data, VkDeviceSize bytes);
@@ -62,6 +65,7 @@ private:
     void compute(VkCommandBuffer cmd,
                  VkPipeline pipeline,
                  const Work& work) const;
+    void copy_pixels(VkCommandBuffer cmd, Buffer& host, VkDeviceSize offset);
     void dispatch_linear(VkCommandBuffer cmd, uint32_t groups) const;
     uint32_t record_radix_sort(VkCommandBuffer cmd) const;
 
@@ -75,11 +79,12 @@ private:
     DeviceObject<VkDescriptorPool, vkDestroyDescriptorPool> pool_;
     DeviceObject<VkPipelineLayout, vkDestroyPipelineLayout> layout_;
     DeviceObject<VkPipeline, vkDestroyPipeline> project_, sort_, merge_,
-        composite_, screen_, lines_, overlay_;
+        composite_, depth_, screen_, lines_, overlay_;
     DeviceObject<VkPipeline, vkDestroyPipeline> radix_count_, radix_scan_,
         radix_scatter_;
     VkDescriptorSet set_ = VK_NULL_HANDLE;
     uint32_t count_ = 0, coefficients_ = 1, guide_count_ = 0;
+    RenderMode mode_ = RenderMode::Rgb;
     bool shared_cloud_ = false;
     uint32_t capacity_ = 0, instances_ = 0;
     VkExtent2D extent_{}, grid_{};

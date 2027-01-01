@@ -5,6 +5,7 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 shared uvec2 range;
 shared uint active_pixels;
+shared uint tile_min, tile_max;
 shared Splat batch[256];
 shared uint coverage[256];
 
@@ -41,6 +42,8 @@ void main() {
         range = uvec2(lower_bound(tile), lower_bound(tile + 1));
         uvec2 valid = min(uvec2(tile_size), camera.dimensions.xy - tile_origin);
         active_pixels = valid.x * valid.y;
+        tile_min = 0;
+        tile_max = 0;
     }
     barrier();
 
@@ -51,6 +54,7 @@ void main() {
     uint pixel_mask = 1u << (subtile.y * 4 + subtile.x);
     vec3 rgb = vec3(0);
     float transmittance = 1;
+    float median = 0;
     for (uint first = range.x; first < range.y; first += 256) {
         uint length = min(256, range.y - first);
         if (lane < length) {
@@ -75,12 +79,35 @@ void main() {
                 break;
             }
             rgb += batch[i].color.rgb * (alpha * transmittance);
+            if (transmittance > 0.5 && remaining <= 0.5)
+                median = batch[i].color.w;
             transmittance = remaining;
         }
         barrier();
         if (active_pixels == 0) break;
     }
+    float opacity = 1 - transmittance;
+    if (camera.mode == depth_mode) {
+        float z = (camera.depth_flags & median_depth) != 0 ? median :
+                  (opacity > 0 ? rgb.r / opacity : 0);
+        if (isinf(z) || isnan(z)) z = 0;
+        if ((camera.depth_flags & auto_range) != 0) {
+            if (z > 0) {
+                atomicMax(tile_min, ~floatBitsToUint(z));
+                atomicMax(tile_max, floatBitsToUint(z));
+            }
+            barrier();
+            if (lane == 0 && tile_max != 0) {
+                atomicMax(inverted_min_z, tile_min);
+                atomicMax(max_z, tile_max);
+            }
+        }
+        rgb = vec3(z);
+    } else if (camera.mode == alpha_mode) {
+        rgb = vec3(opacity);
+    } else {
+        rgb += transmittance * camera.background.rgb;
+    }
     if (inside)
-        pixels[pixel.y * camera.dimensions.x + pixel.x] =
-            vec4(rgb + transmittance * camera.background.rgb, 1);
+        pixels[pixel.y * camera.dimensions.x + pixel.x] = vec4(rgb, median);
 }

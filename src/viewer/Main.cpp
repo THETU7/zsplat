@@ -14,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QKeyEvent>
 #include <QKeySequence>
 #include <QLabel>
 #include <QMainWindow>
@@ -399,6 +400,11 @@ public:
             run([this, on] { set_guides(on); });
         });
         toolbar->addSeparator();
+        toolbar->addWidget(inspector_->mode_box());
+        viewport_->mode_key = [this](int key) {
+            return inspector_->mode_key(key);
+        };
+        toolbar->addSeparator();
         toolbar->addWidget(ui_label("Camera  "));
         cameras_->setSizeAdjustPolicy(
             QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -547,6 +553,16 @@ public:
     }
 
 protected:
+    void keyPressEvent(QKeyEvent* event) override {
+        // Handle only keys that editors did not already consume.
+        if (event->modifiers() == Qt::NoModifier && viewport_->isVisible() &&
+            inspector_->mode_key(event->key())) {
+            event->accept();
+            return;
+        }
+        QMainWindow::keyPressEvent(event);
+    }
+
     void dragEnterEvent(QDragEnterEvent* event) override {
         const auto urls = event->mimeData()->urls();
         if (urls.size() == 1 && urls.front().isLocalFile())
@@ -756,7 +772,13 @@ private:
     QJsonObject rendering() const {
         const auto& d = viewport_->display();
         const auto& rgb = viewport_->render_options().background;
-        return {{"model_visible", d.model},
+        return {{"mode", Inspector::mode_id(d.mode)},
+                {"depth_auto", d.depth_auto},
+                {"depth_min", d.depth_min},
+                {"depth_max", d.depth_max},
+                {"depth_colormap", d.depth_turbo ? "turbo" : "gray"},
+                {"depth_statistic", d.depth_median ? "median" : "expected"},
+                {"model_visible", d.model},
                 {"axes", d.axes},
                 {"frustums", d.frustums},
                 {"grid", d.grid},
@@ -771,6 +793,25 @@ private:
     QJsonObject set_rendering(const QJsonObject& args) {
         auto d = viewport_->display();
         auto options = viewport_->render_options();
+        if (args.contains("mode"))
+            d.mode = Inspector::parse_mode(args.value("mode").toString());
+        if (args.contains("depth_colormap")) {
+            const auto map = args.value("depth_colormap").toString();
+            if (map != "gray" && map != "turbo")
+                throw std::invalid_argument("Unknown depth color map");
+            d.depth_turbo = map == "turbo";
+        }
+        if (args.contains("depth_statistic")) {
+            const auto statistic = args.value("depth_statistic").toString();
+            if (statistic != "expected" && statistic != "median")
+                throw std::invalid_argument("Unknown depth statistic");
+            d.depth_median = statistic == "median";
+        }
+        d.depth_auto = args.value("depth_auto").toBool(d.depth_auto);
+        d.depth_min =
+            static_cast<float>(args.value("depth_min").toDouble(d.depth_min));
+        d.depth_max =
+            static_cast<float>(args.value("depth_max").toDouble(d.depth_max));
         d.model = args.value("model_visible").toBool(d.model);
         d.axes = args.value("axes").toBool(d.axes);
         d.frustums = args.value("frustums").toBool(d.frustums);
@@ -1024,7 +1065,25 @@ void ViewerWindow::register_tools(McpServer& server) {
         });
     add("viewport.set_rendering",
         "Update preview settings without changing training.",
-        {{"model_visible", "boolean", "Show Gaussians", false},
+        {{"mode", "string", "Preview mode: rgb, depth or alpha", false},
+         {"depth_auto",
+          "boolean",
+          "Automatically map the visible depth range",
+          false},
+         {"depth_min",
+          "number",
+          "Manual depth minimum, nonnegative and below depth_max",
+          false},
+         {"depth_max",
+          "number",
+          "Manual depth maximum above depth_min, up to 10000000",
+          false},
+         {"depth_colormap", "string", "Depth color map: gray or turbo", false},
+         {"depth_statistic",
+          "string",
+          "Depth statistic: expected or median",
+          false},
+         {"model_visible", "boolean", "Show Gaussians", false},
          {"axes", "boolean", "Show XYZ axes", false},
          {"frustums", "boolean", "Show registered cameras", false},
          {"grid", "boolean", "Show XZ grid", false},

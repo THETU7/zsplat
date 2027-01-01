@@ -935,5 +935,61 @@ IGS+ 目标 %1，恢复 %2，边缘回退 %3，均匀回退 %4</translation>
         <source>Invalid rendering settings</source>
         <translation>渲染设置无效</translation>
     </message>
+    <message>
+        <source>Render mode</source>
+        <translation>渲染模式</translation>
+    </message>
+    <message>
+        <source>RGB   (1)</source>
+        <translation>彩色   (1)</translation>
+    </message>
+    <message>
+        <source>Depth   (2)</source>
+        <translation>深度   (2)</translation>
+    </message>
+    <message>
+        <source>Alpha   (4)</source>
+        <translation>不透明度   (4)</translation>
+    </message>
+    <message>
+        <source>Expected</source>
+        <translation>期望深度</translation>
+    </message>
+    <message>
+        <source>Median</source>
+        <translation>中值深度</translation>
+    </message>
+    <message>
+        <source>Depth statistic</source>
+        <translation>深度计算</translation>
+    </message>
+    <message>
+        <source>Grayscale</source>
+        <translation>灰度</translation>
+    </message>
+    <message>
+        <source>Turbo</source>
+        <translation>Turbo 伪彩色</translation>
+    </message>
+    <message>
+        <source>Color map</source>
+        <translation>色彩映射</translation>
+    </message>
+    <message>
+        <source>Automatic depth range</source>
+        <translation>自动深度范围</translation>
+    </message>
+    <message>
+        <source>Minimum depth</source>
+        <translation>最小深度</translation>
+    </message>
+    <message>
+        <source>Maximum depth</source>
+        <translation>最大深度</translation>
+    </message>
+    <message>
+        <source>Depth range requires 0 &lt;= min &lt; max &lt;= 10000000</source>
+        <translation>深度范围须满足 0 ≤ 最小值 &lt; 最大值 ≤ 10000000</translation>
+    </message>
 </context>
 </TS>

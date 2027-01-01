@@ -142,7 +142,10 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     splat.center = center;
     splat.support = extent + support_padding;
     splat.conic_opacity = vec4(conic, opacity);
-    splat.color = vec4(spherical_color(base+11, direction), 0);
+    // Reuse the red accumulator for weighted depth outside RGB mode.
+    vec3 value = camera.mode == rgb_mode ? spherical_color(base+11, direction)
+                                         : vec3(p.z, 0, 0);
+    splat.color = vec4(value, p.z);
     return true;
 }
 

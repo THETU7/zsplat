@@ -450,12 +450,34 @@ def main():
     render = "viewport.set_rendering"
     initial = client.call("viewer.get_state")["rendering"]
     for invalid in ({"near_plane": 1, "far_plane": 0.5, "grid": True},
+                    {"mode": "unknown"}, {"depth_statistic": "average"},
+                    {"depth_colormap": "red"}, {"depth_min": -1},
+                    {"mode": "depth", "depth_min": 2, "depth_max": 2},
+                    {"depth_max": 1e8}, {"depth_auto": 1},
                     {"background": "red"}, {"sh_degree": 4}, {"render_scale": 0}):
         client.call(render, error="invalid_argument", **invalid)
     assert client.call("viewer.get_state")["rendering"] == initial
+    assert initial["mode"] == "rgb"
+    depth = client.call(render, mode="depth")
+    assert depth["depth_auto"] and depth["depth_statistic"] == "expected"
+    assert depth["depth_colormap"] == "turbo"
+    assert client.capture()[0]["camera_id"] == camera_id
+    manual = dict(depth_auto=False, depth_min=1, depth_max=12,
+                  depth_statistic="median", depth_colormap="gray")
+    modified = client.call(render, **manual)
+    assert modified == {**depth, **manual}
+    assert client.call("viewer.get_state")["rendering"] == modified
+    check_language(client)
+    client.capture()
+    client.call(render, mode="rgb", **{key: initial[key] for key in manual})
+    assert client.call("viewer.get_state")["rendering"] == initial
     client.call(render, model_visible=False, background="#152437")
     _, blank = client.capture()
-    client.call(render, grid=True)
+    assert client.call(render, mode="alpha")["mode"] == "alpha"
+    assert client.capture()[1] != blank
+    client.call(render, mode="depth")
+    assert client.capture()[1] == blank
+    client.call(render, mode="rgb", grid=True)
     assert client.call("viewer.get_state")["guides_visible"]
     current = client.call(render, grid=False, model_visible=True, sh_degree=0,
                           render_scale=0.5, near_plane=0.3, far_plane=1000)

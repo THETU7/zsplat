@@ -140,6 +140,15 @@ Qt Linguist 的 `lrelease` 则生成并嵌入 QM，否则嵌入同一份 TS。�
   模型，0 到 3 限制上限）、`render_scale`（0.25 到 1）、`near_plane` 和
   `far_plane`（0 表示无限远）。`viewport.set_guides` 关闭时隐藏全部辅助线，
   开启时显示坐标轴和视锥。Mip 沿用 `viewport.set_mip_variance`。
+- 工具栏、渲染侧栏和 `viewport.set_rendering` 共用 `mode`。在视口按
+  `1` 切换到彩色（`rgb`，默认），`2` 切换到深度（`depth`），`4` 切换到累计
+  不透明度（`alpha`，黑色为透明，白色为不透明）。模式只影响预览和截图。
+- 深度采用相机坐标的 Z 值。`depth_statistic` 可选 `expected`（默认，按合成贡献
+  加权平均）或 `median`（累计不透明度首次达到 0.5 时的深度）。无有效深度时
+  显示背景色。`depth_colormap` 可选 `turbo`（默认）或 `gray`（近黑远白）。
+  `depth_auto` 默认开启，每帧按有效像素的最小和最大深度映射。关闭后使用
+  `depth_min` 和 `depth_max`（默认 0 和 100，须满足 0 ≤ 最小值 < 最大值 ≤ 10⁷）。
+  范围外的值映射到色带端点，裁剪面保持不变。切换模式保留深度设置。
 - `camera.set_fov` 的 `degrees` 设置垂直视场角（1 到 179 度），退出数据集相机。
   `viewer.get_state` 返回 `inspector`、`rendering`、`model_count`、
   `model_sh_degree` 和 `mip_variance`。原生颜色选择器由用户操作，打开时

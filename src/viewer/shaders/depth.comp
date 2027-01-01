@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define ZSPLAT_MAP_IMAGE
+#include "bindings.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+// Linear approximation to Turbo, from near (violet) to far (dark red).
+vec3 turbo(float t) {
+    const vec3 stops[] = vec3[](
+        vec3(48, 18, 59), vec3(70, 107, 227), vec3(40, 188, 235),
+        vec3(50, 242, 152), vec3(164, 252, 60), vec3(238, 208, 58),
+        vec3(251, 126, 33), vec3(210, 49, 5), vec3(122, 4, 3));
+    float p = t * 8;
+    int i = min(int(p), 7);
+    return mix(stops[i], stops[i + 1], p - float(i)) / 255.0;
+}
+
+void main() {
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(pixel, camera.dimensions.xy))) return;
+    uint index = pixel.y * camera.dimensions.x + pixel.x;
+    float z = pixels[index].r;
+    vec3 color = camera.background.rgb;
+    if (z > 0) {
+        vec2 range = camera.depth_range;
+        if ((camera.depth_flags & auto_range) != 0) {
+            range = vec2(uintBitsToFloat(~inverted_min_z), uintBitsToFloat(max_z));
+            // Ignore numerical noise in expected depth on a flat plane.
+            if (range.y - range.x <= 1e-5 * range.y) range.x = range.y;
+        }
+        float t = range.y > range.x ?
+                  clamp((z - range.x) / (range.y - range.x), 0, 1) : 0.5;
+        color = (camera.depth_flags & turbo_map) != 0 ? turbo(t) : vec3(t);
+    }
+    pixels[index].rgb = color;
+}

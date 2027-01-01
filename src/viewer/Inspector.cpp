@@ -256,6 +256,54 @@ void Inspector::update_camera() {
     refresh();
 }
 
+namespace {
+struct PreviewMode {
+    RenderMode mode;
+    const char* id;
+    const char* label;
+    int key;
+};
+constexpr PreviewMode modes[] = {
+    {RenderMode::Rgb, "rgb", "RGB   (1)", Qt::Key_1},
+    {RenderMode::Depth, "depth", "Depth   (2)", Qt::Key_2},
+    {RenderMode::Alpha, "alpha", "Alpha   (4)", Qt::Key_4}};
+}  // namespace
+
+QString Inspector::mode_id(RenderMode mode) {
+    for (auto item : modes)
+        if (item.mode == mode) return item.id;
+    throw std::invalid_argument("Unknown render mode");
+}
+
+RenderMode Inspector::parse_mode(const QString& id) {
+    for (auto item : modes)
+        if (id == item.id) return item.mode;
+    throw std::invalid_argument("Unknown render mode");
+}
+
+bool Inspector::mode_key(int key) {
+    for (auto item : modes) {
+        if (item.key == key) {
+            change({{"mode", item.id}});
+            return true;
+        }
+    }
+    return false;
+}
+
+QComboBox* Inspector::mode_box() {
+    auto* box = new QComboBox;
+    ui_tip(box, "Render mode");
+    for (auto item : modes) ui_item(box, item.label, item.id);
+    connect(box, &QComboBox::activated, this, [this, box] {
+        change({{"mode", box->currentData().toString()}});
+    });
+    sync_.push_back([this, box] {
+        box->setCurrentIndex(box->findData(mode_id(viewport_.display().mode)));
+    });
+    return box;
+}
+
 QWidget* Inspector::rendering() {
     auto* scroll = new QScrollArea;
     scroll->setWidgetResizable(true);
@@ -275,7 +323,83 @@ QWidget* Inspector::rendering() {
         layout->addLayout(form);
         return form;
     };
+    auto number = [this](QFormLayout* form,
+                         const char* label,
+                         double min,
+                         double max,
+                         double step,
+                         int precision,
+                         auto read,
+                         auto write) {
+        auto* box = new QDoubleSpinBox;
+        box->setDecimals(precision);
+        box->setRange(min, max);
+        box->setSingleStep(step);
+        box->setKeyboardTracking(false);
+        form->addRow(ui_label(label), box);
+        connect(box,
+                &QDoubleSpinBox::valueChanged,
+                this,
+                [this, write](double value) {
+                    if (!updating_) write(value);
+                });
+        sync_.push_back([box, read] { box->setValue(read()); });
+        return box;
+    };
     auto* display = group("Display");
+    display->addRow(ui_label("Render mode"), mode_box());
+    auto* depth_panel = new QWidget;
+    auto* depth = new QFormLayout(depth_panel);
+    depth->setContentsMargins(0, 0, 0, 0);
+    depth->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    display->addRow(depth_panel);
+    auto* statistic = new QComboBox;
+    ui_item(statistic, "Expected", "expected");
+    ui_item(statistic, "Median", "median");
+    depth->addRow(ui_label("Depth statistic"), statistic);
+    connect(statistic, &QComboBox::activated, this, [this, statistic] {
+        change({{"depth_statistic", statistic->currentData().toString()}});
+    });
+    auto* colormap = new QComboBox;
+    ui_item(colormap, "Grayscale", "gray");
+    ui_item(colormap, "Turbo", "turbo");
+    depth->addRow(ui_label("Color map"), colormap);
+    connect(colormap, &QComboBox::activated, this, [this, colormap] {
+        change({{"depth_colormap", colormap->currentData().toString()}});
+    });
+    auto* auto_range = ui_caption(new QCheckBox, "Automatic depth range");
+    depth->addRow(auto_range);
+    connect(auto_range, &QCheckBox::clicked, this, [this](bool on) {
+        change({{"depth_auto", on}});
+    });
+    auto* low = number(
+        depth,
+        "Minimum depth",
+        0,
+        1e7,
+        0.1,
+        5,
+        [this] { return viewport_.display().depth_min; },
+        [this](double v) { change({{"depth_min", v}}); });
+    auto* high = number(
+        depth,
+        "Maximum depth",
+        0,
+        1e7,
+        0.1,
+        5,
+        [this] { return viewport_.display().depth_max; },
+        [this](double v) { change({{"depth_max", v}}); });
+    sync_.push_back(
+        [this, depth_panel, statistic, colormap, auto_range, low, high] {
+            const auto& d = viewport_.display();
+            depth_panel->setVisible(d.mode == RenderMode::Depth);
+            statistic->setCurrentIndex(d.depth_median ? 1 : 0);
+            colormap->setCurrentIndex(d.depth_turbo ? 1 : 0);
+            auto_range->setChecked(d.depth_auto);
+            low->setEnabled(!d.depth_auto);
+            high->setEnabled(!d.depth_auto);
+        });
     auto* toggles = new QGridLayout;
     toggles->setVerticalSpacing(4);
     display->addRow(toggles);
@@ -324,29 +448,6 @@ QWidget* Inspector::rendering() {
     });
     sync_.push_back(
         [this, sh] { sh->setCurrentIndex(viewport_.display().sh_degree + 1); });
-    auto number = [this](QFormLayout* form,
-                         const char* label,
-                         double min,
-                         double max,
-                         double step,
-                         int precision,
-                         auto read,
-                         auto write) {
-        auto* box = new QDoubleSpinBox;
-        box->setDecimals(precision);
-        box->setRange(min, max);
-        box->setSingleStep(step);
-        box->setKeyboardTracking(false);
-        form->addRow(ui_label(label), box);
-        connect(box,
-                &QDoubleSpinBox::valueChanged,
-                this,
-                [this, write](double value) {
-                    if (!updating_) write(value);
-                });
-        sync_.push_back([box, read] { box->setValue(read()); });
-        return box;
-    };
     mip_control_ = number(
         splats,
         "Mip variance (px²)",

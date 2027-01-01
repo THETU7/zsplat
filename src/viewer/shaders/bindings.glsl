@@ -7,7 +7,14 @@ layout(set = 0, binding = 0, std140) uniform Camera {
     uvec4 dimensions; // width, height, tiles x, tiles y
     vec4 background; // RGB and Gaussian scale modifier
     vec4 clipping; // near, far (0 = infinite), maximum SH coefficients, reserved
+    vec2 depth_range;
+    uint mode;
+    uint depth_flags;
 } camera;
+
+// Match RenderMode and CameraData in GaussianRaster.cpp.
+const uint rgb_mode = 0, depth_mode = 1, alpha_mode = 2;
+const uint auto_range = 1, median_depth = 2, turbo_map = 4;
 
 vec3 camera_point(vec3 world) {
     vec4 point = vec4(world, 1);
@@ -29,9 +36,17 @@ layout(set = 0, binding = 1, std430) readonly buffer Model { float raw[]; };
 layout(set = 0, binding = 2, std430) buffer Projected { Splat splats[]; };
 // Entries are ordered lexicographically by (tile, positive depth bits, ID).
 layout(set = 0, binding = 3, std430) buffer Bins { uvec4 entries[]; };
-layout(set = 0, binding = 4, std430) buffer Counter { uint count; };
+layout(set = 0, binding = 4, std430) buffer Counter {
+    uint count;
+    // Positive IEEE floats sort as uints. Complement the minimum to
+    // accumulate both extrema with atomicMax after the same zero fill.
+    uint inverted_min_z;
+    uint max_z;
+};
 #ifdef ZSPLAT_READ_IMAGE
 layout(set = 0, binding = 5, std430) readonly buffer Image { vec4 pixels[]; };
+#elif defined(ZSPLAT_MAP_IMAGE)
+layout(set = 0, binding = 5, std430) buffer Image { vec4 pixels[]; };
 #else
 layout(set = 0, binding = 5, std430) writeonly buffer Image { vec4 pixels[]; };
 #endif

@@ -5,6 +5,9 @@
 #include <QJsonObject>
 #include <vector>
 
+#include "DisplaySettings.h"
+
+class QComboBox;
 class QDoubleSpinBox;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -30,6 +33,10 @@ public:
     void add_camera(int64_t id, const QString& name);
     void update_model(const QString& name, bool training = false);
     void update_camera();
+    QComboBox* mode_box();
+    bool mode_key(int key);
+    static QString mode_id(RenderMode mode);
+    static RenderMode parse_mode(const QString& id);
     void refresh();
     void set_busy(bool busy);
     static QString camera_label(int64_t id, const QString& name);
