@@ -240,4 +240,109 @@ TEST(CameraTest, RejectsInvalidOrthographicScale) {
     EXPECT_THROW(zsplat::Camera(k, {}), std::runtime_error);
 }
 
+TEST(CameraTest, NonlinearProjectionRoundTripsAndResizes) {
+    const std::array<zsplat::CameraIntrinsics, 4> lenses{
+        zsplat::FisheyeIntrinsics{640, 480, 110, 105, 315, 211, {.01F, .001F}},
+        zsplat::EquirectangularIntrinsics{640, 480},
+        zsplat::OpenCVIntrinsics{
+            640, 480, 110, 105, 315, 211, {.01F, .001F, .0001F}, {.01F, -.01F}},
+        zsplat::ThinPrismFisheyeIntrinsics{640,
+                                           480,
+                                           110,
+                                           105,
+                                           315,
+                                           211,
+                                           {.01F, .001F, .0001F, .00001F},
+                                           {.01F, -.01F},
+                                           {.003F, .004F}}};
+    zsplat::CameraPose pose;
+    pose.translation = {1, 2, 3};
+    const auto world = from_values({-1, -2, -1, -3, 0, -2}, {2, 3});
+    for (const auto& lens : lenses) {
+        const zsplat::Camera camera(lens, pose);
+        const auto pixels = camera.project(world);
+        const bool axial = camera.model() == zsplat::CameraModel::OpenCV;
+        const auto result =
+            camera.unproject(pixels, from_values({2, axial ? 1.F : 3.F}, {2}));
+        for (int i = 0; i < 6; ++i)
+            EXPECT_NEAR(
+                result.data_ptr<float>()[i], world.data_ptr<float>()[i], 1e-5F);
+        const auto resized = camera.resized(320, 960);
+        const auto p = resized.project_point({-2, 2, 1});
+        EXPECT_NEAR(p[0], pixels.data_ptr<float>()[2] * .5F, 1e-4F);
+        EXPECT_NEAR(p[1], pixels.data_ptr<float>()[3] * 2, 1e-4F);
+    }
+}
+
+TEST(CameraTest, FisheyeHandlesRearHemisphereAndInvalidDirections) {
+    const zsplat::Camera camera(
+        zsplat::FisheyeIntrinsics{800, 800, 100, 100, 400, 400}, {});
+    const auto uv = camera.project_point({1, 0, -1});
+    EXPECT_NEAR(uv[0], 400 + 75 * std::acos(-1.), 1e-4);
+    const auto point = camera.unproject_pixel(uv[0], uv[1], std::sqrt(2.F));
+    EXPECT_NEAR(point[2], -1, 1e-6);
+    EXPECT_TRUE(std::isnan(camera.project_point({0, 0, -1})[0]));
+    EXPECT_TRUE(std::isnan(camera.unproject_pixel(0, 0, 1)[0]));
+}
+
+TEST(CameraTest, EquirectangularWrapsAtRearAndMapsPoles) {
+    const zsplat::Camera camera(zsplat::EquirectangularIntrinsics{720, 360},
+                                {});
+    EXPECT_FLOAT_EQ(camera.project_point({1, 0, 0})[0], 540);
+    EXPECT_FLOAT_EQ(camera.project_point({0, -1, 0})[1], 0);
+    for (float u : {0.F, 720.F}) {
+        const auto p = camera.unproject_pixel(u, 180, 3);
+        EXPECT_NEAR(p[0], 0, 1e-6);
+        EXPECT_FLOAT_EQ(p[2], -3);
+    }
+}
+
+TEST(CameraTest, OpenCVRejectsUnsupportedRadialCoefficient) {
+    const zsplat::OpenCVIntrinsics k{100, 100, 25, 25, 50, 50, {0, 0, 0, 1}};
+    EXPECT_THROW(zsplat::Camera(k, {}), std::runtime_error);
+}
+
+TEST(CameraTest, ThinPrismTermsUseTheUndistortedAnglePlane) {
+    const zsplat::Camera camera(
+        zsplat::ThinPrismFisheyeIntrinsics{
+            640, 480, 100, 120, 320, 240, {.1F}, {.01F, .02F}, {.03F, .04F}},
+        {});
+    // Unit angle on +x gives x' = 1.1 + 3*p2 + sx1 and y' = p1 + sy1.
+    const auto uv = camera.project_point({std::sin(1.F), 0, std::cos(1.F)});
+    EXPECT_NEAR(uv[0], 439, 1e-4);
+    EXPECT_NEAR(uv[1], 246, 1e-4);
+}
+
+TEST(CameraTest, RejectsFoldedDistortionEvenWhenLocalSlopeRecovers) {
+    zsplat::OpenCVIntrinsics k{640, 480, 100, 100, 320, 240, {-.25F}};
+    const zsplat::Camera camera(k, {});
+    EXPECT_NEAR(camera.distortion_limit_squared(), 4. / 3., 1e-6);
+    EXPECT_FLOAT_EQ(camera.project_point({1, 0, 1})[0], 395);
+    EXPECT_TRUE(std::isnan(camera.project_point({2, 0, 1})[0]));
+    EXPECT_TRUE(std::isnan(camera.unproject_pixel(420, 240, 1)[0]));
+    // The radial derivative is 1 - 3t + 1.25t^2. Both local slopes
+    // are positive again at t = 4, beyond the second root.
+    k.radial = {-1, .25F};
+    const zsplat::Camera folded(k, {});
+    EXPECT_NEAR(folded.distortion_limit_squared(), .4, 1e-6);
+    EXPECT_TRUE(std::isnan(folded.project_point({2, 0, 1})[0]));
+    k.radial = {1};
+    k.tangential = {0, -2.F / 3};
+    const zsplat::Camera mixed(k, {});
+    EXPECT_TRUE(std::isnan(mixed.project_point({1.1F, 0, 1})[0]));
+    EXPECT_TRUE(std::isfinite(mixed.project_point({0.01F, 0, 1})[0]));
+    // Tangential folds must be checked even for zero radial coefficients.
+    k.radial = {};
+    k.tangential = {0, -.5F};
+    const zsplat::Camera tangential(k, {});
+    EXPECT_TRUE(std::isnan(tangential.project_point({2, 0, 1})[0]));
+}
+
+TEST(CameraTest, FisheyeRejectsRepeatedStationaryPoint) {
+    // Derivative (1 - 15t)^2, with no sign change.
+    const zsplat::Camera camera(
+        zsplat::FisheyeIntrinsics{640, 480, 100, 100, 320, 240, {-10, 45}}, {});
+    EXPECT_NEAR(camera.distortion_limit_squared(), 1. / 15., 1e-6);
+    EXPECT_TRUE(std::isnan(camera.project_point({1, 0, 1})[0]));
+}
 }  // namespace
