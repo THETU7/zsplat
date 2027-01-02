@@ -11,6 +11,7 @@
 namespace zsplat::viewer {
 
 struct GuideVertex {
+    // World coordinates, or normalized screen XY for nonlinear lenses.
     std::array<float, 3> position;
     std::array<float, 3> color;
     // World-space center and bounding radius. A zero radius leaves axes fixed.
@@ -31,12 +32,13 @@ public:
     std::vector<float> read_rgb();
     // Render one Normal frame and copy both float buffers to the host.
     struct GeometryFrame {
-        std::vector<float> pixels;  // Interleaved normal RGB and median Z.
+        std::vector<float> pixels;  // Interleaved normal RGB and median depth.
         std::vector<float> expected_depth;
     };
     GeometryFrame read_geometry();
-    // Read one camera-space median Z from the last completed composite.
-    // Coordinates are render pixels. Zero means no surface at 50% opacity.
+    // Read median depth (radial for fisheye/panorama, otherwise Z) from the
+    // last completed composite. Coordinates are render pixels. Zero means no
+    // surface at 50% opacity.
     float read_depth(uint32_t x, uint32_t y);
 
     // Three VkRect2D headers followed by tightly packed RGBA8 pixels.
@@ -87,12 +89,14 @@ private:
         descriptors_;
     DeviceObject<VkDescriptorPool, vkDestroyDescriptorPool> pool_;
     DeviceObject<VkPipelineLayout, vkDestroyPipelineLayout> layout_;
-    DeviceObject<VkPipeline, vkDestroyPipeline> project_, sort_, merge_,
-        composite_, depth_, normal_, screen_, lines_, overlay_;
+    DeviceObject<VkPipeline, vkDestroyPipeline> project_, nonlinear_project_,
+        panorama_composite_, sort_, merge_, composite_, depth_, normal_,
+        screen_, lines_, overlay_;
     DeviceObject<VkPipeline, vkDestroyPipeline> radix_count_, radix_scan_,
         radix_scatter_;
     VkDescriptorSet set_ = VK_NULL_HANDLE;
     uint32_t count_ = 0, coefficients_ = 1, guide_count_ = 0;
+    CameraModel model_type_ = CameraModel::Pinhole;
     RenderMode mode_ = RenderMode::Rgb;
     bool shared_cloud_ = false;
     uint32_t capacity_ = 0, instances_ = 0;

@@ -77,6 +77,8 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     vec3 p = camera_point(world);
     float z = camera_depth(p);
     if (clipped(z)) return false;
+    // The antipodal direction has no unique fisheye azimuth.
+    if (fisheye() && p.z < 0 && all(equal(p.xy, vec2(0)))) return false;
     vec2 center = project_point(p);
     if (any(isnan(center)) || any(isinf(center))) return false;
 
@@ -160,10 +162,27 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     vec2 grid = vec2(camera.dimensions.zw);
     uvec2 first = uvec2(clamp(floor((center-bound)/float(tile_size)), vec2(0), grid));
     uvec2 end = uvec2(clamp(ceil((center+bound)/float(tile_size)), vec2(0), grid));
+    if (panorama()) {
+        // Convert the wrapped pixel interval into a contiguous tile range.
+        // Wrap in pixels first: the last tile need not be full width.
+        float w = size.x;
+        uint columns = camera.dimensions.z;
+        if (2 * bound.x >= w) {
+            first.x = 0;
+            end.x = columns;
+        } else if (center.x < bound.x) {
+            first.x = uint(floor((center.x - bound.x + w) / tile_size));
+            end.x += columns;
+        } else if (center.x + bound.x > w) {
+            end.x = columns + uint(ceil((center.x + bound.x - w) / tile_size));
+        }
+        // Opposite ends of the interval can touch the same tile.
+        end.x = min(end.x, first.x + columns);
+    }
     uvec2 tiles = end - first;
     if (any(equal(tiles, uvec2(0)))) return false;
     bool columns = tiles.x < tiles.y;
-    bool strip_cull = tight && tiles.x * tiles.y > 4u;
+    bool strip_cull = !panorama() && tight && tiles.x * tiles.y > 4u;
     float correlation = strip_cull ? -conic.y / sqrt(product) : 0;
     footprint = columns ? Footprint(first.yx, end.yx, center.yx, extent.yx,
                                     correlation, true, strip_cull)
@@ -235,6 +254,8 @@ void main() {
         uvec2 span = ellipse_span(footprint, y);
         for (uint x = span.x; x < span.y; ++x) {
             uvec2 tile = footprint.scan_columns ? uvec2(y, x) : uvec2(x, y);
+            if (panorama() && tile.x >= camera.dimensions.z)
+                tile.x -= camera.dimensions.z;
             entries[slot++] = uvec4(tile.y * camera.dimensions.z + tile.x, depth, id, 0);
         }
     }

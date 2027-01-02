@@ -306,7 +306,112 @@ void check_orthographic(GaussianRaster& raster, const RenderOptions& options) {
         throw std::runtime_error("Incorrect orthographic depth ordering");
 }
 
+void check_lenses(GaussianRaster& raster, const RenderOptions& options) {
+    constexpr std::array<float, 4> radial{0.02F, 0.003F, 0, 0};
+    constexpr std::array<float, 2> tangent{0.012F, -0.015F};
+    const FisheyeIntrinsics fish{95, 63, 18, 17, 31.5F, 17.5F, radial};
+    const ThinPrismFisheyeIntrinsics prism{
+        95, 63, 18, 17, 31.5F, 17.5F, radial, tangent, {0.028F, -0.021F}};
+    const OpenCVIntrinsics opencv{
+        95, 63, 45, 52, 31.5F, 17.5F, radial, tangent};
+    const EquirectangularIntrinsics panorama{95, 63};
+    DisplaySettings display;
+    display.mode = RenderMode::Alpha;
+    for (const Camera& camera : {Camera(fish, {}),
+                                 Camera(prism, {}),
+                                 Camera(opencv, {}),
+                                 Camera(panorama, {})}) {
+        // This pixel is behind the camera for the two fisheye lenses.
+        Point point{camera.unproject_pixel(70.5F, 28.5F, 2),
+                    {0.16F, 0.11F, 0.09F},
+                    {1, 0, 0, 0},
+                    {1, 1, 1},
+                    2};
+        raster.set_cloud(make_cloud({point}));
+        raster.prepare(camera, options, display);
+        const auto alpha = raster.read_rgb();
+        const float peak = 1 / (1 + std::exp(-2.F));
+        compare_pixel(alpha, kCamera, 70, 28, {peak, peak, peak});
+        if (!(std::abs(raster.read_depth(70, 28) - 2) <= 1e-5F))
+            throw std::runtime_error("Incorrect nonlinear camera depth");
+
+        // Compare the projected ellipse against a finite-difference CPU
+        // Jacobian. The sample is offset one pixel along both axes.
+        float xx = 0.3F, yy = 0.3F, xy = 0;
+        constexpr float h = 0.004F;
+        for (size_t i = 0; i < 3; ++i) {
+            auto a = point.mean, b = point.mean;
+            a[i] += h;
+            b[i] -= h;
+            const auto u = camera.project_point(a), v = camera.project_point(b);
+            const float dx = (u[0] - v[0]) * point.scale[i] / (2 * h);
+            const float dy = (u[1] - v[1]) * point.scale[i] / (2 * h);
+            xx += dx * dx;
+            yy += dy * dy;
+            xy += dx * dy;
+        }
+        const float expected =
+            peak * std::exp(-0.5F * (xx + yy - 2 * xy) / (xx * yy - xy * xy));
+        if (!(std::abs(alpha[29 * 95 + 71] - expected) < 0.001F))
+            throw std::runtime_error("Incorrect projected lens covariance");
+    }
+
+    // A folded radial polynomial maps this point back to the principal
+    // point unless the renderer rejects the invalid branch.
+    const OpenCVIntrinsics folded{95, 63, 45, 52, 31.5F, 17.5F, {-0.25F}};
+    raster.set_cloud(make_cloud(
+        {{{2, 0, 1}, {0.1F, 0.1F, 0.1F}, {1, 0, 0, 0}, {1, 1, 1}, 2}}));
+    raster.prepare(Camera(folded, {}), options, display);
+    compare_pixel(raster.read_rgb(), folded, 31, 17, {0, 0, 0});
+
+    const OpenCVIntrinsics mixed{
+        95, 63, 45, 52, 31.5F, 17.5F, {1}, {0, -2.F / 3}};
+    raster.set_cloud(make_cloud(
+        {{{1.1F, 0, 1}, {0.1F, 0.1F, 0.1F}, {1, 0, 0, 0}, {1, 1, 1}, 2}}));
+    raster.prepare(Camera(mixed, {}), options, display);
+    compare_pixel(raster.read_rgb(), mixed, 31, 17, {0, 0, 0});
+
+    // The final tile is incomplete. The seam must render a single image
+    // on each side even when the ellipse covers more than a full turn.
+    const Camera camera(panorama, {});
+    Point seam{{0, 0, -2}, {0.3F, 0.3F, 0.3F}, {1, 0, 0, 0}, {1, 1, 1}, 2};
+    for (float scale : {0.3F, 10.F}) {
+        seam.scale[0] = scale;
+        raster.set_cloud(make_cloud({seam}));
+        raster.prepare(camera, options, display);
+        const auto alpha = raster.read_rgb();
+        float sigma = scale * 95.F / (4 * 3.14159265F);
+        float value =
+            std::exp(-0.125F / (sigma * sigma + 0.3F)) / (1 + std::exp(-2.F));
+        for (size_t x : {0U, 94U})
+            compare_pixel(alpha, panorama, x, 31, {value, value, value});
+    }
+    display.mode = RenderMode::Normal;
+    raster.prepare(camera, options, display);
+    const auto normals = raster.read_rgb();
+    const auto ray = camera.unproject_pixel(0.5F, 31.5F, 1);
+    compare_pixel(normals,
+                  panorama,
+                  0,
+                  31,
+                  {0.5F - 0.5F * ray[0], 0.5F, 0.5F + 0.5F * ray[2]});
+
+    // The tilted major axis runs through the opposite meridian four
+    // pixels above/below the center. Both sides must retain coverage.
+    seam.scale = {6, 0.1F, 0.3F};
+    seam.rotation = {1, 0, 0, -0.0315F};
+    display.mode = RenderMode::Alpha;
+    raster.set_cloud(make_cloud({seam}));
+    raster.prepare(camera, options, display);
+    const auto tilted = raster.read_rgb();
+    for (size_t y : {27U, 35U})
+        for (size_t x : {46U, 47U, 48U})
+            if (!(tilted[y * 95 + x] > 0.35F && tilted[y * 95 + x] < 0.65F))
+                throw std::runtime_error("Tilted panorama ellipse seam");
+}
+
 void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
+    check_lenses(raster, options);
     check_orthographic(raster, options);
     check_normals(
         raster,

@@ -3,6 +3,7 @@
 #include "bindings.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const bool wrap_longitude = false;
 shared uvec2 range;
 shared uint active_pixels;
 shared uint tile_min, tile_max;
@@ -62,13 +63,20 @@ void main() {
         if (lane < length) {
             Splat splat = splats[sorted_entry(first + lane).z];
             batch[lane] = splat;
-            coverage[lane] = subtile_mask(splat, vec2(tile_origin));
+            coverage[lane] = wrap_longitude ? 0xffffu : subtile_mask(splat, vec2(tile_origin));
         }
         barrier();
         for (uint i = 0; i < length && active_pixel; ++i) {
             if ((coverage[i] & pixel_mask) == 0) continue;
             vec2 d = batch[i].center - (vec2(pixel) + 0.5);
             vec4 conic = batch[i].conic_opacity;
+            if (wrap_longitude) {
+                // Choose the periodic copy nearest in the conic metric.
+                // A tilted, wide ellipse can peak a half turn away on a row.
+                float width = float(camera.dimensions.x);
+                float offset = conic.y * d.y / conic.x;
+                d.x -= width * round((d.x + offset) / width);
+            }
             float power = -0.5 * (conic.x*d.x*d.x + conic.z*d.y*d.y) - conic.y*d.x*d.y;
             if (!(power <= 0)) continue;
             float opacity = conic.w * exp(power);

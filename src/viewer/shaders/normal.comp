@@ -9,11 +9,13 @@ layout(local_size_x = 16, local_size_y = 16) in;
 // The center and every neighbor must have a reliable, continuous surface.
 vec3 surface_color(uvec2 p, uint index) {
     vec3 empty = camera.background.rgb;
-    if (any(equal(p, uvec2(0))) ||
-        any(greaterThanEqual(p + 1, camera.dimensions.xy))) return empty;
     uint width = camera.dimensions.x;
+    if (p.y == 0 || p.y + 1 == camera.dimensions.y ||
+        (!panorama() && (p.x == 0 || p.x + 1 == width))) return empty;
+    uint left = p.x == 0 ? index + width - 1 : index - 1;
+    uint right = p.x + 1 == width ? index + 1 - width : index + 1;
     float z = surface_z[index];
-    vec4 depths = vec4(surface_z[index - 1], surface_z[index + 1],
+    vec4 depths = vec4(surface_z[left], surface_z[right],
                        surface_z[index - width], surface_z[index + width]);
     if (z <= 1e-6 || any(lessThanEqual(depths, vec4(1e-6))) ||
         any(greaterThan(abs(depths - z), vec4(0.05 * max(z, 1e-4))))) return empty;
@@ -26,7 +28,9 @@ vec3 surface_color(uvec2 p, uint index) {
     vec3 n = cross(dx, dy);
     float squared = dot(n, n);
     if (!(squared >= 1e-24) || isinf(squared)) return empty;
-    if (dot(n, camera_ray(pixel)) > 0) n = -n;
+    vec3 ray = camera_ray(pixel);
+    if (any(isnan(ray))) return empty;
+    if (dot(n, ray) > 0) n = -n;
     // COLMAP right/down/forward to right/up/toward viewer.
     return 0.5 + vec3(0.5, -0.5, -0.5) * (n * inversesqrt(squared));
 }

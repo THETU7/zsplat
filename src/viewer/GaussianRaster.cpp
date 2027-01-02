@@ -30,7 +30,7 @@ constexpr VkDeviceSize kSplatBytes = 48, kEntryBytes = 16, kPixelBytes = 16;
 constexpr VkDeviceSize kCounterBytes = 3 * sizeof(uint32_t);
 constexpr VkPipelineStageFlags kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 
-struct CameraData {
+struct alignas(16) CameraData {
     std::array<std::array<float, 4>, 3> rows;
     std::array<float, 4> eye;
     std::array<float, 4> intrinsics;
@@ -42,10 +42,20 @@ struct CameraData {
     std::array<float, 2> depth_range;
     uint32_t mode;
     uint32_t depth_flags;
+    std::array<float, 4> radial;
+    std::array<float, 4> extra;
+    float distortion_limit_squared;
 };
-static_assert(sizeof(CameraData) == 144);
+static_assert(sizeof(CameraData) == 192);
+static_assert(offsetof(CameraData, distortion_limit_squared) == 176);
+static_assert(offsetof(CameraData, radial) == 144);
 static_assert(offsetof(CameraData, model) == 124);
 static_assert(static_cast<uint32_t>(CameraModel::Orthographic) == 1);
+
+static_assert(static_cast<uint32_t>(CameraModel::Fisheye) == 2);
+static_assert(static_cast<uint32_t>(CameraModel::Equirectangular) == 3);
+static_assert(static_cast<uint32_t>(CameraModel::OpenCV) == 4);
+static_assert(static_cast<uint32_t>(CameraModel::ThinPrismFisheye) == 5);
 
 CameraData camera_data(const Camera& camera,
                        const RenderOptions& options,
@@ -61,17 +71,42 @@ CameraData camera_data(const Camera& camera,
             data.eye[axis] -= rotation[3 * row + axis] * t;
     }
     data.model = camera.model();
+    data.distortion_limit_squared = camera.distortion_limit_squared();
     if (data.model == CameraModel::Orthographic) {
         const auto& k = camera.intrinsics_as<OrthographicIntrinsics>();
         data.intrinsics = {k.sx, k.sy, k.cx, k.cy};
+    } else if (data.model == CameraModel::Fisheye) {
+        const auto& k = camera.intrinsics_as<FisheyeIntrinsics>();
+        data.intrinsics = {k.fx, k.fy, k.cx, k.cy};
+        data.radial = k.radial;
+    } else if (data.model == CameraModel::Equirectangular) {
+        constexpr float pi = 3.14159265358979323846F;
+        const float x = 0.5F * static_cast<float>(extent.width);
+        const float y = 0.5F * static_cast<float>(extent.height);
+        data.intrinsics = {x / pi, 2 * y / pi, x, y};
+    } else if (data.model == CameraModel::OpenCV) {
+        const auto& k = camera.intrinsics_as<OpenCVIntrinsics>();
+        data.intrinsics = {k.fx, k.fy, k.cx, k.cy};
+        data.radial = k.radial;
+        data.radial[3] = 0;
+        data.extra = {k.tangential[0], k.tangential[1], 0, 0};
+    } else if (data.model == CameraModel::ThinPrismFisheye) {
+        const auto& k = camera.intrinsics_as<ThinPrismFisheyeIntrinsics>();
+        data.intrinsics = {k.fx, k.fy, k.cx, k.cy};
+        data.radial = k.radial;
+        data.extra = {k.tangential[0], k.tangential[1], k.prism[0], k.prism[1]};
     } else {
         const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
         data.intrinsics = {k.fx, k.fy, k.cx, k.cy};
     }
+    const auto finite = [](const auto& values) {
+        return std::all_of(values.begin(), values.end(), [](float v) {
+            return std::isfinite(v);
+        });
+    };
     ZT_CHECK(data.intrinsics[0] > 0 && data.intrinsics[1] > 0 &&
-                 std::all_of(data.intrinsics.begin(),
-                             data.intrinsics.end(),
-                             [](float v) { return std::isfinite(v); }),
+                 finite(data.intrinsics) && finite(data.radial) &&
+                 finite(data.extra),
              "Invalid viewer camera intrinsics");
     data.dimensions = {extent.width, extent.height, grid.width, grid.height};
     std::copy(options.background.begin(),
@@ -111,11 +146,17 @@ VkPipelineShaderStageCreateInfo stage(VkShaderStageFlagBits flags,
 template<size_t N>
 auto compute_pipeline(VkDevice device,
                       VkPipelineLayout layout,
-                      const uint32_t (&words)[N]) {
+                      const uint32_t (&words)[N],
+                      bool specialize = false) {
     const auto module = shader(device, words);
     VkComputePipelineCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     info.stage = stage(VK_SHADER_STAGE_COMPUTE_BIT, module.get());
+    const VkBool32 enabled = VK_TRUE;
+    const VkSpecializationMapEntry entry{0, 0, sizeof(enabled)};
+    const VkSpecializationInfo info_enabled{
+        1, &entry, sizeof(enabled), &enabled};
+    if (specialize) info.stage.pSpecializationInfo = &info_enabled;
     info.layout = layout;
     VkPipeline pipeline = VK_NULL_HANDLE;
     check_vk(vkCreateComputePipelines(
@@ -287,6 +328,10 @@ GaussianRaster::GaussianRaster(VulkanContext& context) : context_(context) {
         context_, sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     descriptor(0, camera_);
     project_ = compute_pipeline(device, layout_.get(), project_comp);
+    nonlinear_project_ =
+        compute_pipeline(device, layout_.get(), project_comp, true);
+    panorama_composite_ =
+        compute_pipeline(device, layout_.get(), composite_comp, true);
     sort_ = compute_pipeline(device, layout_.get(), sort_comp);
     merge_ = compute_pipeline(device, layout_.get(), merge_comp);
     if (context.supports_radix_sort()) {
@@ -517,6 +562,7 @@ void GaussianRaster::prepare(const Camera& camera,
     ZT_CHECK(display.depth_min >= 0 && display.depth_max > display.depth_min &&
                  std::isfinite(display.depth_max),
              "Invalid depth range");
+    model_type_ = data.model;
     mode_ = display.mode;
     data.mode = static_cast<uint32_t>(mode_);
     data.depth_range = {display.depth_min, display.depth_max};
@@ -561,7 +607,10 @@ void GaussianRaster::prepare(const Camera& camera,
                        VK_ACCESS_TRANSFER_WRITE_BIT,
                        kCompute,
                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        compute(cmd, project_.get(), {count_, coefficients_, 0, capacity_});
+        compute(cmd,
+                model_type_ >= CameraModel::Fisheye ? nonlinear_project_.get()
+                                                    : project_.get(),
+                {count_, coefficients_, 0, capacity_});
         dispatch_linear(cmd, groups_for(count_, kLinearBlock));
         memory_barrier(cmd,
                        kCompute,
@@ -656,7 +705,11 @@ void GaussianRaster::record_composite(VkCommandBuffer cmd) const {
                    VK_ACCESS_SHADER_WRITE_BIT,
                    kCompute,
                    VK_ACCESS_SHADER_READ_BIT);
-    compute(cmd, composite_.get(), {instances_, 0, source, 0});
+    compute(cmd,
+            model_type_ == CameraModel::Equirectangular
+                ? panorama_composite_.get()
+                : composite_.get(),
+            {instances_, 0, source, 0});
     vkCmdDispatch(cmd, grid_.width, grid_.height, 1);
     if (mode_ == RenderMode::Depth || mode_ == RenderMode::Normal) {
         memory_barrier(cmd,

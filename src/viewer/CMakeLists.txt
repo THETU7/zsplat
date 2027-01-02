@@ -18,7 +18,7 @@ foreach(shader project.comp sort.comp merge.comp composite.comp depth.comp norma
                 "${input}" -o "${output}.spv"
         COMMAND "${CMAKE_COMMAND}" -DINPUT=${output}.spv -DOUTPUT=${output}
                 -DNAME=${name} -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedShader.cmake"
-        DEPENDS "${input}" shaders/bindings.glsl shaders/camera.glsl
+        DEPENDS "${input}" shaders/bindings.glsl shaders/camera.glsl shaders/lens.glsl
                 shaders/radix/common.glsl EmbedShader.cmake
         VERBATIM)
     list(APPEND shader_headers "${output}")

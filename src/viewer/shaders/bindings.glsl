@@ -12,6 +12,9 @@ layout(set = 0, binding = 0, std140) uniform Camera {
     vec2 depth_range;
     uint mode;
     uint depth_flags;
+    vec4 radial; // k1, k2, k3, k4
+    vec4 extra; // p1, p2, sx1, sy1
+    float distortion_limit_squared;
 } camera;
 
 // Match RenderMode and CameraData in GaussianRaster.cpp.

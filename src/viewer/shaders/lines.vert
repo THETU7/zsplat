@@ -8,6 +8,11 @@ layout(location = 2) in vec4 marker;
 layout(location = 0) out vec3 line_color;
 
 void main() {
+    if (camera.model >= 2u) {
+        gl_Position = vec4(2 * world.xy - 1, 0, 1);
+        line_color = rgb;
+        return;
+    }
     const float near_plane = 0.05;
     vec3 p = camera_point(world);
     if (marker.w > 0) {
