@@ -30,7 +30,7 @@ target_include_directories(zsplat_viewer_vulkan PRIVATE "${CMAKE_CURRENT_BINARY_
 target_link_libraries(zsplat_viewer_vulkan PUBLIC zsplat::zsplat Vulkan::Vulkan
                       PRIVATE zt::warnings)
 
-add_executable(zsplat_viewer Main.cpp Language.cpp Inspector.cpp Viewport.cpp ViewportOverlay.cpp Welcome.cpp McpServer.cpp)
+add_executable(zsplat_viewer Main.cpp Lens.cpp Language.cpp Inspector.cpp Viewport.cpp ViewportOverlay.cpp Welcome.cpp McpServer.cpp)
 set_target_properties(zsplat_viewer PROPERTIES AUTOMOC ON)
 find_program(ZSPLAT_LRELEASE NAMES lrelease-qt6 lrelease6 lrelease
              HINTS /usr/lib64/qt6/bin /usr/lib/qt6/bin)

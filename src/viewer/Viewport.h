@@ -53,8 +53,10 @@ public:
     Performance memory() const;
     void set_fov(double degrees);
     double fov() const;
-    void set_projection(CameraModel model,
-                        std::optional<double> vertical_extent = {});
+    void set_projection(
+        CameraModel model,
+        std::optional<double> vertical_extent = {},
+        const std::optional<CameraIntrinsics>& calibration = {});
     void set_standard_view(const QString& view);
     int64_t model_count() const { return model_count_; }
     int model_degree() const { return model_degree_; }
@@ -112,7 +114,7 @@ private:
     void draw();
     void release_presenter();
     void update_bounds(const zt::Tensor& points);
-    void update_guides();
+    void update_guides(const Camera& view);
     void free_camera();
     void update_centering();
     PinholeIntrinsics perspective(uint32_t width, uint32_t height) const;
@@ -153,6 +155,8 @@ private:
     int model_degree_ = 0;
     std::optional<float> vertical_fov_;
     std::optional<float> vertical_extent_;
+    std::optional<CameraModel> lens_;
+    std::optional<CameraIntrinsics> calibration_;
     bool guides_dirty_ = true;
     uint64_t frame_id_ = 0;
     uint64_t capture_request_ = 0;

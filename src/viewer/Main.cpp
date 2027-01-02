@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "Inspector.h"
+#include "Lens.h"
 #include "McpServer.h"
 #include "Theme.h"
 #include "Viewport.h"
@@ -56,7 +57,13 @@ struct ProjectionChoice {
 };
 constexpr ProjectionChoice projections[] = {
     {CameraModel::Pinhole, "pinhole", "Perspective"},
-    {CameraModel::Orthographic, "orthographic", "Orthographic"}};
+    {CameraModel::Orthographic, "orthographic", "Orthographic"},
+    {CameraModel::Fisheye, "fisheye", "Fisheye"},
+    {CameraModel::Equirectangular, "equirectangular", "360° panorama"},
+    {CameraModel::OpenCV, "opencv", "OpenCV"},
+    {CameraModel::ThinPrismFisheye,
+     "thin_prism_fisheye",
+     "Thin prism fisheye"}};
 
 struct StandardView {
     const char* id;
@@ -72,26 +79,6 @@ constexpr StandardView standard_views[] = {
     {"top", "Top", Qt::Key_7, false},
     {"bottom", "Bottom", Qt::Key_7, true},
     {"isometric", "Isometric", Qt::Key_unknown, false}};
-
-QJsonObject camera_intrinsics(const Camera& camera) {
-    QJsonObject result{{"width", static_cast<qint64>(camera.width())},
-                       {"height", static_cast<qint64>(camera.height())}};
-    if (camera.model() == CameraModel::Orthographic) {
-        const auto& k = camera.intrinsics_as<OrthographicIntrinsics>();
-        result["sx"] = k.sx;
-        result["sy"] = k.sy;
-        result["cx"] = k.cx;
-        result["cy"] = k.cy;
-        result["vertical_extent"] = static_cast<double>(k.height) / k.sy;
-    } else {
-        const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
-        result["fx"] = k.fx;
-        result["fy"] = k.fy;
-        result["cx"] = k.cx;
-        result["cy"] = k.cy;
-    }
-    return result;
-}
 
 QJsonArray coordinates(QVector3D point) {
     return {point.x(), point.y(), point.z()};
@@ -349,6 +336,21 @@ public:
                 run([&] { viewport_->set_projection(item.model); });
             });
         }
+        auto* lens =
+            ui_caption(projection->addAction(QString()), "Lens calibration…");
+        connect(projection, &QMenu::aboutToShow, this, [this, lens] {
+            const auto model = viewport_->current_camera().model();
+            lens->setEnabled(model == CameraModel::Fisheye ||
+                             model == CameraModel::OpenCV ||
+                             model == CameraModel::ThinPrismFisheye);
+        });
+        connect(lens, &QAction::triggered, this, [this] {
+            run([this] {
+                const auto camera = viewport_->current_camera();
+                if (auto k = edit_lens(this, camera))
+                    viewport_->set_projection(camera.model(), {}, k);
+            });
+        });
         auto* toggle = ui_caption(projection->addAction(QString()),
                                   "Toggle perspective / orthographic");
         toggle->setShortcut(QKeySequence(Qt::KeypadModifier | Qt::Key_5));
@@ -1029,6 +1031,12 @@ QJsonObject ViewerWindow::state() const {
          QJsonArray{
              pose.translation[0], pose.translation[1], pose.translation[2]}},
         {"model", model},
+        {"depth_metric",
+         camera.model() == CameraModel::Equirectangular ||
+                 camera.model() == CameraModel::Fisheye ||
+                 camera.model() == CameraModel::ThinPrismFisheye
+             ? "ray_distance"
+             : "camera_z"},
         {"intrinsics", camera_intrinsics(camera)}};
     QJsonObject result{
         {"frame_id", iteration_value(viewport_->frame_id())},
@@ -1218,7 +1226,35 @@ void ViewerWindow::register_tools(McpServer& server) {
         [this](const auto& args) { return set_rendering(args); });
     add("camera.set_projection",
         "Change the viewport projection while preserving the orbit pivot.",
-        {{"model", "string", "pinhole or orthographic"},
+        {{"model",
+          "string",
+          "pinhole, orthographic, fisheye, equirectangular, opencv or "
+          "thin_prism_fisheye"},
+         {"lens",
+          "array",
+          "Optional [fx, fy, cx, cy] in viewport pixels for fisheye, opencv or "
+          "thin_prism_fisheye",
+          false,
+          0,
+          4},
+         {"radial",
+          "array",
+          "With lens, [k1,k2,k3,k4] (OpenCV k4 must be 0)",
+          false,
+          0,
+          4},
+         {"tangential",
+          "array",
+          "With opencv or thin_prism_fisheye lens, [p1,p2]",
+          false,
+          0,
+          2},
+         {"prism",
+          "array",
+          "With thin_prism_fisheye lens, [sx1,sy1]",
+          false,
+          0,
+          2},
          {"vertical_extent",
           "number",
           "Orthographic height in world units [1e-7, 1e12]",
@@ -1229,7 +1265,9 @@ void ViewerWindow::register_tools(McpServer& server) {
                 extent = args.value("vertical_extent").toDouble();
             for (auto item : projections) {
                 if (args.value("model").toString() == item.id) {
-                    viewport_->set_projection(item.model, extent);
+                    const auto calibration = lens_calibration(
+                        item.model, viewport_->current_camera(), args);
+                    viewport_->set_projection(item.model, extent, calibration);
                     return state();
                 }
             }

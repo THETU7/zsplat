@@ -151,6 +151,46 @@ def check_projection(client):
     client.call("camera.frame_model")
 
 
+def check_lenses(client, distance):
+    command = "camera.set_projection"
+    k = client.call("viewer.get_state")["camera"]["intrinsics"]
+    w, h = k["width"], k["height"]
+    lens = [w / 2, h / 2, w / 2, h / 2]
+    for args in (dict(model="fisheye", lens=[3e38, 3e38, 0, 0]),
+                 dict(model="fisheye", lens=[0, 0, 0, 0]),
+                 dict(model="fisheye", radial=[0] * 4),
+                 dict(model="opencv", lens=lens, radial=[0, 0, 0, 1]),
+                 dict(model="equirectangular", lens=lens),
+                 dict(model="opencv", lens=lens, prism=[0, 0])):
+        client.call(command, error="invalid_argument", **args)
+    assert client.call("viewer.get_state")["camera"]["model"] == "pinhole"
+    for model in ("fisheye", "equirectangular", "opencv", "thin_prism_fisheye"):
+        camera = client.call(command, model=model)["camera"]
+        assert camera["model"] == model
+        theta = math.atan2(1, distance)
+        if model == "equirectangular":
+            x = 0.5 + theta / math.tau
+        else:
+            args = dict(lens=lens, radial=[0.1, 0, 0, 0])
+            if model == "thin_prism_fisheye":
+                args.update(prism=[0.001, 0], tangential=[0, 0])
+            camera = client.call(command, model=model, **args)["camera"]
+            assert math.isclose(camera["intrinsics"]["radial"][0], 0.1, rel_tol=1e-6)
+            q = 1 / distance if model == "opencv" else theta
+            x = 0.5 + 0.5 * (q * (1 + 0.1 * q**2) + args.get("prism", [0])[0] * q**2)
+        radial = model != "opencv"
+        assert camera["depth_metric"] == ("ray_distance" if radial else "camera_z")
+        for scale in (0.5, 1):
+            client.call("viewport.set_rendering", render_scale=scale)
+            client.capture()
+            hit = client.call("viewport.pick", x=x, y=0.5)
+            assert hit["hit"], (model, hit)
+            depth = math.hypot(1, distance) if radial else distance
+            assert math.isclose(hit["depth"], depth, rel_tol=1e-5)
+            assert math.dist(hit["position"], [1, 0, 0]) < 6 * depth / (min(w, h) * scale)
+    client.call(command, model="pinhole")
+
+
 def check_pivot(client):
     # A hidden viewport has no draw loop to advance a glide.
     if not client.call("viewer.get_state")["viewport_exposed"]:
@@ -225,6 +265,7 @@ def check_pivot(client):
         assert client.call("camera.frame_model")["camera"] == original
 
     client.call("viewport.set_rendering", render_scale=1)
+    check_lenses(client, distance)
     target = [1, 0, 0]
     assert client.call(center, position=target)["camera"]["centering"]
     deadline = time.monotonic() + 3
@@ -512,7 +553,10 @@ def check_training(client, scene, images, output):
             time.sleep(0.05)
         preview = client.call("viewer.get_state")
         assert preview["language"] == alternate and preview["rendering"]["mode"] == "depth"
-        for mode in ("depth", "normal"):
+        for model, mode in (("orthographic", "depth"), ("fisheye", "normal"),
+                            ("equirectangular", "rgb"), ("opencv", "alpha"),
+                            ("thin_prism_fisheye", "normal"), ("pinhole", "normal")):
+            assert client.call("camera.set_projection", model=model)["camera"]["model"] == model
             client.call("viewport.set_rendering", mode=mode)
             frame, _ = client.capture()
             assert frame["model_iteration"] >= live["displayed_model_iteration"]

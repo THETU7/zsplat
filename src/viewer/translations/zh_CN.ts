@@ -1043,5 +1043,29 @@ IGS+ 目标 %1，恢复 %2，边缘回退 %3，均匀回退 %4</translation>
         <source>Isometric</source>
         <translation>等轴测视图</translation>
     </message>
+    <message>
+        <source>Fisheye</source>
+        <translation>鱼眼</translation>
+    </message>
+    <message>
+        <source>360° panorama</source>
+        <translation>360° 全景</translation>
+    </message>
+    <message>
+        <source>OpenCV</source>
+        <translation>OpenCV</translation>
+    </message>
+    <message>
+        <source>Thin prism fisheye</source>
+        <translation>薄棱镜鱼眼</translation>
+    </message>
+    <message>
+        <source>Lens calibration</source>
+        <translation>镜头标定</translation>
+    </message>
+    <message>
+        <source>Lens calibration…</source>
+        <translation>镜头标定…</translation>
+    </message>
 </context>
 </TS>

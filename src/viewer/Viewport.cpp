@@ -11,6 +11,7 @@
 #include <QtMath>
 #include <QToolTip>
 #include <stdexcept>
+#include <type_traits>
 
 #ifdef ZSPLAT_VIEWER_NVML
 #include <nvml.h>
@@ -213,6 +214,138 @@ void add_line(std::vector<GuideVertex>& vertices,
               const std::array<float, 4>& marker = {}) {
     vertices.push_back({{a.x(), a.y(), a.z()}, color, marker});
     vertices.push_back({{b.x(), b.y(), b.z()}, color, marker});
+}
+
+CameraIntrinsics lens_intrinsics(CameraModel model, int64_t w, int64_t h) {
+    constexpr float pi = 3.14159265358979323846F;
+    const float f = std::min(w, h) / pi;
+    const float cx = 0.5F * w, cy = 0.5F * h;
+    switch (model) {
+        case CameraModel::Fisheye:
+            return FisheyeIntrinsics{w, h, f, f, cx, cy};
+        case CameraModel::Equirectangular:
+            return EquirectangularIntrinsics{w, h};
+        case CameraModel::OpenCV: {
+            const float focal = 0.8F * std::max(w, h);
+            return OpenCVIntrinsics{w, h, focal, focal, cx, cy, {-0.1F, 0.02F}};
+        }
+        case CameraModel::ThinPrismFisheye:
+            return ThinPrismFisheyeIntrinsics{
+                w, h, f, f, cx, cy, {}, {}, {0.002F, -0.002F}};
+        default:
+            throw std::invalid_argument("Unsupported viewport projection");
+    }
+}
+
+// Limit the source calibration before rescaling, leaving headroom for
+// subsequent viewport resizes and intermediate shader calculations.
+template<typename T>
+void validate_calibration(const T& k) {
+    if (k.width <= 0 || k.height <= 0 || k.width > 1000000000000LL ||
+        k.height > 1000000000000LL)
+        throw std::invalid_argument("Calibration dimensions out of range");
+    if constexpr (std::is_same_v<T, PinholeIntrinsics> ||
+                  std::is_same_v<T, OrthographicIntrinsics>) {
+        throw std::invalid_argument("Calibration model mismatch");
+    } else if constexpr (!std::is_same_v<T, EquirectangularIntrinsics>) {
+        if (!(k.fx >= 1e-9F && k.fx <= 1e12F && k.fy >= 1e-9F && k.fy <= 1e12F))
+            throw std::invalid_argument(
+                "Calibration focal lengths must be in [1e-9, 1e12]");
+        auto check = [](float value) {
+            if (!(std::abs(value) <= 1e12F))
+                throw std::invalid_argument(
+                    "Calibration parameter exceeds magnitude 1e12");
+        };
+        check(k.cx);
+        check(k.cy);
+        for (float value : k.radial) check(value);
+        if constexpr (!std::is_same_v<T, FisheyeIntrinsics>)
+            for (float value : k.tangential) check(value);
+        if constexpr (std::is_same_v<T, ThinPrismFisheyeIntrinsics>)
+            for (float value : k.prism) check(value);
+    }
+}
+
+// Nonlinear projections bend world lines. Subdivide in camera space until
+// midpoint error is subpixel, and split panoramic seams before rasterization.
+std::vector<GuideVertex> project_guides(
+    const Camera& view, const std::vector<GuideVertex>& vertices) {
+    const bool panorama = view.model() == CameraModel::Equirectangular;
+    const bool perspective = view.model() == CameraModel::OpenCV;
+    const auto orientation = camera_orientation(view.pose());
+    const auto eye = camera_center(view.pose(), orientation);
+    const auto rotate = orientation.conjugated();
+    const float w = view.width(), h = view.height();
+    auto transform = [&](const GuideVertex& vertex) {
+        const auto& p = vertex.position;
+        QVector3D v(p[0], p[1], p[2]);
+        const auto& m = vertex.marker;
+        if (m[3] > 0) {
+            const QVector3D center(m[0], m[1], m[2]);
+            const float radius = 0.012F * (center - eye).length();
+            v = center + (v - center) * std::min(1.F, radius / m[3]);
+        }
+        return rotate.rotatedVector(v - eye);
+    };
+    auto pixel = [&](QVector3D p) -> std::optional<QPointF> {
+        if ((perspective ? p.z() : p.length()) < 0.05F) return {};
+        const auto uv = view.project_point({p.x(), p.y(), p.z()});
+        if (!std::isfinite(uv[0]) || !std::isfinite(uv[1])) return {};
+        return QPointF(uv[0] / w, uv[1] / h);
+    };
+    std::vector<GuideVertex> result;
+    result.reserve(vertices.size());
+    for (size_t i = 0; i < vertices.size(); i += 2) {
+        auto line = [&](QPointF a, QPointF b) {
+            if (std::max(a.x(), b.x()) < 0 || std::min(a.x(), b.x()) > 1 ||
+                std::max(a.y(), b.y()) < 0 || std::min(a.y(), b.y()) > 1)
+                return;
+            add_line(result,
+                     {float(a.x()), float(a.y()), 0},
+                     {float(b.x()), float(b.y()), 0},
+                     vertices[i].color);
+        };
+        auto split = [&](auto&& self,
+                         QVector3D a,
+                         QVector3D b,
+                         std::optional<QPointF> u,
+                         std::optional<QPointF> v,
+                         int remaining) -> void {
+            const auto mid = (a + b) * 0.5F;
+            const auto middle = pixel(mid);
+            if (!u && !v && !middle) return;
+            if (u && v && middle) {
+                auto m = *middle;
+                auto end = *v;
+                if (panorama) {
+                    end.rx() -= std::round(end.x() - u->x());
+                    m.rx() -= std::round(m.x() - u->x());
+                }
+                auto error = m - (*u + end) * 0.5;
+                const auto deviation =
+                    std::max(std::abs(error.x() * w), std::abs(error.y() * h));
+                if (deviation <= 0.5 || (!remaining && deviation < 4)) {
+                    line(*u, end);
+                    if (panorama && (end.x() < 0 || end.x() > 1)) {
+                        const QPointF wrap(end.x() < 0 ? 1 : -1, 0);
+                        line(*u + wrap, end + wrap);
+                    }
+                    return;
+                }
+            }
+            if (!remaining) return;
+            self(self, a, mid, u, middle, remaining - 1);
+            self(self, mid, b, middle, v, remaining - 1);
+        };
+        auto a = transform(vertices[i]), b = transform(vertices[i + 1]);
+        split(split,
+              a,
+              b,
+              pixel(a),
+              pixel(b),
+              vertices[i].marker[3] > 0 ? 3 : 10);
+    }
+    return result;
 }
 
 uint32_t vulkan_version(const QWindow& window) {
@@ -423,6 +556,7 @@ public:
         const auto rotation = camera_orientation(pose);
         const auto p = presented_->unproject_pixel(x + 0.5F, y + 0.5F, z);
         const QVector3D point(p[0], p[1], p[2]);
+        if (!std::isfinite(point.lengthSquared())) return std::nullopt;
         return Viewport::Pick{
             camera_center(pose, rotation) + rotation.rotatedVector(point), z};
     }
@@ -714,6 +848,8 @@ void Viewport::jump_to(size_t index) {
     const auto& target = cameras_.at(index);
     vertical_fov_.reset();
     vertical_extent_.reset();
+    lens_.reset();
+    calibration_.reset();
     dataset_intrinsics_ = target.intrinsics_as<PinholeIntrinsics>();
     dataset_pose_ = target.pose();
     selected_ = index;
@@ -765,23 +901,50 @@ void Viewport::set_fov(double degrees) {
         throw std::invalid_argument("Vertical FOV must be 1–179 degrees");
     centering_ = false;
     offset_ = {0, 0, offset_.length()};
+    if (lens_) guides_dirty_ = true;
+    lens_.reset();
+    calibration_.reset();
     vertical_extent_.reset();
     vertical_fov_ = static_cast<float>(degrees);
     dataset_intrinsics_.reset();
     free_camera();
 }
 
-void Viewport::set_projection(CameraModel model,
-                              std::optional<double> vertical_extent) {
-    if (model != CameraModel::Pinhole && model != CameraModel::Orthographic)
-        throw std::invalid_argument("Unsupported viewport projection");
+void Viewport::set_projection(
+    CameraModel model,
+    std::optional<double> vertical_extent,
+    const std::optional<CameraIntrinsics>& calibration) {
+    const bool lens =
+        model != CameraModel::Pinhole && model != CameraModel::Orthographic;
+    if (calibration && !lens)
+        throw std::invalid_argument("Calibration requires a lens projection");
+    if (calibration)
+        std::visit([](const auto& k) { validate_calibration(k); },
+                   *calibration);
     if (vertical_extent &&
         (model != CameraModel::Orthographic ||
          !(*vertical_extent >= 1e-7 && *vertical_extent <= 1e12)))
         throw std::invalid_argument(
             "Expected orthographic vertical_extent in [1e-7, 1e12]");
     const auto view = current_camera();
-    if (model == view.model() && !vertical_extent) return;
+    if (model == view.model() && !vertical_extent && !calibration &&
+        !calibration_)
+        return;
+    if (lens) {
+        const auto k =
+            calibration ? *calibration
+                        : lens_intrinsics(model, view.width(), view.height());
+        const Camera candidate(k, view.pose());
+        if (candidate.model() != model)
+            throw std::invalid_argument("Calibration model mismatch");
+        const auto resized = candidate.resized(view.width(), view.height());
+        const auto center = resized.unproject_pixel(
+            0.5F * view.width(), 0.5F * view.height(), 1);
+        if (!std::isfinite(center[0]) || !std::isfinite(center[1]) ||
+            !std::isfinite(center[2]) || !(center[2] > 1e-5F))
+            throw std::invalid_argument(
+                "Calibration cannot unproject viewport center");
+    }
 
     // Match the image scale in the plane containing the orbit pivot.
     // Preserve off-axis principal point and pixel aspect on both sides.
@@ -798,11 +961,14 @@ void Viewport::set_projection(CameraModel model,
         offset_.setX(offset_.x() * ratio);
         offset_.setY(offset_.y() * ratio);
         vertical_extent_ = static_cast<float>(extent);
-    } else {
+    } else if (vertical_extent_) {
         const auto k = perspective(view.width(), view.height());
         offset_.setZ(*vertical_extent_ * k.fy / k.height);
         vertical_extent_.reset();
     }
+    if (lens || lens_) guides_dirty_ = true;
+    lens_ = lens ? std::optional<CameraModel>(model) : std::nullopt;
+    calibration_ = calibration;
     centering_ = false;
     center_start_.reset();
     free_camera();
@@ -884,7 +1050,7 @@ void Viewport::cancel_capture(const QString& reason) {
     if (auto reply = std::exchange(capture_, {})) reply({}, reason);
 }
 
-void Viewport::update_guides() {
+void Viewport::update_guides(const Camera& viewport) {
     if (!presenter_) return;
     std::vector<GuideVertex> vertices;
     if (display_.grid) {
@@ -939,6 +1105,7 @@ void Viewport::update_guides() {
             }
         }
     }
+    if (lens_) vertices = project_guides(viewport, vertices);
     presenter_->raster().set_guides(vertices);
 }
 
@@ -967,6 +1134,13 @@ Camera Viewport::camera(uint32_t width, uint32_t height) const {
     const auto k = perspective(width, height);
     if (dataset_pose_) return Camera(k, *dataset_pose_);
     CameraIntrinsics intrinsics = k;
+    if (lens_) {
+        if (calibration_)
+            intrinsics =
+                Camera(*calibration_, {}).resized(width, height).intrinsics();
+        else
+            intrinsics = lens_intrinsics(*lens_, width, height);
+    }
     if (vertical_extent_) {
         const float sy = static_cast<float>(height) / *vertical_extent_;
         intrinsics = OrthographicIntrinsics{
@@ -995,23 +1169,24 @@ void Viewport::draw() {
             requestUpdate();
             return;
         }
-        if (guides_dirty_) {
-            update_guides();
-            guides_dirty_ = false;
-        }
         const auto extent = presenter_->resize(size() * devicePixelRatio());
         if (extent.width && extent.height) {
             if (capture_ && !presenter_->can_capture())
                 cancel_capture("The Vulkan surface does not support readback");
+            if (lens_ && centering_) guides_dirty_ = true;
             update_centering();
+            const auto view = camera(extent.width, extent.height);
+            if (guides_dirty_) {
+                update_guides(view);
+                guides_dirty_ = false;
+            }
             overlay_.update(
                 presenter_->raster(), size(), devicePixelRatio(), orientation_);
             QImage captured;
-            const bool drawn =
-                presenter_->draw(camera(extent.width, extent.height),
-                                 render_options_,
-                                 display_,
-                                 capture_ ? &captured : nullptr);
+            const bool drawn = presenter_->draw(view,
+                                                render_options_,
+                                                display_,
+                                                capture_ ? &captured : nullptr);
             if (!drawn) return;
             ++frame_id_;
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -1078,6 +1253,7 @@ void Viewport::exposeEvent(QExposeEvent*) {
 }
 
 void Viewport::resizeEvent(QResizeEvent*) {
+    if (lens_) guides_dirty_ = true;
     if (presenter_) presenter_->invalidate_pick();
     requestUpdate();
 }
@@ -1214,6 +1390,8 @@ void Viewport::set_pivot(QVector3D position, bool animate) {
     const auto p = view.unproject_pixel(0.5F * view.width(),
                                         0.5F * view.height(),
                                         vertical_extent_ ? offset_.z() : 1.F);
+    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+        throw std::invalid_argument("Cannot unproject viewport center");
     start_offset_ = start;
     const QVector3D center(p[0], p[1], p[2]);
     end_offset_ =
@@ -1248,6 +1426,10 @@ void Viewport::update_centering() {
             const auto pixel =
                 camera(width(), height())
                     .project_point({offset_.x(), offset_.y(), offset_.z()});
+            if (!std::isfinite(pixel[0]) || !std::isfinite(pixel[1])) {
+                overlay_.set_marker({}, 0);
+                return;
+            }
             point = {pixel[0], pixel[1]};
             opacity = std::min(1.F, (1 - seconds) * 4);
             if (centering_ || seconds >= 0.75F) requestUpdate();
@@ -1275,7 +1457,23 @@ void Viewport::pan(double dx_pixels, double dy_pixels) {
     if (!dx_pixels && !dy_pixels) return;
     const auto view = camera(std::max(1, width()), std::max(1, height()));
     double dx, dy;
-    if (vertical_extent_) {
+    if (lens_) {
+        // Linearize the lens at the pivot, in logical pixels.
+        auto point = [&](float x, float y) {
+            return view.project_point(
+                {offset_.x() + x, offset_.y() + y, offset_.z()});
+        };
+        const float h = 0.001F * offset_.length();
+        const auto a = point(h, 0), b = point(-h, 0), c = point(0, h),
+                   d = point(0, -h);
+        const double xx = a[0] - b[0], yx = a[1] - b[1], xy = c[0] - d[0],
+                     yy = c[1] - d[1];
+        const double det = xx * yy - xy * yx;
+        if (!std::isfinite(det) || std::abs(det) < 1e-15)
+            throw std::invalid_argument("Cannot pan at a singular projection");
+        dx = (xy * dy_pixels - yy * dx_pixels) * 2 * h / det;
+        dy = (yx * dx_pixels - xx * dy_pixels) * 2 * h / det;
+    } else if (vertical_extent_) {
         const auto& k = view.intrinsics_as<OrthographicIntrinsics>();
         dx = -dx_pixels / k.sx;
         dy = -dy_pixels / k.sy;
@@ -1319,6 +1517,7 @@ void Viewport::zoom(double factor) {
 }
 
 void Viewport::free_camera() {
+    if (lens_) guides_dirty_ = true;
     if (presenter_) presenter_->invalidate_pick();
     dataset_pose_.reset();
     if (selected_) {
