@@ -164,17 +164,33 @@ std::array<double, 2> inverse_distortion(const T& k,
     // Newton inversion from the optical axis, on the orientation-preserving
     // branch. Never turn a failed inverse into a spurious surface pick.
     double x = 0, y = 0;
+    auto f = distort(k, x, y);
     for (int i = 0; i < 32; ++i) {
-        const auto f = distort(k, x, y);
         const double det = f.ux * f.vy - f.uy * f.vx;
         if (!f.positive_definite() || !std::isfinite(det)) break;
         const double dx = f.u - tx, dy = f.v - ty;
-        if (dx * dx + dy * dy < 1e-22) {
-            if (!(x * x + y * y < limit)) break;
-            return {x, y};
+        const double residual = dx * dx + dy * dy;
+        if (residual < 1e-22) return {x, y};
+
+        // A full Newton step can cross a fold even for a valid target.
+        // Backtrack until the step stays regular and reduces the error.
+        const double sx = (f.vy * dx - f.uy * dy) / det;
+        const double sy = (f.ux * dy - f.vx * dx) / det;
+        bool accepted = false;
+        for (double t = 1; t >= 1. / 32768; t *= .5) {
+            const double u = x - t * sx, v = y - t * sy;
+            if (!(u * u + v * v < limit)) continue;
+            const auto next = distort(k, u, v);
+            const double du = next.u - tx, dv = next.v - ty;
+            if (next.positive_definite() && du * du + dv * dv < residual) {
+                x = u;
+                y = v;
+                f = next;
+                accepted = true;
+                break;
+            }
         }
-        x -= (f.vy * dx - f.uy * dy) / det;
-        y -= (f.ux * dy - f.vx * dx) / det;
+        if (!accepted) break;
     }
     return {kNan, kNan};
 }

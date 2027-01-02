@@ -313,6 +313,21 @@ TEST(CameraTest, ThinPrismTermsUseTheUndistortedAnglePlane) {
     EXPECT_NEAR(uv[1], 246, 1e-4);
 }
 
+TEST(CameraTest, OpenCVInvertsVisiblePointsWhenNewtonOvershoots) {
+    // The first full Newton step passes the radial fold at sqrt(2).
+    for (float p : {0.F, .001F}) {
+        const zsplat::OpenCVIntrinsics k{
+            640, 200, 200, 200, 320, 100, {.5F, -.2F}, {p, 0}};
+        const zsplat::Camera camera(k, {});
+        const auto uv = camera.project_point({1.2F, 0, 1});
+        EXPECT_NEAR(uv[0], 633.2672F, 1e-4F);
+        EXPECT_NEAR(uv[1], 100 + 288 * p, 1e-4F);
+        const auto point = camera.unproject_pixel(uv[0], uv[1], 1);
+        EXPECT_NEAR(point[0], 1.2F, 1e-6F);
+        EXPECT_NEAR(point[1], 0, 1e-6F);
+    }
+}
+
 TEST(CameraTest, RejectsFoldedDistortionEvenWhenLocalSlopeRecovers) {
     zsplat::OpenCVIntrinsics k{640, 480, 100, 100, 320, 240, {-.25F}};
     const zsplat::Camera camera(k, {});

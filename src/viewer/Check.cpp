@@ -308,8 +308,6 @@ void check_orthographic(GaussianRaster& raster, const RenderOptions& options) {
 
 void check_opencv_boundary(GaussianRaster& raster,
                            const RenderOptions& options) {
-    // These centers are visible and invertible. Only the auxiliary ray
-    // used to limit the covariance fails to invert at the padded edge.
     const auto check = [&](const OpenCVIntrinsics& k,
                            float x,
                            uint32_t u,
@@ -348,6 +346,13 @@ void check_opencv_boundary(GaussianRaster& raster,
             }
         }
     };
+    // A full Newton step overshoots the radial fold even at the center
+    // of the splat. Tangential terms also require inversion for projection.
+    check({640, 200, 200, 200, 320.2328F, 100.5F, {.5F, -.2F}}, 1.2F, 633, 100);
+    check({640, 200, 200, 200, 320.2328F, 100.212F, {.5F, -.2F}, {.001F, 0}},
+          1.2F,
+          633,
+          100);
     // Monotone radial polynomial with a nearly stationary point at r=1.
     const OpenCVIntrinsics radial{
         95, 63, 61.75F, 61.75F, 5, 31.5F, {-0.6666F, 0.2F}};

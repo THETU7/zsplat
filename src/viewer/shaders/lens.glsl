@@ -70,15 +70,30 @@ void lens_jacobian(vec3 p, vec2 q, out vec3 dx, out vec3 dy) {
 vec2 inverse_distortion(vec2 target) {
     vec2 q = vec2(0);
     mat2 j;
+    vec2 error = distort(q, j) - target;
     for (int i = 0; i < 32; ++i) {
-        vec2 error = distort(q, j) - target;
-        if (!regular_lens(j)) return vec2(uintBitsToFloat(0x7fc00000u));
-        if (dot(error, error) < 1e-14) break;
-        q -= inverse(j) * error;
+        float residual = dot(error, error);
+        if (residual < 1e-14) break;
+        // Match the damped Newton steps in Camera.cpp near lens folds.
+        vec2 delta = inverse(j) * error;
+        bool accepted = false;
+        for (int n = 0; n < 16; ++n, delta *= 0.5) {
+            vec2 candidate = q - delta;
+            if (!(dot(candidate, candidate) < camera.distortion_limit_squared)) continue;
+            mat2 jacobian;
+            vec2 next = distort(candidate, jacobian) - target;
+            if (regular_lens(jacobian) && dot(next, next) < residual) {
+                q = candidate;
+                j = jacobian;
+                error = next;
+                accepted = true;
+                break;
+            }
+        }
+        if (!accepted) break;
     }
     float theta = length(q);
-    if (!(length(distort(q, j) - target) < 1e-5) || !regular_lens(j) ||
-        !(dot(q, q) < camera.distortion_limit_squared) ||
+    if (!(length(error) < 1e-5) ||
         (fisheye() && theta >= 3.14159265)) return vec2(uintBitsToFloat(0x7fc00000u));
     return q;
 }
