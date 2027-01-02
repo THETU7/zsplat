@@ -16,12 +16,6 @@ layout(set = 0, binding = 0, std140) uniform Camera {
 const uint rgb_mode = 0, depth_mode = 1, alpha_mode = 2, normal_mode = 3;
 const uint auto_range = 1, median_depth = 2, turbo_map = 4, gray_map = 8;
 
-vec3 camera_point(vec3 world) {
-    vec4 point = vec4(world, 1);
-    return vec3(dot(camera.row0, point), dot(camera.row1, point),
-                dot(camera.row2, point));
-}
-
 const uint tile_size = 16;
 bool surface_view() {
     return camera.mode == depth_mode || camera.mode == normal_mode;

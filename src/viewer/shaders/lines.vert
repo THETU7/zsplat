@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "bindings.glsl"
+#include "camera.glsl"
 
 layout(location = 0) in vec3 world;
 layout(location = 1) in vec3 rgb;
@@ -17,15 +17,10 @@ void main() {
             p = center;
         } else {
             float max_pixels = 0.012 * float(min(camera.dimensions.x, camera.dimensions.y));
-            vec2 slope = abs(center.xy) / center.z;
-            vec2 focal = camera.intrinsics.xy * (1 + slope);
-            // Bound the perspective displacement of the marker's sphere.
-            float radius = center.z * max_pixels / (max_pixels + max(focal.x, focal.y));
+            float radius = marker_radius(center, max_pixels);
             p = mix(center, p, min(1, radius / marker.w));
         }
     }
-    vec2 scaled = (camera.intrinsics.xy * p.xy + camera.intrinsics.zw * p.z)
-                  * 2 / vec2(camera.dimensions.xy) - p.z;
-    gl_Position = vec4(scaled, p.z - near_plane, p.z);
+    gl_Position = guide_position(p, near_plane);
     line_color = rgb;
 }

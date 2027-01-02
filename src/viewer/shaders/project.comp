@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #define ZSPLAT_LINEAR_DISPATCH
-#include "bindings.glsl"
+#include "camera.glsl"
 
 layout(local_size_x = 128) in;
 const float support_padding = 0.25;
@@ -75,10 +75,9 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     if (!(opacity >= min_alpha)) return false;
     vec3 world = model_rgb(base);
     vec3 p = camera_point(world);
-    if (!(p.z > camera.clipping.x) || isinf(p.z) ||
-        (camera.clipping.y > 0 && p.z > camera.clipping.y)) return false;
-    vec2 focal = camera.intrinsics.xy;
-    vec2 center = focal * p.xy / p.z + camera.intrinsics.zw;
+    float z = camera_depth(p);
+    if (clipped(z)) return false;
+    vec2 center = project_point(p);
     if (any(isnan(center)) || any(isinf(center))) return false;
 
     vec2 size = vec2(camera.dimensions.xy);
@@ -95,13 +94,10 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     vec3 scale = exp(log_scale) * camera.background.w;
     mat3 transform = mat3(rotated[0]*scale.x, rotated[1]*scale.y, rotated[2]*scale.z);
 
-    vec2 limits = 1.3 * vec2(camera.dimensions.xy) / (2 * focal);
-    vec2 offset = surface_view() ?
-                  (size * 0.5 - camera.intrinsics.zw) / focal : vec2(0);
-    vec2 ratio = clamp(p.xy / p.z, offset - limits, offset + limits);
-    vec2 slope = focal / p.z;
-    vec3 dx = vec3(slope.x, 0, -slope.x*ratio.x) * transform;
-    vec3 dy = vec3(0, slope.y, -slope.y*ratio.y) * transform;
+    vec3 dx, dy;
+    projection_jacobian(p, dx, dy);
+    dx *= transform;
+    dy *= transform;
     float mip = camera.eye.w;
     float variance = mip > 0 ? mip : 0.3;
     float raw_xx = dot(dx, dx), xy = dot(dx, dy), raw_yy = dot(dy, dy);
@@ -173,18 +169,15 @@ bool project(uint id, out Splat splat, out Footprint footprint,
                                     correlation, true, strip_cull)
                         : Footprint(first, end, center, extent,
                                     correlation, false, strip_cull);
-    vec3 direction = world - camera.eye.xyz;
-    // VkSplat sorts by distance but reports optical-axis depth.
-    depth = floatBitsToUint(surface_view() ? dot(direction, direction) : p.z);
-    float distance = length(direction);
-    direction = distance > 0 ? direction / distance : vec3(0);
+    depth = floatBitsToUint(sorting_depth(world, z));
     splat.center = center;
     splat.support = extent + support_padding;
     splat.conic_opacity = vec4(conic, opacity);
     // Accumulate both depth moments with the same contribution weights.
-    vec3 value = camera.mode == rgb_mode ? spherical_color(base+11, direction)
-                                         : vec3(p.z, 1, 0);
-    splat.color = vec4(value, p.z);
+    vec3 value = camera.mode == rgb_mode ?
+                 spherical_color(base+11, observation_direction(world)) :
+                 vec3(z, 1, 0);
+    splat.color = vec4(value, z);
     return true;
 }
 

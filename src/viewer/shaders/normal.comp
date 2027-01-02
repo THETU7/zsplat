@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #define ZSPLAT_MAP_IMAGE
-#include "bindings.glsl"
+#include "camera.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -19,15 +19,14 @@ vec3 surface_color(uvec2 p, uint index) {
         any(greaterThan(abs(depths - z), vec4(0.05 * max(z, 1e-4))))) return empty;
 
     vec2 pixel = vec2(p) + 0.5 - camera.intrinsics.zw;
-    vec2 f = camera.intrinsics.xy;
-    vec3 dx = vec3((pixel + vec2(1, 0)) / f, 1) * depths.y -
-              vec3((pixel - vec2(1, 0)) / f, 1) * depths.x;
-    vec3 dy = vec3((pixel + vec2(0, 1)) / f, 1) * depths.w -
-              vec3((pixel - vec2(0, 1)) / f, 1) * depths.z;
+    vec3 dx = unproject_pixel(pixel + vec2(1, 0), depths.y) -
+              unproject_pixel(pixel - vec2(1, 0), depths.x);
+    vec3 dy = unproject_pixel(pixel + vec2(0, 1), depths.w) -
+              unproject_pixel(pixel - vec2(0, 1), depths.z);
     vec3 n = cross(dx, dy);
     float squared = dot(n, n);
     if (!(squared >= 1e-24) || isinf(squared)) return empty;
-    if (dot(n, vec3(pixel / f, 1)) > 0) n = -n;
+    if (dot(n, camera_ray(pixel)) > 0) n = -n;
     // COLMAP right/down/forward to right/up/toward viewer.
     return 0.5 + vec3(0.5, -0.5, -0.5) * (n * inversesqrt(squared));
 }
