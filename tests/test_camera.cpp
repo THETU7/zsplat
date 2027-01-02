@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -194,6 +195,49 @@ TEST(CameraTest, UnprojectChecksInputContract) {
     const auto world = camera.unproject(zt::empty({0, 2}), zt::empty({0}));
     EXPECT_EQ(world.size(0), 0);
     EXPECT_EQ(world.size(1), 3);
+}
+
+TEST(CameraTest, OrthographicSizeAndPositionAreIndependentOfDepth) {
+    zsplat::CameraPose pose;
+    pose.translation = {1, -1, 2};
+    const zsplat::Camera camera(
+        zsplat::OrthographicIntrinsics{640, 480, 100, 80, 300, 200}, pose);
+    EXPECT_EQ(camera.model(), zsplat::CameraModel::Orthographic);
+    EXPECT_THROW(camera.intrinsics_as<zsplat::PinholeIntrinsics>(),
+                 std::runtime_error);
+    const auto world = from_values({0, 2, 1, 0, 2, 8}, {2, 3});
+    const auto pixels = camera.project(world);
+    const auto restored = camera.unproject(pixels, from_values({3, 10}, {2}));
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FLOAT_EQ(pixels.data_ptr<float>()[2 * i], 400);
+        EXPECT_FLOAT_EQ(pixels.data_ptr<float>()[2 * i + 1], 280);
+    }
+    for (int i = 0; i < 6; ++i)
+        EXPECT_NEAR(
+            restored.data_ptr<float>()[i], world.data_ptr<float>()[i], 1.e-5F);
+    const auto resized = camera.resized(1280, 240);
+    EXPECT_EQ(resized.model(), zsplat::CameraModel::Orthographic);
+    const auto uv = resized.project_point({1, 1, 20});
+    EXPECT_FLOAT_EQ(uv[0], 800);
+    EXPECT_FLOAT_EQ(uv[1], 140);
+    const auto point = resized.unproject_pixel(uv[0], uv[1], 30);
+    EXPECT_EQ(point, (std::array<float, 3>{1, 1, 30}));
+}
+
+TEST(CameraTest, PinholeScalarHelpersUseCameraSpace) {
+    const auto camera = test_camera();
+    const auto uv = camera.project_point({1, 1, 4});
+    EXPECT_EQ(uv, (std::array<float, 2>{400, 280}));
+    const auto p = camera.unproject_pixel(uv[0], uv[1], 8);
+    EXPECT_EQ(p, (std::array<float, 3>{2, 2, 8}));
+}
+
+TEST(CameraTest, RejectsInvalidOrthographicScale) {
+    zsplat::OrthographicIntrinsics k{640, 480, 0, 80, 300, 200};
+    EXPECT_THROW(zsplat::Camera(k, {}), std::runtime_error);
+    k.sx = 32;
+    k.sy = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(zsplat::Camera(k, {}), std::runtime_error);
 }
 
 }  // namespace

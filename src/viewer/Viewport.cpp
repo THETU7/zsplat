@@ -413,15 +413,16 @@ public:
 
     std::optional<Viewport::Pick> pick(QPointF normalized) {
         if (!presented_) return std::nullopt;
-        const auto& k = presented_->intrinsics_as<PinholeIntrinsics>();
-        const auto x = static_cast<uint32_t>(normalized.x() * k.width);
-        const auto y = static_cast<uint32_t>(normalized.y() * k.height);
+        const auto x =
+            static_cast<uint32_t>(normalized.x() * presented_->width());
+        const auto y =
+            static_cast<uint32_t>(normalized.y() * presented_->height());
         const float z = raster_.read_depth(x, y);
         if (!(z > 0) || !std::isfinite(z)) return std::nullopt;
         const auto& pose = presented_->pose();
         const auto rotation = camera_orientation(pose);
-        const QVector3D point(
-            (x + 0.5F - k.cx) * z / k.fx, (y + 0.5F - k.cy) * z / k.fy, z);
+        const auto p = presented_->unproject_pixel(x + 0.5F, y + 0.5F, z);
+        const QVector3D point(p[0], p[1], p[2]);
         return Viewport::Pick{
             camera_center(pose, rotation) + rotation.rotatedVector(point), z};
     }
@@ -712,6 +713,7 @@ void Viewport::set_cameras(std::vector<Camera> cameras) {
 void Viewport::jump_to(size_t index) {
     const auto& target = cameras_.at(index);
     vertical_fov_.reset();
+    vertical_extent_.reset();
     dataset_intrinsics_ = target.intrinsics_as<PinholeIntrinsics>();
     dataset_pose_ = target.pose();
     selected_ = index;
@@ -740,6 +742,11 @@ void Viewport::frame_model() {
     dataset_pose_.reset();
     dataset_intrinsics_.reset();
     vertical_fov_.reset();
+    if (vertical_extent_) {
+        const float aspect =
+            static_cast<float>(std::max(height(), 1)) / std::max(width(), 1);
+        vertical_extent_ = 2.2F * model_radius_ * std::max(1.F, aspect);
+    }
     selected_.reset();
     guides_dirty_ = true;
     requestUpdate();
@@ -747,7 +754,9 @@ void Viewport::frame_model() {
 }
 
 double Viewport::fov() const {
-    const auto k = current_camera().intrinsics_as<PinholeIntrinsics>();
+    const auto size_px = size() * devicePixelRatio();
+    const auto k = perspective(std::max(1, size_px.width()),
+                               std::max(1, size_px.height()));
     return 2 * qRadiansToDegrees(std::atan(0.5 * k.height / k.fy));
 }
 
@@ -756,8 +765,69 @@ void Viewport::set_fov(double degrees) {
         throw std::invalid_argument("Vertical FOV must be 1–179 degrees");
     centering_ = false;
     offset_ = {0, 0, offset_.length()};
+    vertical_extent_.reset();
     vertical_fov_ = static_cast<float>(degrees);
     dataset_intrinsics_.reset();
+    free_camera();
+}
+
+void Viewport::set_projection(CameraModel model,
+                              std::optional<double> vertical_extent) {
+    if (model != CameraModel::Pinhole && model != CameraModel::Orthographic)
+        throw std::invalid_argument("Unsupported viewport projection");
+    if (vertical_extent &&
+        (model != CameraModel::Orthographic ||
+         !(*vertical_extent >= 1e-7 && *vertical_extent <= 1e12)))
+        throw std::invalid_argument(
+            "Expected orthographic vertical_extent in [1e-7, 1e12]");
+    const auto view = current_camera();
+    if (model == view.model() && !vertical_extent) return;
+
+    // Match the image scale in the plane containing the orbit pivot.
+    // Preserve off-axis principal point and pixel aspect on both sides.
+    if (model == CameraModel::Orthographic) {
+        const auto k = perspective(view.width(), view.height());
+        const double previous =
+            vertical_extent_
+                ? *vertical_extent_
+                : static_cast<double>(offset_.z()) * k.height / k.fy;
+        const auto extent = vertical_extent.value_or(previous);
+        if (!(extent >= 1e-7 && extent <= 1e12))
+            throw std::invalid_argument("Projection exceeds the camera range");
+        const float ratio = static_cast<float>(extent / previous);
+        offset_.setX(offset_.x() * ratio);
+        offset_.setY(offset_.y() * ratio);
+        vertical_extent_ = static_cast<float>(extent);
+    } else {
+        const auto k = perspective(view.width(), view.height());
+        offset_.setZ(*vertical_extent_ * k.fy / k.height);
+        vertical_extent_.reset();
+    }
+    centering_ = false;
+    center_start_.reset();
+    free_camera();
+}
+
+void Viewport::set_standard_view(const QString& view) {
+    // COLMAP coordinates: +X right, +Y down, +Z forward.
+    QQuaternion rotation;
+    if (view == "back")
+        rotation = QQuaternion::fromAxisAndAngle(0, 1, 0, 180);
+    else if (view == "left" || view == "right")
+        rotation =
+            QQuaternion::fromAxisAndAngle(0, 1, 0, view == "left" ? 90 : -90);
+    else if (view == "top" || view == "bottom")
+        rotation =
+            QQuaternion::fromAxisAndAngle(1, 0, 0, view == "top" ? -90 : 90);
+    else if (view == "isometric")
+        rotation = QQuaternion::fromDirection({-1, 1, 1}, {0, 1, 0});
+    else if (view != "front")
+        throw std::invalid_argument("Unknown standard view");
+    orientation_ = rotation;
+    offset_ = {0, 0, offset_.z()};
+    dataset_intrinsics_.reset();
+    centering_ = false;
+    center_start_.reset();
     free_camera();
 }
 
@@ -872,7 +942,7 @@ void Viewport::update_guides() {
     presenter_->raster().set_guides(vertices);
 }
 
-Camera Viewport::camera(uint32_t width, uint32_t height) const {
+PinholeIntrinsics Viewport::perspective(uint32_t width, uint32_t height) const {
     const float w = static_cast<float>(width), h = static_cast<float>(height);
     const float focal =
         vertical_fov_
@@ -890,10 +960,21 @@ Camera Viewport::camera(uint32_t width, uint32_t height) const {
              source.cx * sx,
              source.cy * sy};
     }
+    return k;
+}
+
+Camera Viewport::camera(uint32_t width, uint32_t height) const {
+    const auto k = perspective(width, height);
     if (dataset_pose_) return Camera(k, *dataset_pose_);
+    CameraIntrinsics intrinsics = k;
+    if (vertical_extent_) {
+        const float sy = static_cast<float>(height) / *vertical_extent_;
+        intrinsics = OrthographicIntrinsics{
+            width, height, sy * (k.fx / k.fy), sy, k.cx, k.cy};
+    }
     const auto world_to_view = orientation_.conjugated();
     const auto translation = world_to_view.rotatedVector(-pivot_) + offset_;
-    return Camera(k,
+    return Camera(intrinsics,
                   {{world_to_view.scalar(),
                     world_to_view.x(),
                     world_to_view.y(),
@@ -1004,6 +1085,14 @@ void Viewport::resizeEvent(QResizeEvent*) {
 void Viewport::keyPressEvent(QKeyEvent* event) {
     // Native window containers can receive key presses directly, bypassing
     // the parent widget's action shortcuts.
+    const auto modifiers = event->modifiers();
+    if ((modifiers == Qt::KeypadModifier ||
+         modifiers == (Qt::KeypadModifier | Qt::ControlModifier)) &&
+        camera_key &&
+        camera_key(event->key(), modifiers.testFlag(Qt::ControlModifier))) {
+        event->accept();
+        return;
+    }
     if (event->modifiers() == Qt::NoModifier) {
         if (mode_key && mode_key(event->key())) {
             event->accept();
@@ -1120,13 +1209,15 @@ void Viewport::set_pivot(QVector3D position, bool animate) {
     if (!std::isfinite(position.lengthSquared()))
         throw std::invalid_argument("Invalid pivot position");
     const auto view = current_camera();
-    const auto& k = view.intrinsics_as<PinholeIntrinsics>();
     const auto start = orientation_.conjugated().rotatedVector(
         position - camera_center(view.pose(), orientation_));
-    const QVector3D ray(
-        (0.5F * k.width - k.cx) / k.fx, (0.5F * k.height - k.cy) / k.fy, 1);
+    const auto p = view.unproject_pixel(0.5F * view.width(),
+                                        0.5F * view.height(),
+                                        vertical_extent_ ? offset_.z() : 1.F);
     start_offset_ = start;
-    end_offset_ = ray.normalized() * offset_.length();
+    const QVector3D center(p[0], p[1], p[2]);
+    end_offset_ =
+        vertical_extent_ ? center : center.normalized() * offset_.length();
     pivot_ = position;
     centering_ = animate && isExposed() && start.z() > 1e-5F;
     offset_ = centering_ ? start_offset_ : end_offset_;
@@ -1154,10 +1245,10 @@ void Viewport::update_centering() {
         if (seconds >= 1)
             center_start_.reset();
         else {
-            const auto k =
-                camera(width(), height()).intrinsics_as<PinholeIntrinsics>();
-            point = {k.cx + k.fx * offset_.x() / offset_.z(),
-                     k.cy + k.fy * offset_.y() / offset_.z()};
+            const auto pixel =
+                camera(width(), height())
+                    .project_point({offset_.x(), offset_.y(), offset_.z()});
+            point = {pixel[0], pixel[1]};
             opacity = std::min(1.F, (1 - seconds) * 4);
             if (centering_ || seconds >= 0.75F) requestUpdate();
         }
@@ -1182,11 +1273,17 @@ void Viewport::pan(double dx_pixels, double dy_pixels) {
     if (!std::isfinite(dx_pixels) || !std::isfinite(dy_pixels))
         throw std::invalid_argument("Pan offsets must be finite");
     if (!dx_pixels && !dy_pixels) return;
-    const auto k = camera(static_cast<uint32_t>(std::max(1, width())),
-                          static_cast<uint32_t>(std::max(1, height())))
-                       .intrinsics_as<PinholeIntrinsics>();
-    const auto dx = -dx_pixels * offset_.z() / k.fx;
-    const auto dy = -dy_pixels * offset_.z() / k.fy;
+    const auto view = camera(std::max(1, width()), std::max(1, height()));
+    double dx, dy;
+    if (vertical_extent_) {
+        const auto& k = view.intrinsics_as<OrthographicIntrinsics>();
+        dx = -dx_pixels / k.sx;
+        dy = -dy_pixels / k.sy;
+    } else {
+        const auto& k = view.intrinsics_as<PinholeIntrinsics>();
+        dx = -dx_pixels * offset_.z() / k.fx;
+        dy = -dy_pixels * offset_.z() / k.fy;
+    }
     if (std::hypot(dx, dy) > std::numeric_limits<float>::max() / 4.0)
         throw std::invalid_argument("Pan offsets exceed the camera range");
     const auto pivot =
@@ -1206,10 +1303,18 @@ void Viewport::zoom(double factor) {
         throw std::invalid_argument("Zoom factor must be finite and positive");
     if (factor == 1) return;
     centering_ = false;
+    if (vertical_extent_) {
+        set_projection(CameraModel::Orthographic,
+                       std::clamp(*vertical_extent_ * factor, 1e-7, 1e12));
+        return;
+    }
     const auto distance = std::clamp(offset_.length() * factor,
                                      0.02,
                                      std::max(100.0, 10000.0 * model_radius_));
-    offset_ = offset_.normalized() * static_cast<float>(distance);
+    // Qt treats small but valid vectors as zero after a projection switch.
+    const float length = offset_.length();
+    offset_ = length > 0 ? (offset_ / length) * static_cast<float>(distance)
+                         : QVector3D(0, 0, static_cast<float>(distance));
     free_camera();
 }
 
@@ -1219,8 +1324,8 @@ void Viewport::free_camera() {
     if (selected_) {
         selected_.reset();
         guides_dirty_ = true;
-        if (camera_changed) camera_changed();
     }
+    if (camera_changed) camera_changed();
     requestUpdate();
 }
 

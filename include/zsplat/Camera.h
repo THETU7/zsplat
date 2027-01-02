@@ -8,10 +8,16 @@
 
 namespace zsplat {
 
+enum class CameraModel : uint32_t {
+    Pinhole = 0,
+    Orthographic = 1,
+};
+
 // Distortion-free pinhole intrinsics in pixels: image extent plus focal
 // lengths and principal point. Projected coordinates are continuous, with
 // the center of the top-left pixel at (0.5, 0.5), matching COLMAP.
 struct PinholeIntrinsics {
+    static constexpr CameraModel model = CameraModel::Pinhole;
     int64_t width = 0;   // image width in pixels
     int64_t height = 0;  // image height in pixels
     float fx = 0.0F;     // focal length along the image x axis
@@ -20,9 +26,20 @@ struct PinholeIntrinsics {
     float cy = 0.0F;     // principal point v coordinate
 };
 
-enum class CameraModel : uint32_t { Pinhole = 0 };
+// Parallel rays along camera +z. Scales are pixels per world unit.
+// The camera-space z axis projects to (cx, cy) for all depths.
+struct OrthographicIntrinsics {
+    static constexpr CameraModel model = CameraModel::Orthographic;
+    int64_t width = 0;
+    int64_t height = 0;
+    float sx = 0.0F;
+    float sy = 0.0F;
+    float cx = 0.0F;
+    float cy = 0.0F;
+};
 
-using CameraIntrinsics = std::variant<PinholeIntrinsics>;
+using CameraIntrinsics =
+    std::variant<PinholeIntrinsics, OrthographicIntrinsics>;
 
 // Rigid world-to-camera pose following COLMAP: Xc = R * Xw + t, with the
 // camera x axis pointing right, y down and z forward. The quaternion is
@@ -62,6 +79,11 @@ public:
     const CameraIntrinsics& intrinsics() const { return intrinsics_; }
     const CameraPose& pose() const { return pose_; }
 
+    // Scalar helpers for camera-space coordinates (no pose transform).
+    // Depth is camera-space z. Neither operation performs clipping.
+    std::array<float, 2> project_point(std::array<float, 3> p) const;
+    std::array<float, 3> unproject_pixel(float u, float v, float depth) const;
+
     // Transform [N, 3] float32 world points into camera coordinates
     // (x right, y down, z forward). Allocates a new [N, 3] tensor; the input
     // is left untouched. Works on any single device.
@@ -72,8 +94,8 @@ public:
 
     // Project [N, 3] float32 world points to [N, 2] continuous pixel
     // coordinates (u right, v down). Allocates a new [N, 2] tensor; the input
-    // is left untouched. Points at non-positive camera z divide by that
-    // depth; callers screen them with world_to_camera first.
+    // is left untouched. Pinhole projection divides by camera z even for
+    // non-positive depths. Callers handle clipping.
     zt::Tensor project(const zt::Tensor& world_points) const;
 
     // Map continuous [N, 2] pixel coordinates and [N] camera-space z

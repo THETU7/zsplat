@@ -115,6 +115,42 @@ def check_evaluation(client, state, corrected):
                 assert math.isclose(float(summary[metric]), mean, rel_tol=1e-7)
 
 
+def check_projection(client):
+    command = "camera.set_projection"
+    client.call(command, model="unknown", error="invalid_argument")
+    client.call(command, model="pinhole", vertical_extent=2, error="invalid_argument")
+    for extent in (0, -1, 1e20):
+        client.call(command, model="orthographic", vertical_extent=extent,
+                    error="invalid_argument")
+    start = client.call("viewer.get_state")["camera"]
+    assert start["model"] == "pinhole"
+    ortho = client.call(command, model="orthographic", vertical_extent=4)["camera"]
+    assert ortho["model"] == "orthographic" and ortho["pivot"] == start["pivot"]
+    k = ortho["intrinsics"]
+    assert math.isclose(k["vertical_extent"], 4, rel_tol=1e-5)
+    assert k["sx"] == k["sy"] and "fx" not in k
+    zoom = client.call("camera.zoom", factor=0.5)["camera"]
+    assert math.isclose(zoom["intrinsics"]["vertical_extent"], 2, rel_tol=1e-5)
+    assert zoom["translation"] == ortho["translation"]
+    client.call("camera.set_standard_view", view="unknown", error="invalid_argument")
+    rotations = set()
+    for view in ("front", "back", "left", "right", "top", "bottom", "isometric"):
+        current = client.call("camera.set_standard_view", view=view)["camera"]
+        assert current["model"] == "orthographic"
+        rotations.add(tuple(current["rotation_wxyz"]))
+    assert len(rotations) == 7
+    client.capture()
+    client.call("viewport.pick", x=0.5, y=0.5)
+    client.call("camera.set_standard_view", view="front")
+    client.call(command, model="orthographic", vertical_extent=1e-7)
+    assert client.call(command, model="pinhole")["camera"]["model"] == "pinhole"
+    zoom = client.call("camera.zoom", factor=2)["camera"]
+    assert zoom["translation"][2] > -zoom["pivot"][2]
+    client.call(command, model="orthographic")
+    client.call(command, model="pinhole")
+    client.call("camera.frame_model")
+
+
 def check_pivot(client):
     # A hidden viewport has no draw loop to advance a glide.
     if not client.call("viewer.get_state")["viewport_exposed"]:
@@ -524,6 +560,7 @@ def main():
 
     tools = {tool["name"] for tool in client.rpc("tools/list")["tools"]}
     assert {"scene.open_ply", "scene.open_colmap", "camera.list", "camera.jump_to",
+            "camera.set_projection", "camera.set_standard_view",
             "camera.frame_model", "camera.orbit", "camera.pan", "camera.zoom",
             "viewer.get_state", "viewer.set_language", "viewport.set_guides",
             "viewport.capture", "viewport.pick", "camera.set_pivot",
@@ -540,6 +577,7 @@ def main():
         assert used is None
     else:
         assert total > 0 and 0 <= used <= total
+    check_projection(client)
     workspace = "viewer.set_workspace"
     client.call(workspace, tool="unknown", error="invalid_argument")
     assert client.call(workspace, tool="pan", compass=False)["tool"] == "pan"

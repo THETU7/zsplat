@@ -36,12 +36,16 @@ struct CameraData {
     std::array<float, 4> intrinsics;
     std::array<uint32_t, 4> dimensions;
     std::array<float, 4> background;
-    std::array<float, 4> clipping;
+    std::array<float, 2> clipping;
+    uint32_t sh_limit;
+    CameraModel model;
     std::array<float, 2> depth_range;
     uint32_t mode;
     uint32_t depth_flags;
 };
 static_assert(sizeof(CameraData) == 144);
+static_assert(offsetof(CameraData, model) == 124);
+static_assert(static_cast<uint32_t>(CameraModel::Orthographic) == 1);
 
 CameraData camera_data(const Camera& camera,
                        const RenderOptions& options,
@@ -56,9 +60,19 @@ CameraData camera_data(const Camera& camera,
         for (size_t axis = 0; axis < 3; ++axis)
             data.eye[axis] -= rotation[3 * row + axis] * t;
     }
-    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
-    data.intrinsics = {
-        intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy};
+    data.model = camera.model();
+    if (data.model == CameraModel::Orthographic) {
+        const auto& k = camera.intrinsics_as<OrthographicIntrinsics>();
+        data.intrinsics = {k.sx, k.sy, k.cx, k.cy};
+    } else {
+        const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
+        data.intrinsics = {k.fx, k.fy, k.cx, k.cy};
+    }
+    ZT_CHECK(data.intrinsics[0] > 0 && data.intrinsics[1] > 0 &&
+                 std::all_of(data.intrinsics.begin(),
+                             data.intrinsics.end(),
+                             [](float v) { return std::isfinite(v); }),
+             "Invalid viewer camera intrinsics");
     data.dimensions = {extent.width, extent.height, grid.width, grid.height};
     std::copy(options.background.begin(),
               options.background.end(),
@@ -469,20 +483,19 @@ void GaussianRaster::dispatch_linear(VkCommandBuffer cmd,
 void GaussianRaster::prepare(const Camera& camera,
                              const RenderOptions& options,
                              const DisplaySettings& display) {
-    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
-    ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0 &&
-                 intrinsics.width <= std::numeric_limits<int32_t>::max() &&
-                 intrinsics.height <= std::numeric_limits<int32_t>::max() &&
-                 intrinsics.fx > 0 && intrinsics.fy > 0 &&
+    ZT_CHECK(camera.width() > 0 && camera.height() > 0 &&
+                 camera.width() <= std::numeric_limits<int32_t>::max() &&
+                 camera.height() <= std::numeric_limits<int32_t>::max() &&
                  std::isfinite(options.scale_modifier) &&
                  std::isfinite(options.mip_variance) &&
                  options.mip_variance >= 0,
              "Invalid viewer camera, scale modifier or Mip variance");
-    const VkExtent2D next{static_cast<uint32_t>(intrinsics.width),
-                          static_cast<uint32_t>(intrinsics.height)};
+    const VkExtent2D next{static_cast<uint32_t>(camera.width()),
+                          static_cast<uint32_t>(camera.height())};
+    const VkExtent2D grid{groups_for(next.width, kTileSize),
+                          groups_for(next.height, kTileSize)};
+    auto data = camera_data(camera, options, next, grid);
     if (next.width != extent_.width || next.height != extent_.height) {
-        const VkExtent2D grid{groups_for(next.width, kTileSize),
-                              groups_for(next.height, kTileSize)};
         ZT_CHECK(
             grid.width <= context_.limits().maxComputeWorkGroupCount[0] &&
                 grid.height <= context_.limits().maxComputeWorkGroupCount[1],
@@ -498,12 +511,9 @@ void GaussianRaster::prepare(const Camera& camera,
         grid_ = grid;
     }
 
-    auto data = camera_data(camera, options, extent_, grid_);
     const auto degree = display.sh_degree < 0 ? 3 : display.sh_degree;
-    data.clipping = {display.near_plane,
-                     display.far_plane,
-                     static_cast<float>((degree + 1) * (degree + 1)),
-                     0};
+    data.clipping = {display.near_plane, display.far_plane};
+    data.sh_limit = static_cast<uint32_t>((degree + 1) * (degree + 1));
     ZT_CHECK(display.depth_min >= 0 && display.depth_max > display.depth_min &&
                  std::isfinite(display.depth_max),
              "Invalid depth range");

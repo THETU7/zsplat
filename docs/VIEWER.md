@@ -24,6 +24,25 @@ Vulkan。静态浏览使用 Vulkan。实时训练接入还需要 zsplat 的 CUDA
   相机和背景与 [CUDA 前向](RASTER.md) 做容差对比，覆盖偏心主点、球谐颜色、
   等深排序和透明合成。
 
+### 投影与标准视图
+
+“投影”菜单和 `camera.set_projection` 共用视口相机。投影只影响预览和截图，
+训练仍使用数据集的针孔相机。`viewer.get_state.camera` 返回 `model`、
+`intrinsics` 和位姿。像素原点在左上角，像素中心从 (0.5, 0.5) 开始。
+`camera.jump_to` 恢复 COLMAP 针孔相机，`camera.set_fov` 切回自由透视相机。
+
+| model | 参数及深度 |
+| --- | --- |
+| `pinhole` | 透视投影，`fx/fy` 为像素焦距，深度为相机空间 Z |
+| `orthographic` | 正交投影，`sx/sy` 为每世界单位像素数，深度为相机空间 Z |
+
+正交模式可传 `vertical_extent` 指定画面高度覆盖的世界单位数。省略时按旋转
+中心处的比例切换。滚轮和 `camera.zoom` 同比改变可见高度。小键盘 5 切换透视和正交。
+`camera.set_standard_view` 的 `view` 支持 `front/back`、`right/left`、
+`top/bottom`、`isometric`。小键盘 1、3、7 对应前、右、顶视图，加 Ctrl 反向。
+前视朝 +Z，右视朝 −X，顶视朝 +Y。更改视图后先等待 `viewport.capture`，
+再调用 `viewport.pick` 获取该帧的中值深度和世界坐标。
+
 ## 训练与模型交接
 
 训练线程拥有 [Trainer](../include/zsplat/Training.h)，在一次训练迭代完整提交后
@@ -80,7 +99,7 @@ CUDA 导入后用设备内复制写入空闲缓冲区。生产完成信号使该
 | 能力 | 工具 |
 | --- | --- |
 | 场景 | `scene.open_ply`、`scene.open_colmap` |
-| 相机与视口 | `camera.list`、`camera.jump_to`、`camera.frame_model`、`camera.set_pivot`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.pick`、`viewport.set_guides`、`viewport.capture` |
+| 相机与视口 | `camera.list`、`camera.jump_to`、`camera.set_projection`、`camera.set_standard_view`、`camera.frame_model`、`camera.set_pivot`、`camera.orbit`、`camera.pan`、`camera.zoom`、`viewer.get_state`、`viewport.pick`、`viewport.set_guides`、`viewport.capture` |
 | 训练与续训 | `training.start`、`training.stop`、`training.get_status`、`training.get_loss_history`、`training.open_output` |
 | 训练面板 | `training.link_dataset`、`training.set_parameters`、`viewer.set_training_panel`、`viewer.get_state` |
 

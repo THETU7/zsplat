@@ -77,8 +77,9 @@ std::vector<Point> sample_points() {
     return {far, first, second, culled};
 }
 
+template<typename Intrinsics>
 void compare_pixel(const std::vector<float>& rgb,
-                   const PinholeIntrinsics& camera,
+                   const Intrinsics& camera,
                    size_t x,
                    size_t y,
                    const std::array<float, 3>& expected) {
@@ -213,8 +214,10 @@ void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
     }
 }
 
-void check_normals(GaussianRaster& raster, const RenderOptions& options) {
-    const Camera camera(kCamera, {});
+void check_normals(GaussianRaster& raster,
+                   const RenderOptions& options,
+                   const Camera& camera) {
+    const bool ortho = camera.model() == CameraModel::Orthographic;
     DisplaySettings display;
     display.mode = RenderMode::Normal;
     // Keep support below a pixel to isolate the central-difference stencil.
@@ -226,9 +229,10 @@ void check_normals(GaussianRaster& raster, const RenderOptions& options) {
             for (int x = -5; x <= 5; ++x) {
                 const float u = static_cast<float>(x) / kCamera.fx;
                 const float v = static_cast<float>(y) / kCamera.fy;
-                const float z =
-                    occluded ? (x <= 0 ? 2.F : 4.F) : 2.F / (1.F - 0.5F * u);
-                points.push_back({{u * z, v * z, z},
+                const float plane_z =
+                    ortho ? 2.F + 0.5F * u : 2.F / (1.F - 0.5F * u);
+                const float z = occluded ? (x <= 0 ? 2.F : 4.F) : plane_z;
+                points.push_back({{ortho ? u : u * z, ortho ? v : v * z, z},
                                   {0.001F, 0.001F, 0.001F},
                                   {1, 0, 0, 0},
                                   {0, 0, 0},
@@ -263,8 +267,52 @@ void check_normals(GaussianRaster& raster, const RenderOptions& options) {
         throw std::runtime_error("Normal display changed the pick depths");
 }
 
+void check_orthographic(GaussianRaster& raster, const RenderOptions& options) {
+    constexpr OrthographicIntrinsics k{95, 63, 32, 16, 31.5F, 17.5F};
+    const Camera camera(k, {});
+    // The two lobes have equal projected size and SH color despite their
+    // different depths and off-axis positions. A pixel step of (4,2)
+    // spans one standard deviation in each axis before dilation.
+    Point a{{1, 0.5F, 2}, {0.125F, 0.125F, 1}, {1, 0, 0, 0}, {0, 0, 0}, 0};
+    a.rest[3] = 1;
+    auto b = a;
+    b.mean = {-0.5F, 0, 9};
+    raster.set_cloud(make_cloud({a, b}));
+    raster.prepare(camera, options);
+    const auto rgb = raster.read_rgb();
+    const float alpha = 0.5F * std::exp(-0.5F * (16.F / 16.3F + 4.F / 4.3F));
+    auto expected = options.background;
+    for (auto& channel : expected) channel *= 1.F - alpha;
+    expected[0] += alpha * kSh1;
+    compare_pixel(rgb, k, 67, 27, expected);
+    compare_pixel(rgb, k, 19, 19, expected);
+    if (raster.read_depth(63, 25) != 2 || raster.read_depth(15, 17) != 9)
+        throw std::runtime_error("Incorrect orthographic pick depth");
+
+    // A farther off-axis center lies in front along +Z. Surface sorting
+    // must honor the parallel rays instead of ranking by radial distance.
+    a.scale = {2, 2, 1};
+    a.opacity_logit = b.opacity_logit = 9;
+    b.mean = {0, 0, 2.1F};
+    raster.set_cloud(make_cloud({b, a}));
+    DisplaySettings display;
+    display.mode = RenderMode::Depth;
+    display.depth_colormap = DepthColormap::Gray;
+    display.depth_min = 1.9F;
+    display.depth_max = 2.1F;
+    raster.prepare(camera, options, display);
+    compare_pixel(raster.read_rgb(), k, 31, 17, {0.5F, 0.5F, 0.5F});
+    if (raster.read_depth(31, 17) != 2)
+        throw std::runtime_error("Incorrect orthographic depth ordering");
+}
+
 void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
-    check_normals(raster, options);
+    check_orthographic(raster, options);
+    check_normals(
+        raster,
+        options,
+        Camera(OrthographicIntrinsics{95, 63, 71, 57, 31.5F, 17.5F}, {}));
+    check_normals(raster, options, Camera(kCamera, {}));
     check_display_modes(raster, options);
     const Camera camera(kCamera, {});
     raster.set_cloud(make_cloud({}));

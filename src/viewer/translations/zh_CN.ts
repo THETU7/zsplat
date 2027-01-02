@@ -999,5 +999,49 @@ IGS+ 目标 %1，恢复 %2，边缘回退 %3，均匀回退 %4</translation>
         <source>Depth range requires 0 &lt;= min &lt; max &lt;= 10000000</source>
         <translation>深度范围须满足 0 ≤ 最小值 &lt; 最大值 ≤ 10000000</translation>
     </message>
+    <message>
+        <source>Projection</source>
+        <translation>投影</translation>
+    </message>
+    <message>
+        <source>Perspective</source>
+        <translation>透视</translation>
+    </message>
+    <message>
+        <source>Orthographic</source>
+        <translation>正交</translation>
+    </message>
+    <message>
+        <source>Toggle perspective / orthographic</source>
+        <translation>切换透视与正交</translation>
+    </message>
+    <message>
+        <source>Front</source>
+        <translation>前视图</translation>
+    </message>
+    <message>
+        <source>Back</source>
+        <translation>后视图</translation>
+    </message>
+    <message>
+        <source>Left</source>
+        <translation>左视图</translation>
+    </message>
+    <message>
+        <source>Right</source>
+        <translation>右视图</translation>
+    </message>
+    <message>
+        <source>Top</source>
+        <translation>顶视图</translation>
+    </message>
+    <message>
+        <source>Bottom</source>
+        <translation>底视图</translation>
+    </message>
+    <message>
+        <source>Isometric</source>
+        <translation>等轴测视图</translation>
+    </message>
 </context>
 </TS>

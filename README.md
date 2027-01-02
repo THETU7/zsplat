@@ -504,7 +504,7 @@ python3 tests/viewer_mcp_check.py 45677 /path/to/model.ply /path/to/scene/sparse
 查看器的 MCP 接入规划及用户操作覆盖要求见
 [原生 AI Agent 操作](docs/VIEWER.md#原生-ai-agent-操作)。
 
-- [Camera.h](include/zsplat/Camera.h) 定义针孔投影与相机坐标约定。
+- [Camera.h](include/zsplat/Camera.h) 定义统一的相机内参、位姿、投影和反投影。场景中的共享标定为 `SceneCamera`，用 `camera_for(scene, image)` 创建带位姿的 `Camera`。
 - [Colmap.h](include/zsplat/Colmap.h) 加载稀疏重建，[Init.h](include/zsplat/Init.h) 初始化高斯。
 - [GaussianCloud.h](include/zsplat/GaussianCloud.h) 定义原始参数约定，[Ply.h](include/zsplat/Ply.h) 定义 PLY 交换格式。
 - [Raster.h](include/zsplat/Raster.h) 定义 CUDA 前向渲染与显式反向接口。实现约定见 [CUDA 光栅器](docs/RASTER.md)。

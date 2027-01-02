@@ -49,6 +49,50 @@
 namespace zsplat::viewer {
 namespace {
 
+struct ProjectionChoice {
+    CameraModel model;
+    const char* id;
+    const char* label;
+};
+constexpr ProjectionChoice projections[] = {
+    {CameraModel::Pinhole, "pinhole", "Perspective"},
+    {CameraModel::Orthographic, "orthographic", "Orthographic"}};
+
+struct StandardView {
+    const char* id;
+    const char* label;
+    Qt::Key key;
+    bool reverse;
+};
+constexpr StandardView standard_views[] = {
+    {"front", "Front", Qt::Key_1, false},
+    {"back", "Back", Qt::Key_1, true},
+    {"right", "Right", Qt::Key_3, false},
+    {"left", "Left", Qt::Key_3, true},
+    {"top", "Top", Qt::Key_7, false},
+    {"bottom", "Bottom", Qt::Key_7, true},
+    {"isometric", "Isometric", Qt::Key_unknown, false}};
+
+QJsonObject camera_intrinsics(const Camera& camera) {
+    QJsonObject result{{"width", static_cast<qint64>(camera.width())},
+                       {"height", static_cast<qint64>(camera.height())}};
+    if (camera.model() == CameraModel::Orthographic) {
+        const auto& k = camera.intrinsics_as<OrthographicIntrinsics>();
+        result["sx"] = k.sx;
+        result["sy"] = k.sy;
+        result["cx"] = k.cx;
+        result["cy"] = k.cy;
+        result["vertical_extent"] = static_cast<double>(k.height) / k.sy;
+    } else {
+        const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
+        result["fx"] = k.fx;
+        result["fy"] = k.fy;
+        result["cx"] = k.cx;
+        result["cy"] = k.cy;
+    }
+    return result;
+}
+
 QJsonArray coordinates(QVector3D point) {
     return {point.x(), point.y(), point.z()};
 }
@@ -289,6 +333,58 @@ public:
             view->addAction(
                 QString(), this, [this] { inspector_->set_page("rendering"); }),
             "Rendering");
+        auto* projection = menu("Projection");
+        auto* models = new QActionGroup(projection);
+        for (auto item : projections) {
+            auto* action =
+                ui_caption(projection->addAction(QString()), item.label);
+            models->addAction(action);
+            action->setCheckable(true);
+            connect(
+                projection, &QMenu::aboutToShow, this, [this, action, item] {
+                    action->setChecked(viewport_->current_camera().model() ==
+                                       item.model);
+                });
+            connect(action, &QAction::triggered, this, [this, item] {
+                run([&] { viewport_->set_projection(item.model); });
+            });
+        }
+        auto* toggle = ui_caption(projection->addAction(QString()),
+                                  "Toggle perspective / orthographic");
+        toggle->setShortcut(QKeySequence(Qt::KeypadModifier | Qt::Key_5));
+        connect(toggle, &QAction::triggered, this, [this] {
+            run([this] {
+                viewport_->set_projection(viewport_->current_camera().model() ==
+                                                  CameraModel::Orthographic
+                                              ? CameraModel::Pinhole
+                                              : CameraModel::Orthographic);
+            });
+        });
+        projection->addSeparator();
+        for (auto item : standard_views) {
+            auto* action =
+                ui_caption(projection->addAction(QString()), item.label);
+            if (item.key != Qt::Key_unknown) {
+                Qt::KeyboardModifiers mods = Qt::KeypadModifier;
+                if (item.reverse) mods |= Qt::ControlModifier;
+                action->setShortcut(QKeySequence(mods | item.key));
+            }
+            connect(action, &QAction::triggered, this, [this, item] {
+                run([&] { viewport_->set_standard_view(item.id); });
+            });
+        }
+        viewport_->camera_key = [projection](int key, bool reverse) {
+            Qt::KeyboardModifiers mods = Qt::KeypadModifier;
+            if (reverse) mods |= Qt::ControlModifier;
+            const QKeySequence shortcut(mods | static_cast<Qt::Key>(key));
+            for (auto* action : projection->actions()) {
+                if (action->shortcut() == shortcut) {
+                    action->trigger();
+                    return true;
+                }
+            }
+            return false;
+        };
         toolbar_ = addToolBar(QString());
         bind_ui(toolbar_,
                 [this] { toolbar_->setWindowTitle(ui_text("Viewer")); });
@@ -915,7 +1011,10 @@ private:
 
 QJsonObject ViewerWindow::state() const {
     const auto camera = viewport_->current_camera();
-    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
+    QString model;
+    for (auto item : projections) {
+        if (camera.model() == item.model) model = item.id;
+    }
     const auto& pose = camera.pose();
     const QJsonObject camera_state{
         {"camera_id", selected_camera_id()},
@@ -929,13 +1028,8 @@ QJsonObject ViewerWindow::state() const {
         {"translation",
          QJsonArray{
              pose.translation[0], pose.translation[1], pose.translation[2]}},
-        {"intrinsics",
-         QJsonObject{{"width", static_cast<qint64>(intrinsics.width)},
-                     {"height", static_cast<qint64>(intrinsics.height)},
-                     {"fx", intrinsics.fx},
-                     {"fy", intrinsics.fy},
-                     {"cx", intrinsics.cx},
-                     {"cy", intrinsics.cy}}}};
+        {"model", model},
+        {"intrinsics", camera_intrinsics(camera)}};
     QJsonObject result{
         {"frame_id", iteration_value(viewport_->frame_id())},
         {"model_iteration", displayed_iteration()},
@@ -1122,6 +1216,34 @@ void ViewerWindow::register_tools(McpServer& server) {
           "Maximum depth above near, up to 10000000, 0 disables",
           false}},
         [this](const auto& args) { return set_rendering(args); });
+    add("camera.set_projection",
+        "Change the viewport projection while preserving the orbit pivot.",
+        {{"model", "string", "pinhole or orthographic"},
+         {"vertical_extent",
+          "number",
+          "Orthographic height in world units [1e-7, 1e12]",
+          false}},
+        [this](const auto& args) {
+            std::optional<double> extent;
+            if (args.contains("vertical_extent"))
+                extent = args.value("vertical_extent").toDouble();
+            for (auto item : projections) {
+                if (args.value("model").toString() == item.id) {
+                    viewport_->set_projection(item.model, extent);
+                    return state();
+                }
+            }
+            throw std::invalid_argument("Unknown camera projection");
+        });
+    add("camera.set_standard_view",
+        "Orient the camera around the current orbit pivot.",
+        {{"view",
+          "string",
+          "front, back, left, right, top, bottom or isometric"}},
+        [this](const auto& args) {
+            viewport_->set_standard_view(args.value("view").toString());
+            return state();
+        });
     add("camera.set_fov",
         "Set vertical FOV and switch to a free camera.",
         {{"degrees", "number", "Vertical angle 1–179"}},
@@ -1262,7 +1384,7 @@ void ViewerWindow::register_tools(McpServer& server) {
             return state();
         });
     add("camera.zoom",
-        "Scale the live camera's orbit distance.",
+        "Scale orbit distance or orthographic height.",
         {{"factor", "number", "Positive scale factor, below 1 zooms in"}},
         [this](const auto& args) {
             viewport_->zoom(args.value("factor").toDouble());

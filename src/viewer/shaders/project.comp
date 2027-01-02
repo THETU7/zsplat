@@ -53,7 +53,7 @@ vec3 spherical_color(uint base, vec3 direction) {
         -0.4570457994644658*x*(4*zz-xx-yy), 1.445305721320277*z*(xx-yy),
         -0.5900435899266435*x*(xx-3*yy));
     vec3 rgb = vec3(0);
-    for (uint k = 0; k < min(work.width, uint(camera.clipping.z)); ++k)
+    for (uint k = 0; k < min(work.width, camera.sh_limit); ++k)
         rgb += basis[k] * model_rgb(base + 3*k);
     return max(rgb + 0.5, 0);
 }

@@ -45,6 +45,7 @@ public:
     const ViewportOverlay& navigation() const { return overlay_; }
     std::function<void()> toggle_focus;
     std::function<bool(int)> mode_key;
+    std::function<bool(int, bool)> camera_key;
     struct Performance {
         uint64_t used = 0, budget = 0;
         std::optional<uint64_t> vram_used, vram_total;
@@ -52,6 +53,9 @@ public:
     Performance memory() const;
     void set_fov(double degrees);
     double fov() const;
+    void set_projection(CameraModel model,
+                        std::optional<double> vertical_extent = {});
+    void set_standard_view(const QString& view);
     int64_t model_count() const { return model_count_; }
     int model_degree() const { return model_degree_; }
     std::function<void()> model_changed;
@@ -111,6 +115,7 @@ private:
     void update_guides();
     void free_camera();
     void update_centering();
+    PinholeIntrinsics perspective(uint32_t width, uint32_t height) const;
     Camera camera(uint32_t width, uint32_t height) const;
 
     std::unique_ptr<FramePresenter> presenter_;
@@ -147,6 +152,7 @@ private:
     int64_t model_count_ = 0;
     int model_degree_ = 0;
     std::optional<float> vertical_fov_;
+    std::optional<float> vertical_extent_;
     bool guides_dirty_ = true;
     uint64_t frame_id_ = 0;
     uint64_t capture_request_ = 0;

@@ -48,6 +48,13 @@ std::array<float, 9> pose_rotation_matrix(const CameraPose& pose) {
 
 Camera::Camera(CameraIntrinsics intrinsics, CameraPose pose)
     : intrinsics_(std::move(intrinsics)), pose_(pose) {
+    ZT_CHECK(width() > 0 && height() > 0, "camera extent must be positive");
+    if (const auto* k = std::get_if<OrthographicIntrinsics>(&intrinsics_)) {
+        ZT_CHECK(std::isfinite(k->sx) && std::isfinite(k->sy) && k->sx > 0 &&
+                     k->sy > 0 && std::isfinite(k->cx) && std::isfinite(k->cy),
+                 "invalid orthographic camera intrinsics");
+        return;
+    }
     const auto& k = intrinsics_as<PinholeIntrinsics>();
     ZT_CHECK(k.width > 0 && k.height > 0, "camera extent must be positive");
     ZT_CHECK(std::isfinite(k.fx) && std::isfinite(k.fy) && k.fx > 0 &&
@@ -55,7 +62,9 @@ Camera::Camera(CameraIntrinsics intrinsics, CameraPose pose)
              "invalid pinhole camera intrinsics");
 }
 
-CameraModel Camera::model() const { return CameraModel::Pinhole; }
+CameraModel Camera::model() const {
+    return std::visit([](const auto& k) { return k.model; }, intrinsics_);
+}
 
 int64_t Camera::width() const {
     return std::visit([](const auto& k) { return k.width; }, intrinsics_);
@@ -66,16 +75,42 @@ int64_t Camera::height() const {
 }
 
 Camera Camera::resized(int64_t width, int64_t height) const {
-    auto k = intrinsics_as<PinholeIntrinsics>();
-    const float sx = static_cast<float>(width) / k.width;
-    const float sy = static_cast<float>(height) / k.height;
-    k.width = width;
-    k.height = height;
-    k.fx *= sx;
-    k.fy *= sy;
-    k.cx *= sx;
-    k.cy *= sy;
-    return Camera(k, pose_);
+    const float sx = static_cast<float>(width) / this->width();
+    const float sy = static_cast<float>(height) / this->height();
+    return std::visit(
+        [&](auto k) {
+            k.width = width;
+            k.height = height;
+            if constexpr (decltype(k)::model == CameraModel::Orthographic) {
+                k.sx *= sx;
+                k.sy *= sy;
+            } else {
+                k.fx *= sx;
+                k.fy *= sy;
+            }
+            k.cx *= sx;
+            k.cy *= sy;
+            return Camera(k, pose_);
+        },
+        intrinsics_);
+}
+
+std::array<float, 2> Camera::project_point(std::array<float, 3> p) const {
+    if (const auto* k = std::get_if<OrthographicIntrinsics>(&intrinsics_)) {
+        return {p[0] * k->sx + k->cx, p[1] * k->sy + k->cy};
+    }
+    const auto& k = intrinsics_as<PinholeIntrinsics>();
+    return {p[0] / p[2] * k.fx + k.cx, p[1] / p[2] * k.fy + k.cy};
+}
+
+std::array<float, 3> Camera::unproject_pixel(float u,
+                                             float v,
+                                             float depth) const {
+    if (const auto* k = std::get_if<OrthographicIntrinsics>(&intrinsics_)) {
+        return {(u - k->cx) / k->sx, (v - k->cy) / k->sy, depth};
+    }
+    const auto& k = intrinsics_as<PinholeIntrinsics>();
+    return {(u - k.cx) / k.fx * depth, (v - k.cy) / k.fy * depth, depth};
 }
 
 zt::Tensor Camera::world_to_camera(const zt::Tensor& world_points) const {
@@ -105,9 +140,14 @@ zt::Tensor Camera::camera_to_world(const zt::Tensor& camera_points) const {
 }
 
 zt::Tensor Camera::project(const zt::Tensor& world_points) const {
-    const auto& k = intrinsics_as<PinholeIntrinsics>();
     const zt::Tensor camera_points = world_to_camera(world_points);
     const zt::Tensor columns = camera_points.transpose();  // [3, N]
+    if (const auto* k = std::get_if<OrthographicIntrinsics>(&intrinsics_)) {
+        return zt::stack({columns[0].mul(k->sx).add(k->cx),
+                          columns[1].mul(k->sy).add(k->cy)},
+                         1);
+    }
+    const auto& k = intrinsics_as<PinholeIntrinsics>();
     const zt::Tensor u = columns[0].div(columns[2]).mul(k.fx).add(k.cx);
     const zt::Tensor v = columns[1].div(columns[2]).mul(k.fy).add(k.cy);
     return zt::stack({u, v}, 1);
@@ -122,8 +162,13 @@ zt::Tensor Camera::unproject(const zt::Tensor& pixels,
     ZT_CHECK(depths.scalar_type() == zt::kFloat &&
                  depths.device() == pixels.device(),
              "depths must have float32 dtype on the pixels device");
-    const auto& k = intrinsics_as<PinholeIntrinsics>();
     const auto uv = pixels.transpose();
+    if (const auto* k = std::get_if<OrthographicIntrinsics>(&intrinsics_)) {
+        const auto x = uv[0].sub(k->cx).div(k->sx);
+        const auto y = uv[1].sub(k->cy).div(k->sy);
+        return camera_to_world(zt::stack({x, y, depths}, 1));
+    }
+    const auto& k = intrinsics_as<PinholeIntrinsics>();
     const auto x = uv[0].sub(k.cx).div(k.fx).mul(depths);
     const auto y = uv[1].sub(k.cy).div(k.fy).mul(depths);
     return camera_to_world(zt::stack({x, y, depths}, 1));

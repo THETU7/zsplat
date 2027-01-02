@@ -867,6 +867,22 @@ TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
 }
 
 #ifdef BUILD_CUDA_MODULE
+TEST_F(TrainingTest, CudaRejectsOrthographicBeforeRenderingOrUpdating) {
+    const zt::Device cuda(zt::kCUDA);
+    const zsplat::Camera camera(
+        zsplat::OrthographicIntrinsics{20, 16, 12, 12, 10, 8}, {});
+    const auto cloud = test_cloud(cuda, 3);
+    zsplat::RenderContext context;
+    zt::Tensor image;
+    EXPECT_THROW(zsplat::render(cloud, camera, {}, context, image),
+                 std::runtime_error);
+    EXPECT_FALSE(image.defined());
+    zsplat::Trainer trainer(cloud);
+    const auto target = zt::zeros({3, 16, 20}, cloud.means().options());
+    EXPECT_THROW(trainer.step(camera, target), std::runtime_error);
+    EXPECT_EQ(trainer.iteration(), 0);
+}
+
 TEST_F(TrainingTest, LogScaleIncludesCulledRowsAndRespectsFrozenRate) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::Camera camera({1, 1, 2, 2, .5F, .5F}, {});
