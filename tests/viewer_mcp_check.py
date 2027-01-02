@@ -131,6 +131,16 @@ def check_projection(client):
     assert [k[name] for name in ("fx", "fy", "cx", "cy")] == lens
     assert client.call("camera.set_standard_view", view="front")["camera"]["intrinsics"] == k
     client.call("camera.frame_model")
+    w, h = k["width"], k["height"]
+    for model in ("opencv", "fisheye", "thin_prism_fisheye", "equirectangular"):
+        args = {} if model == "equirectangular" else dict(lens=[324, 324, w / 2, h / 2])
+        active = client.call(command, model=model, **args)["camera"]
+        depth = active["pivot"][2] + active["translation"][2]
+        expected = depth * (math.pi if model == "equirectangular" else h / 324)
+        ortho = client.call(command, model="orthographic")["camera"]
+        assert math.isclose(ortho["intrinsics"]["vertical_extent"], expected, rel_tol=1e-5)
+        client.call(command, model="pinhole")
+        client.call("camera.frame_model")
     ortho = client.call(command, model="orthographic", vertical_extent=4)["camera"]
     assert ortho["model"] == "orthographic" and ortho["pivot"] == start["pivot"]
     k = ortho["intrinsics"]

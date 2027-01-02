@@ -267,6 +267,31 @@ void validate_calibration(const T& k) {
     }
 }
 
+// World height at the pivot matching the active lens's local vertical
+// pixel scale. On axis use the exact slope, avoiding pixel cancellation.
+double lens_extent(const Camera& view, QVector3D pivot) {
+    if (pivot.x() == 0 && pivot.y() == 0) {
+        if (view.model() == CameraModel::Equirectangular)
+            return qDegreesToRadians(180.0) * pivot.z();
+        const auto fy = std::visit(
+            [](const auto& k) -> double {
+                using T = std::decay_t<decltype(k)>;
+                if constexpr (std::is_same_v<T, OrthographicIntrinsics> ||
+                              std::is_same_v<T, EquirectangularIntrinsics>)
+                    return 0;
+                else
+                    return k.fy;
+            },
+            view.intrinsics());
+        return double(view.height()) * pivot.z() / fy;
+    }
+    const float h = 0.001F * pivot.length();
+    auto row = [&](float dy) {
+        return view.project_point({pivot.x(), pivot.y() + dy, pivot.z()})[1];
+    };
+    return double(view.height()) * (2 * h) / std::abs(row(h) - row(-h));
+}
+
 // Nonlinear projections bend world lines. Subdivide in camera space until
 // midpoint error is subpixel, and split panoramic seams before rasterization.
 std::vector<GuideVertex> project_guides(
@@ -960,10 +985,13 @@ void Viewport::set_projection(
             vertical_extent_
                 ? *vertical_extent_
                 : static_cast<double>(offset_.z()) * k.height / k.fy;
-        const auto extent = vertical_extent.value_or(previous);
+        const auto extent =
+            vertical_extent ? *vertical_extent
+                            : (lens_ ? lens_extent(view, offset_) : previous);
         if (!(extent >= 1e-7 && extent <= 1e12))
             throw std::invalid_argument("Projection exceeds the camera range");
-        const float ratio = static_cast<float>(extent / previous);
+        const float ratio =
+            vertical_extent ? static_cast<float>(extent / previous) : 1.F;
         offset_.setX(offset_.x() * ratio);
         offset_.setY(offset_.y() * ratio);
         vertical_extent_ = static_cast<float>(extent);
