@@ -244,8 +244,7 @@ void validate_calibration(const T& k) {
     if (k.width <= 0 || k.height <= 0 || k.width > 1000000000000LL ||
         k.height > 1000000000000LL)
         throw std::invalid_argument("Calibration dimensions out of range");
-    if constexpr (std::is_same_v<T, PinholeIntrinsics> ||
-                  std::is_same_v<T, OrthographicIntrinsics>) {
+    if constexpr (std::is_same_v<T, OrthographicIntrinsics>) {
         throw std::invalid_argument("Calibration model mismatch");
     } else if constexpr (!std::is_same_v<T, EquirectangularIntrinsics>) {
         if (!(k.fx >= 1e-9F && k.fx <= 1e12F && k.fy >= 1e-9F && k.fy <= 1e12F))
@@ -258,8 +257,10 @@ void validate_calibration(const T& k) {
         };
         check(k.cx);
         check(k.cy);
-        for (float value : k.radial) check(value);
-        if constexpr (!std::is_same_v<T, FisheyeIntrinsics>)
+        if constexpr (!std::is_same_v<T, PinholeIntrinsics>)
+            for (float value : k.radial) check(value);
+        if constexpr (std::is_same_v<T, OpenCVIntrinsics> ||
+                      std::is_same_v<T, ThinPrismFisheyeIntrinsics>)
             for (float value : k.tangential) check(value);
         if constexpr (std::is_same_v<T, ThinPrismFisheyeIntrinsics>)
             for (float value : k.prism) check(value);
@@ -850,6 +851,7 @@ void Viewport::jump_to(size_t index) {
     vertical_extent_.reset();
     lens_.reset();
     calibration_.reset();
+    pinhole_calibration_.reset();
     dataset_intrinsics_ = target.intrinsics_as<PinholeIntrinsics>();
     dataset_pose_ = target.pose();
     selected_ = index;
@@ -877,6 +879,7 @@ void Viewport::frame_model() {
     if (presenter_) presenter_->invalidate_pick();
     dataset_pose_.reset();
     dataset_intrinsics_.reset();
+    pinhole_calibration_.reset();
     vertical_fov_.reset();
     if (vertical_extent_) {
         const float aspect =
@@ -905,6 +908,7 @@ void Viewport::set_fov(double degrees) {
     lens_.reset();
     calibration_.reset();
     vertical_extent_.reset();
+    pinhole_calibration_.reset();
     vertical_fov_ = static_cast<float>(degrees);
     dataset_intrinsics_.reset();
     free_camera();
@@ -916,8 +920,10 @@ void Viewport::set_projection(
     const std::optional<CameraIntrinsics>& calibration) {
     const bool lens =
         model != CameraModel::Pinhole && model != CameraModel::Orthographic;
-    if (calibration && !lens)
-        throw std::invalid_argument("Calibration requires a lens projection");
+    if (calibration && (model == CameraModel::Orthographic ||
+                        model == CameraModel::Equirectangular))
+        throw std::invalid_argument(
+            "This projection does not accept lens parameters");
     if (calibration)
         std::visit([](const auto& k) { validate_calibration(k); },
                    *calibration);
@@ -930,7 +936,7 @@ void Viewport::set_projection(
     if (model == view.model() && !vertical_extent && !calibration &&
         !calibration_)
         return;
-    if (lens) {
+    if (lens || calibration) {
         const auto k =
             calibration ? *calibration
                         : lens_intrinsics(model, view.width(), view.height());
@@ -968,7 +974,12 @@ void Viewport::set_projection(
     }
     if (lens || lens_) guides_dirty_ = true;
     lens_ = lens ? std::optional<CameraModel>(model) : std::nullopt;
-    calibration_ = calibration;
+    if (model == CameraModel::Pinhole && calibration) {
+        dataset_intrinsics_.reset();
+        pinhole_calibration_ = std::get<PinholeIntrinsics>(*calibration);
+        vertical_fov_.reset();
+    }
+    calibration_ = lens ? calibration : std::nullopt;
     centering_ = false;
     center_start_.reset();
     free_camera();
@@ -1116,8 +1127,9 @@ PinholeIntrinsics Viewport::perspective(uint32_t width, uint32_t height) const {
             ? 0.5F * h / std::tan(qDegreesToRadians(*vertical_fov_) * 0.5F)
             : std::min(w, h) * 0.9F;
     PinholeIntrinsics k{width, height, focal, focal, w * 0.5F, h * 0.5F};
-    if (dataset_intrinsics_) {
-        const auto& source = *dataset_intrinsics_;
+    if (pinhole_calibration_ || dataset_intrinsics_) {
+        const auto& source =
+            pinhole_calibration_ ? *pinhole_calibration_ : *dataset_intrinsics_;
         const float sx = w / static_cast<float>(source.width),
                     sy = h / static_cast<float>(source.height);
         k = {width,
@@ -1169,7 +1181,12 @@ void Viewport::draw() {
             requestUpdate();
             return;
         }
-        const auto extent = presenter_->resize(size() * devicePixelRatio());
+        const auto pixels = size() * devicePixelRatio();
+        if (camera_size_ != pixels) {
+            camera_size_ = pixels;
+            if (camera_changed) camera_changed();
+        }
+        const auto extent = presenter_->resize(pixels);
         if (extent.width && extent.height) {
             if (capture_ && !presenter_->can_capture())
                 cancel_capture("The Vulkan surface does not support readback");

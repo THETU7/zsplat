@@ -5,8 +5,10 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
-#include <QFormLayout>
+#include <QGridLayout>
 #include <QJsonArray>
+#include <QSignalBlocker>
+#include <QVBoxLayout>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -92,6 +94,9 @@ std::optional<CameraIntrinsics> lens_calibration(CameraModel model,
         throw std::invalid_argument("Only thin prism fisheye accepts prism");
     const auto w = viewport.width(), h = viewport.height();
     const auto [fx, fy, cx, cy] = lens;
+    if (model == CameraModel::Pinhole && !args.contains("radial") &&
+        !args.contains("tangential"))
+        return PinholeIntrinsics{w, h, fx, fy, cx, cy};
     if (model == CameraModel::OpenCV) {
         if (radial[3] != 0)
             throw std::invalid_argument("OpenCV requires k4 = 0");
@@ -106,57 +111,133 @@ std::optional<CameraIntrinsics> lens_calibration(CameraModel model,
         "Lens parameters do not match the camera model");
 }
 
+namespace {
+// A null entry hides that parameter for the selected model. The references
+// are used only while reading or changing the current calibration.
+std::array<float*, 12> parameters(CameraIntrinsics& intrinsics) {
+    std::array<float*, 12> fields{};
+    std::visit(
+        [&](auto& k) {
+            constexpr auto model = std::decay_t<decltype(k)>::model;
+            if constexpr (model != CameraModel::Orthographic &&
+                          model != CameraModel::Equirectangular) {
+                fields[0] = &k.fx;
+                fields[1] = &k.fy;
+                fields[2] = &k.cx;
+                fields[3] = &k.cy;
+                if constexpr (model != CameraModel::Pinhole) {
+                    for (size_t i = 0; i < k.radial.size(); ++i)
+                        fields[i + 4] = &k.radial[i];
+                    if constexpr (model == CameraModel::OpenCV)
+                        fields[7] = nullptr;
+                    if constexpr (model != CameraModel::Fisheye) {
+                        fields[8] = &k.tangential[0];
+                        fields[9] = &k.tangential[1];
+                    }
+                    if constexpr (model == CameraModel::ThinPrismFisheye) {
+                        fields[10] = &k.prism[0];
+                        fields[11] = &k.prism[1];
+                    }
+                }
+            }
+        },
+        intrinsics);
+    return fields;
+}
+
+// Keep fine coefficients editable without padding every value to nine decimals.
+class LensNumber final : public QDoubleSpinBox {
+public:
+    QString textFromValue(double value) const override {
+        auto text = std::abs(value) >= 1 ? locale().toString(value, 'f', 4)
+                                         : QDoubleSpinBox::textFromValue(value);
+        if (text.contains(locale().decimalPoint())) {
+            while (text.endsWith(locale().zeroDigit())) text.chop(1);
+            if (text.endsWith(locale().decimalPoint())) text.chop(1);
+        }
+        return text;
+    }
+};
+}  // namespace
+
+LensEditor::LensEditor() {
+    auto* grid = new QGridLayout(this);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(6);
+    grid->setVerticalSpacing(5);
+    grid->setColumnStretch(1, 1);
+    grid->setColumnStretch(3, 1);
+    for (const auto* name : {"fx",
+                             "fy",
+                             "cx",
+                             "cy",
+                             "k1",
+                             "k2",
+                             "k3",
+                             "k4",
+                             "p1",
+                             "p2",
+                             "sx1",
+                             "sy1"}) {
+        const auto index = fields_.size();
+        auto* label = new QLabel(name);
+        auto* box = new LensNumber;
+        box->setObjectName(QString("lens_%1").arg(name));
+        box->setDecimals(9);
+        box->setRange(index < 2 ? 1e-9 : -1e12, 1e12);
+        box->setSingleStep(index < 4 ? 1 : 0.001);
+        box->setKeyboardTracking(false);
+        box->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        box->setMinimumWidth(96);
+        label->setBuddy(box);
+        const int row = static_cast<int>(index / 2);
+        const int column = static_cast<int>(index % 2) * 2;
+        grid->addWidget(label, row, column);
+        grid->addWidget(box, row, column + 1);
+        fields_.emplace_back(label, box);
+        connect(box,
+                &QDoubleSpinBox::valueChanged,
+                this,
+                [this, index](double value) {
+                    if (auto* field = parameters(intrinsics_)[index]) {
+                        *field = static_cast<float>(value);
+                        if (changed) changed();
+                    }
+                });
+    }
+}
+
+void LensEditor::set_camera(const Camera& camera) {
+    intrinsics_ = camera.intrinsics();
+    const auto entries = parameters(intrinsics_);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto [label, box] = fields_[i];
+        label->setVisible(entries[i] != nullptr);
+        box->setVisible(entries[i] != nullptr);
+        if (entries[i]) {
+            const QSignalBlocker block(box);
+            box->setValue(*entries[i]);
+        }
+    }
+    setVisible(entries[0] != nullptr);
+}
+
 std::optional<CameraIntrinsics> edit_lens(QWidget* parent,
                                           const Camera& camera) {
     QDialog dialog(parent);
     dialog.setWindowTitle(ui_text("Lens calibration"));
-    QFormLayout form(&dialog);
-    auto result = camera.intrinsics();
-    std::vector<std::pair<float*, QDoubleSpinBox*>> fields;
-    const auto field = [&](QString name, float& value, bool focal = false) {
-        auto* box = new QDoubleSpinBox(&dialog);
-        box->setDecimals(9);
-        box->setRange(focal ? 1e-9 : -1e12, 1e12);
-        box->setValue(value);
-        form.addRow(name, box);
-        fields.emplace_back(&value, box);
-    };
-    std::visit(
-        [&](auto& k) {
-            constexpr auto model = std::decay_t<decltype(k)>::model;
-            if constexpr (model == CameraModel::Fisheye ||
-                          model == CameraModel::OpenCV ||
-                          model == CameraModel::ThinPrismFisheye) {
-                field("fx", k.fx, true);
-                field("fy", k.fy, true);
-                field("cx", k.cx);
-                field("cy", k.cy);
-                field("k1", k.radial[0]);
-                field("k2", k.radial[1]);
-                field("k3", k.radial[2]);
-                if constexpr (model != CameraModel::OpenCV)
-                    field("k4", k.radial[3]);
-                if constexpr (model != CameraModel::Fisheye) {
-                    field("p1", k.tangential[0]);
-                    field("p2", k.tangential[1]);
-                }
-                if constexpr (model == CameraModel::ThinPrismFisheye) {
-                    field("sx1", k.prism[0]);
-                    field("sy1", k.prism[1]);
-                }
-            }
-        },
-        result);
-    if (fields.empty()) return {};
+    QVBoxLayout layout(&dialog);
+    LensEditor editor;
+    layout.addWidget(&editor);
+    editor.set_camera(camera);
     QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    form.addRow(&buttons);
+    layout.addWidget(&buttons);
     QObject::connect(
         &buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(
         &buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     if (dialog.exec() != QDialog::Accepted) return {};
-    for (auto [value, box] : fields) *value = static_cast<float>(box->value());
-    return result;
+    return editor.calibration();
 }
 
 }  // namespace zsplat::viewer

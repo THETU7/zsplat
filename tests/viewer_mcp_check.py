@@ -124,6 +124,13 @@ def check_projection(client):
                     error="invalid_argument")
     start = client.call("viewer.get_state")["camera"]
     assert start["model"] == "pinhole"
+    lens = [420, 445, 310, 218]
+    client.call(command, model="pinhole", lens=lens, radial=[0] * 4, error="invalid_argument")
+    calibrated = client.call(command, model="pinhole", lens=lens)["camera"]
+    k = calibrated["intrinsics"]
+    assert [k[name] for name in ("fx", "fy", "cx", "cy")] == lens
+    assert client.call("camera.set_standard_view", view="front")["camera"]["intrinsics"] == k
+    client.call("camera.frame_model")
     ortho = client.call(command, model="orthographic", vertical_extent=4)["camera"]
     assert ortho["model"] == "orthographic" and ortho["pivot"] == start["pivot"]
     k = ortho["intrinsics"]

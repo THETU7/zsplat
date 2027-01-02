@@ -1,11 +1,13 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <QDockWidget>
 #include <QJsonObject>
 #include <vector>
 
 #include "DisplaySettings.h"
+#include "zsplat/Camera.h"
 
 class QComboBox;
 class QDoubleSpinBox;
@@ -47,6 +49,10 @@ public:
     std::function<void(float)> mip;
     std::function<void()> frame;
     std::function<void(double)> fov;
+    std::function<void(CameraModel,
+                       std::optional<double>,
+                       const std::optional<CameraIntrinsics>&)>
+        projection;
 
 private:
     QWidget* rendering();

@@ -50,21 +50,6 @@
 namespace zsplat::viewer {
 namespace {
 
-struct ProjectionChoice {
-    CameraModel model;
-    const char* id;
-    const char* label;
-};
-constexpr ProjectionChoice projections[] = {
-    {CameraModel::Pinhole, "pinhole", "Perspective"},
-    {CameraModel::Orthographic, "orthographic", "Orthographic"},
-    {CameraModel::Fisheye, "fisheye", "Fisheye"},
-    {CameraModel::Equirectangular, "equirectangular", "360° panorama"},
-    {CameraModel::OpenCV, "opencv", "OpenCV"},
-    {CameraModel::ThinPrismFisheye,
-     "thin_prism_fisheye",
-     "Thin prism fisheye"}};
-
 struct StandardView {
     const char* id;
     const char* label;
@@ -295,6 +280,15 @@ public:
             run([&] { set_mip_variance(value); });
             inspector_->refresh();
         };
+        inspector_->projection =
+            [this](CameraModel model,
+                   std::optional<double> extent,
+                   const std::optional<CameraIntrinsics>& calibration) {
+                run([&] {
+                    viewport_->set_projection(model, extent, calibration);
+                });
+                inspector_->refresh();
+            };
         inspector_->fov = [this](double degrees) {
             run([&] { viewport_->set_fov(degrees); });
             inspector_->refresh();
@@ -340,7 +334,8 @@ public:
             ui_caption(projection->addAction(QString()), "Lens calibration…");
         connect(projection, &QMenu::aboutToShow, this, [this, lens] {
             const auto model = viewport_->current_camera().model();
-            lens->setEnabled(model == CameraModel::Fisheye ||
+            lens->setEnabled(model == CameraModel::Pinhole ||
+                             model == CameraModel::Fisheye ||
                              model == CameraModel::OpenCV ||
                              model == CameraModel::ThinPrismFisheye);
         });
@@ -1232,7 +1227,8 @@ void ViewerWindow::register_tools(McpServer& server) {
           "thin_prism_fisheye"},
          {"lens",
           "array",
-          "Optional [fx, fy, cx, cy] in viewport pixels for fisheye, opencv or "
+          "Optional [fx, fy, cx, cy] in viewport pixels for pinhole, fisheye, "
+          "opencv or "
           "thin_prism_fisheye",
           false,
           0,

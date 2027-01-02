@@ -18,6 +18,7 @@
 #include <QVBoxLayout>
 
 #include "Language.h"
+#include "Lens.h"
 #include "Viewport.h"
 
 namespace zsplat::viewer {
@@ -492,16 +493,64 @@ QWidget* Inspector::rendering() {
         [this] { return viewport_.display().render_scale; },
         [this](double v) { change({{"render_scale", v}}); });
     auto* camera = group("Camera");
-    number(
-        camera,
-        "Vertical FOV",
-        1,
-        179,
-        1,
-        2,
-        [this] { return viewport_.fov(); },
-        [this](double v) { fov(v); })
-        ->setSuffix("°");
+    auto* model = new QComboBox;
+    model->setObjectName("camera_model");
+    for (auto item : projections) ui_item(model, item.label, item.id);
+    camera->addRow(ui_label("Camera model"), model);
+    connect(model, &QComboBox::activated, this, [this](int index) {
+        const auto selected = projections[index].model;
+        if (selected != viewport_.current_camera().model())
+            projection(selected, {}, {});
+    });
+    auto* angle = new QDoubleSpinBox;
+    angle->setKeyboardTracking(false);
+    angle->setSuffix("°");
+    camera->addRow(ui_label("Vertical FOV"), angle);
+    connect(angle, &QDoubleSpinBox::valueChanged, this, [this](double value) {
+        if (!updating_) fov(value);
+    });
+    ui_tip(angle,
+           "Changing the field of view resets the focal lengths and principal "
+           "point.");
+    auto* extent = new QDoubleSpinBox;
+    extent->setObjectName("vertical_extent");
+    extent->setDecimals(7);
+    extent->setRange(1e-7, 1e12);
+    extent->setStepType(QAbstractSpinBox::AdaptiveDecimalStepType);
+    extent->setKeyboardTracking(false);
+    camera->addRow(ui_label("Vertical extent"), extent);
+    connect(extent, &QDoubleSpinBox::valueChanged, this, [this](double value) {
+        if (!updating_) projection(CameraModel::Orthographic, value, {});
+    });
+    auto* editor = new LensEditor;
+    camera->addRow(editor);
+    editor->changed = [this, editor] {
+        const auto calibration = editor->calibration();
+        projection(viewport_.current_camera().model(), {}, calibration);
+    };
+    sync_.push_back([this, camera, model, angle, extent, editor] {
+        const auto view = viewport_.current_camera();
+        for (auto item : projections)
+            if (item.model == view.model())
+                model->setCurrentIndex(model->findData(item.id));
+        const bool pinhole = view.model() == CameraModel::Pinhole;
+        const bool ortho = view.model() == CameraModel::Orthographic;
+        if (pinhole) {
+            const double degrees = viewport_.fov();
+            angle->setDecimals(degrees < 1 || degrees > 179 ? 9 : 2);
+            angle->setRange(std::min(1., degrees), std::max(179., degrees));
+            angle->setValue(degrees);
+        }
+        camera->labelForField(angle)->setVisible(pinhole);
+        angle->setVisible(pinhole);
+        camera->labelForField(extent)->setVisible(ortho);
+        extent->setVisible(ortho);
+        if (ortho)
+            extent->setValue(static_cast<double>(view.height()) /
+                             view.intrinsics_as<OrthographicIntrinsics>().sy);
+        editor->set_camera(view);
+    });
+
     number(
         camera,
         "Near plane",

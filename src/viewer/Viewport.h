@@ -134,6 +134,8 @@ private:
     RenderOptions render_options_{1.0F, {0.06F, 0.07F, 0.08F}};
     std::vector<Camera> cameras_;
     std::optional<PinholeIntrinsics> dataset_intrinsics_;
+    std::optional<PinholeIntrinsics> pinhole_calibration_;
+    QSize camera_size_;
     std::optional<CameraPose> dataset_pose_;
     std::optional<size_t> selected_;
     QQuaternion orientation_;

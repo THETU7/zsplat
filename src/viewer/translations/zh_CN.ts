@@ -1067,5 +1067,17 @@ IGS+ 目标 %1，恢复 %2，边缘回退 %3，均匀回退 %4</translation>
         <source>Lens calibration…</source>
         <translation>镜头标定…</translation>
     </message>
+    <message>
+        <source>Camera model</source>
+        <translation>相机模型</translation>
+    </message>
+    <message>
+        <source>Vertical extent</source>
+        <translation>垂直范围</translation>
+    </message>
+    <message>
+        <source>Changing the field of view resets the focal lengths and principal point.</source>
+        <translation>修改视场角会重置焦距和主点。</translation>
+    </message>
 </context>
 </TS>
