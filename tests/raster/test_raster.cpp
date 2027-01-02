@@ -12,8 +12,8 @@
 
 #include "kernel/Photometric.h"
 #include "raster/RasterInternal.h"
+#include "zsplat/Camera.h"
 #include "zsplat/GaussianCloud.h"
-#include "zsplat/PinholeCamera.h"
 #include "zsplat/Raster.h"
 
 #include <gtest/gtest.h>
@@ -139,14 +139,14 @@ CloudSpec single_gaussian(const std::vector<float>& mean,
 
 // The stage-1 acceptance camera: off-center principal point, R = I,
 // t = (-1, 0, 0).
-zsplat::PinholeCamera acceptance_camera() {
-    return zsplat::PinholeCamera(
+zsplat::Camera acceptance_camera() {
+    return zsplat::Camera(
         zsplat::PinholeIntrinsics{640, 480, 400.0F, 320.0F, 300.0F, 200.0F},
         zsplat::CameraPose{{1.0F, 0.0F, 0.0F, 0.0F}, {-1.0F, 0.0F, 0.0F}});
 }
 
 zsplat::RenderContext run_preprocess(const zsplat::GaussianCloud& cloud,
-                                     const zsplat::PinholeCamera& camera) {
+                                     const zsplat::Camera& camera) {
     zsplat::RenderContext context;
     zsplat::raster_preprocess(cloud, camera, zsplat::RenderOptions{}, context);
     return context;
@@ -155,7 +155,7 @@ zsplat::RenderContext run_preprocess(const zsplat::GaussianCloud& cloud,
 }  // namespace
 
 // This camera projects (2, 1, 4) to (400, 280), agreeing with
-// PinholeCamera::project. Zero SH coefficients yield the 0.5 color offset.
+// Camera::project. Zero SH coefficients yield the 0.5 color offset.
 TEST(RasterPreprocess, ProjectsCenterWithOffCenterPrincipalPoint) {
     const zsplat::GaussianCloud cloud = make_cloud(
         single_gaussian({2.0F, 1.0F, 4.0F},
@@ -186,7 +186,7 @@ TEST(RasterPreprocess, ProjectsCenterWithOffCenterPrincipalPoint) {
 // A rotated anisotropic Gaussian must produce the hand-computed EWA screen
 // covariance, its inverse (conic), the world covariance and the radius.
 TEST(RasterPreprocess, BuildsConicAndRadiusFromRotatedCovariance) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{640, 480, 400.0F, 320.0F, 300.0F, 200.0F},
         zsplat::CameraPose{});
     const double theta = kPi / 4.0;
@@ -248,7 +248,7 @@ TEST(RasterPreprocess, BuildsConicAndRadiusFromRotatedCovariance) {
 // The radius is the ceiling of the 3-sigma extent along the major axis, so
 // the 3-sigma ellipse always fits inside it.
 TEST(RasterPreprocess, RadiusCoversThreeSigmaEllipse) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{640, 480, 400.0F, 320.0F, 300.0F, 200.0F},
         zsplat::CameraPose{});
     const std::vector<float> log_scales{
@@ -297,7 +297,7 @@ TEST(RasterPreprocess, CullsBehindNearPlane) {
 
 // A Gaussian projecting far outside the image covers no tile and is culled.
 TEST(RasterPreprocess, CullsOutsideTileGrid) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{640, 480, 400.0F, 320.0F, 300.0F, 200.0F},
         zsplat::CameraPose{});
     // u = 400 * -100 / 4 + 300 = -9700.
@@ -345,7 +345,7 @@ TEST(RasterPreprocess, ShBasisIsOrthonormal) {
 // Degree-3 colors match the closed-form basis-weighted sum for a generic
 // view direction, including the +0.5 offset.
 TEST(RasterPreprocess, EvaluatesDegreeThreeColorsAgainstClosedForm) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{640, 480, 400.0F, 320.0F, 300.0F, 200.0F},
         zsplat::CameraPose{});
     const int rest = 15;
@@ -391,7 +391,7 @@ TEST(RasterPreprocess, EvaluatesDegreeThreeColorsAgainstClosedForm) {
 // Negative SH colors clamp to zero and set the clamp flag recorded for the
 // backward pass.
 TEST(RasterPreprocess, ClampsNegativeColors) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{640, 480, 400.0F, 320.0F, 300.0F, 200.0F},
         zsplat::CameraPose{});
     const zsplat::GaussianCloud cloud = make_cloud(
@@ -464,12 +464,11 @@ TEST(DensityStats, BlendWeightsAndGradientCancellation) {
         auto cloud = make_cloud(spec, {logit, logit, logit});
         zsplat::RenderContext ctx;
         zt::Tensor image;
-        zsplat::render(
-            cloud,
-            zsplat::PinholeCamera({width, 1, 1, 1, width * .5F, .5F}, {}),
-            {},
-            ctx,
-            image);
+        zsplat::render(cloud,
+                       zsplat::Camera({width, 1, 1, 1, width * .5F, .5F}, {}),
+                       {},
+                       ctx,
+                       image);
         zsplat::RenderGradients plain, stats;
         auto gradient = zt::ones_like(image);
         zsplat::raster_backward(ctx, gradient, plain);
@@ -492,7 +491,7 @@ TEST(DensityStats, BlendWeightsAndGradientCancellation) {
 }  // namespace
 
 TEST(RasterRender, BinsVisibleGaussiansAndSortsByTileThenDepth) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{33, 17, 16.0F, 16.0F, 8.5F, 8.5F},
         zsplat::CameraPose{});
     CloudSpec spec{};
@@ -587,8 +586,7 @@ TEST(RasterRender, TwoStageSortMatchesPackedTileOrder) {
         SCOPED_TRACE(width);
         const int height = width == 2049 ? width : 1;
         const float cx = width == 1 ? 0.5F : static_cast<float>(width) - 28.5F;
-        const zsplat::PinholeCamera camera({width, height, 128, 64, cx, 0.5F},
-                                           {});
+        const zsplat::Camera camera({width, height, 128, 64, cx, 0.5F}, {});
         zsplat::RenderContext packed;
         zsplat::RenderContext two_stage;
         zt::Tensor packed_image;
@@ -646,7 +644,7 @@ TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
     ZT_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     {
         zt::cuda::CUDAStreamGuard guard(stream);
-        const zsplat::PinholeCamera camera({17, 19, 16, 16, 8.5F, 7.5F}, {});
+        const zsplat::Camera camera({17, 19, 16, 16, 8.5F, 7.5F}, {});
         auto spec = single_gaussian({0, 0, 2}, {-2, -2, -2}, {1, 0, 0, 0}, 3);
         spec.sh_rest[6] = 0.25F;
         const auto cloud = make_cloud(spec);
@@ -722,7 +720,7 @@ TEST(RenderOutputs, MatchesTrainingOnNonDefaultStream) {
 }
 
 TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlphaAndDepth) {
-    const zsplat::PinholeCamera camera({17, 5, 16, 16, 0.5F, 0.5F}, {});
+    const zsplat::Camera camera({17, 5, 16, 16, 0.5F, 0.5F}, {});
     zsplat::RenderOptions options;
     options.background = {0.125F, 0.25F, 0.75F};
     zsplat::RenderRequest request;
@@ -752,7 +750,7 @@ TEST(RenderOutputs, EmptyOrCulledCloudHasZeroAlphaAndDepth) {
 TEST(RenderOutputs, TrainingDepthMatchesScalarCompositing) {
     zsplat::CameraPose pose;
     pose.translation[2] = 1;
-    const zsplat::PinholeCamera camera({17, 19, 16, 16, 16.5F, 18.5F}, pose);
+    const zsplat::Camera camera({17, 19, 16, 16, 16.5F, 18.5F}, pose);
     struct Layer {
         float z;
         float logit;
@@ -826,7 +824,7 @@ TEST(RenderOutputs, TrainingDepthMatchesScalarCompositing) {
 TEST(RenderOutputs, ViewerSortsByCameraDistanceAndReportsAxialDepth) {
     zsplat::CameraPose pose;
     pose.translation[0] = 4;
-    const zsplat::PinholeCamera camera({33, 17, 8, 8, 16.5F, 8.5F}, pose);
+    const zsplat::Camera camera({33, 17, 8, 8, 16.5F, 8.5F}, pose);
     // Camera distances 5, 5, 4. The two tied splats retain input order.
     CloudSpec spec;
     append_splat(spec, {-4, 0, 5}, 5, {0, 0, 1});
@@ -876,7 +874,7 @@ TEST(RenderOutputs, ViewerSortsByCameraDistanceAndReportsAxialDepth) {
 }
 
 TEST(RenderOutputs, ViewerIncludesSaturatingTermOnlyInDepthSums) {
-    const zsplat::PinholeCamera camera({1, 1, 8, 8, 0.5F, 0.5F}, {});
+    const zsplat::Camera camera({1, 1, 8, 8, 0.5F, 0.5F}, {});
     CloudSpec spec;
     append_splat(spec, {0, 0, 1}, 1, {1, 0, 0});
     append_splat(spec, {0, 0, 8}, 1, {0, 1, 0});
@@ -901,7 +899,7 @@ TEST(RenderOutputs, ViewerIncludesSaturatingTermOnlyInDepthSums) {
 }
 
 TEST(RenderOutputs, ViewerCapsLargeSplatsAndKeepsFaintTailsAcrossTiles) {
-    const zsplat::PinholeCamera camera({515, 5, 16, 16, 0.5F, 2.5F}, {});
+    const zsplat::Camera camera({515, 5, 16, 16, 0.5F, 2.5F}, {});
     const auto cloud = make_cloud(
         single_gaussian({0, 0, 2}, {30, -2, -2}, {1, 0, 0, 0}, 0), {12});
     zsplat::RenderRequest request;
@@ -930,7 +928,7 @@ TEST(RenderOutputs, ViewerCapsLargeSplatsAndKeepsFaintTailsAcrossTiles) {
 }
 
 TEST(RenderOutputs, ViewerOffsetsJacobianLimitsAndCompensatesMip) {
-    const zsplat::PinholeCamera camera({32, 7, 16, 16, 0.5F, 3.5F}, {});
+    const zsplat::Camera camera({32, 7, 16, 16, 0.5F, 3.5F}, {});
     // Center at x=37.5, within the 20% margin but outside the Jacobian clamp.
     const auto cloud = make_cloud(
         single_gaussian({4.625F, 0, 2},
@@ -958,7 +956,7 @@ TEST(RenderOutputs, ViewerOffsetsJacobianLimitsAndCompensatesMip) {
 }
 
 TEST(RenderOutputs, ViewerClipsAgainstPlanesAndPaddedFrustum) {
-    const zsplat::PinholeCamera camera({20, 5, 8, 8, 10, 2.5F}, {});
+    const zsplat::Camera camera({20, 5, 8, 8, 10, 2.5F}, {});
     zsplat::RenderRequest request;
     request.profile = zsplat::RasterProfile::ViewerGeometry;
     request.expected_depth = true;
@@ -983,7 +981,7 @@ TEST(RenderOutputs, ViewerClipsAgainstPlanesAndPaddedFrustum) {
 }
 
 TEST(RenderOutputs, RejectsInvalidProfileAndClippingPlanes) {
-    const zsplat::PinholeCamera camera({1, 1, 8, 8, 0.5F, 0.5F}, {});
+    const zsplat::Camera camera({1, 1, 8, 8, 0.5F, 0.5F}, {});
     const auto cloud = make_cloud({});
     zsplat::RenderRequest request;
     request.alpha = true;
@@ -1005,7 +1003,7 @@ TEST(RenderOutputs, RejectsInvalidProfileAndClippingPlanes) {
 }
 
 TEST(RenderOutputs, CanRequestEachDepthIndependently) {
-    const zsplat::PinholeCamera camera({1, 1, 16, 16, 0.5F, 0.5F}, {});
+    const zsplat::Camera camera({1, 1, 16, 16, 0.5F, 0.5F}, {});
     CloudSpec spec;
     append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
     append_splat(spec, {0, 0, 5}, 0.125F, {0, 1, 0});
@@ -1030,7 +1028,7 @@ TEST(RenderOutputs, CanRequestEachDepthIndependently) {
 }
 
 TEST(RenderOutputs, NormalsUseExpectedDepthAndHideUnrequestedMaps) {
-    const zsplat::PinholeCamera camera({17, 5, 16, 16, 8.5F, 2.5F}, {});
+    const zsplat::Camera camera({17, 5, 16, 16, 8.5F, 2.5F}, {});
     CloudSpec spec;
     append_splat(spec, {0, 0, 2}, 0.5F, {1, 0, 0});
     // Opacity is below the median threshold throughout the image.
@@ -1066,7 +1064,9 @@ TEST(RenderOutputs, NormalsUseExpectedDepthAndHideUnrequestedMaps) {
                       0);
             if (request.alpha && request.expected_depth) {
                 const auto reconstructed = zsplat::normals_from_depth(
-                    maps.expected_depth, maps.alpha, camera.intrinsics());
+                    maps.expected_depth,
+                    maps.alpha,
+                    camera.intrinsics_as<zsplat::PinholeIntrinsics>());
                 EXPECT_EQ((reconstructed - maps.depth_normal)
                               .abs()
                               .max()
@@ -1234,7 +1234,7 @@ TEST(RasterRender, BlendsInDepthOrderAtPixelCenters) {
     constexpr int64_t height = 19;
     constexpr int64_t plane = width * height;
     constexpr int64_t center = 7 * width + 8;
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{width, height, 16.0F, 16.0F, 8.5F, 7.5F},
         zsplat::CameraPose{});
     zsplat::RenderOptions options;
@@ -1269,7 +1269,7 @@ TEST(RasterRender, BlendsInDepthOrderAtPixelCenters) {
 }
 
 TEST(RasterRender, AppliesAlphaThresholdsAndRecordsLastBlendedPosition) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F},
         zsplat::CameraPose{});
     CloudSpec spec{};
@@ -1296,7 +1296,7 @@ TEST(RasterRender, AppliesAlphaThresholdsAndRecordsLastBlendedPosition) {
 
 TEST(RasterRender, PreservesEqualDepthOrderAcrossSharedMemoryBatches) {
     constexpr int count = 257;
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F},
         zsplat::CameraPose{});
     CloudSpec spec{};
@@ -1329,7 +1329,7 @@ TEST(RasterRender, PreservesEqualDepthOrderAcrossSharedMemoryBatches) {
 }
 
 TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{17, 5, 16.0F, 16.0F, 0.5F, 0.5F},
         zsplat::CameraPose{});
     zsplat::RenderOptions options;
@@ -1362,8 +1362,8 @@ TEST(RasterRender, FillsBackgroundForEmptyAndFullyCulledClouds) {
 void check_tile_gradients(bool balanced) {
     constexpr int width = 141;
     constexpr int height = 119;
-    const zsplat::PinholeCamera camera(
-        {width, height, 105.0F, 95.0F, 70.5F, 57.5F}, {});
+    const zsplat::Camera camera({width, height, 105.0F, 95.0F, 70.5F, 57.5F},
+                                {});
     // Two elongated equal-depth ellipses exercise both scan directions.
     // A third clips the image edge, and the fourth is below the alpha cutoff.
     const CloudSpec spec{
@@ -1443,7 +1443,7 @@ TEST(RasterRender, StopThePopBinningPreservesPixelsAndGradients) {
 
 TEST(RasterRender, StopThePopCullsBetweenPixelCenters) {
     // The horizontal support ends just beyond x=16, before x=16.5.
-    const zsplat::PinholeCamera camera({32, 16, 16, 16, 14.3F, 8.F}, {});
+    const zsplat::Camera camera({32, 16, 16, 16, 14.3F, 8.F}, {});
     const auto cloud =
         make_cloud(single_gaussian({0, 0, 2}, {-8, -8, -8}, {1, 0, 0, 0}, 0));
     zsplat::RenderContext reference, balanced;
@@ -1462,8 +1462,7 @@ TEST(RasterRender, StopThePopCullsBetweenPixelCenters) {
 TEST(RasterRender, StopThePopSharesLargeAndThinFootprintsAcrossPartialWarps) {
     // More than 32 strips for the full ellipses, one long span for the
     // narrow one. The last warp has a single visible equal-depth owner.
-    const zsplat::PinholeCamera camera({1101, 559, 512, 512, 550.5F, 279.5F},
-                                       {});
+    const zsplat::Camera camera({1101, 559, 512, 512, 550.5F, 279.5F}, {});
     CloudSpec spec;
     for (int i = 0; i < 33; ++i) {
         spec.means.insert(spec.means.end(), {0, 0, 2});
@@ -1568,7 +1567,7 @@ void check_backward_replay(zsplat::RenderContext& context) {
 }
 
 void check_training_replay(const zsplat::GaussianCloud& cloud,
-                           const zsplat::PinholeCamera& camera,
+                           const zsplat::Camera& camera,
                            const zsplat::RenderOptions& options,
                            const zsplat::RenderContext& reference,
                            const zt::Tensor& image) {
@@ -1603,7 +1602,7 @@ TEST(RasterRender, TrainingMatchesPackedOrderAcrossSubtileEdges) {
     // The center lies at the first pixel of a tile and an 8x4 replay group.
     // The last tile column is empty and the last row is only five pixels high.
     constexpr int width = 35;
-    const zsplat::PinholeCamera camera({width, 21, 16, 16, 16.5F, 8.5F}, {});
+    const zsplat::Camera camera({width, 21, 16, 16, 16.5F, 8.5F}, {});
     CloudSpec spec{};
     append_splat(spec, {0, 0, 4}, .25F, {1, 0, 1});
     append_splat(spec, {0, 0, 2}, .25F, {0, 0, 1});
@@ -1635,8 +1634,7 @@ TEST(RasterRender, TrainingMatchesPackedOrderAcrossSubtileEdges) {
 TEST(RasterBackward, ReplaysLongListsAtTheEndOfALargeTileGrid) {
     // 33 x 33 tiles, most empty. The longest list is in the partial
     // bottom-right tile, far from its position in the work queue.
-    const zsplat::PinholeCamera camera({519, 517, 256, 256, 259.5F, 258.5F},
-                                       {});
+    const zsplat::Camera camera({519, 517, 256, 256, 259.5F, 258.5F}, {});
     CloudSpec spec{};
     append_splat(spec, {0, 0, 2}, .01F, {1, 0, 0});
     for (int i = 0; i < 39; ++i)
@@ -1656,7 +1654,7 @@ TEST(RasterBackward, MrnfWarpStatisticsMatchFullReplay) {
     // Partial tiles, multiple coverage words, early termination, one
     // below-threshold row and one culled row.
     constexpr int width = 19, height = 13, count = 70;
-    const zsplat::PinholeCamera camera({width, height, 18, 18, 9.5F, 6.5F}, {});
+    const zsplat::Camera camera({width, height, 18, 18, 9.5F, 6.5F}, {});
     CloudSpec spec{};
     std::vector<float> logits(count, -1.F);
     logits[3] = -14.F;
@@ -1719,7 +1717,7 @@ TEST(RasterBackward, MrnfWarpStatisticsMatchFullReplay) {
 TEST(RasterBackward, ReuseSortAndLossStorageForVisibleRows) {
     using Forward = zsplat::RasterForward;
     using Backward = zsplat::RasterBackward;
-    const zsplat::PinholeCamera camera({13, 9, 13, 13, 6.5F, 4.5F}, {});
+    const zsplat::Camera camera({13, 9, 13, 13, 6.5F, 4.5F}, {});
     CloudSpec spec{};
     for (int i = 0; i < 7; ++i)
         append_splat(
@@ -1842,7 +1840,7 @@ TEST(RasterBackward, ReuseSortAndLossStorageForVisibleRows) {
 }
 
 TEST(RasterBackward, MrnfEmptyBinsHaveZeroStatistics) {
-    const zsplat::PinholeCamera camera({1, 1, 1, 1, .5F, .5F}, {});
+    const zsplat::Camera camera({1, 1, 1, 1, .5F, .5F}, {});
     const auto cloud =
         make_cloud(single_gaussian({0, 0, -2}, {-2, -2, -2}, {1, 0, 0, 0}, 0));
     zsplat::RenderContext context;
@@ -1871,8 +1869,7 @@ TEST(RasterBackward, WarpAndSubtileReplayMatchPixelGradients) {
     constexpr int width = 23;
     constexpr int height = 19;
     constexpr int count = 271;
-    const zsplat::PinholeCamera camera({width, height, 30, 27, 11.5F, 9.5F},
-                                       {});
+    const zsplat::Camera camera({width, height, 30, 27, 11.5F, 9.5F}, {});
     CloudSpec spec{};
     spec.sh_degree = 1;
     spec.sh_rest.resize(count * 9, 0.02F);
@@ -1903,7 +1900,7 @@ TEST(RasterBackward, SkipsWholeBatchesAfterRecordedCutoff) {
     // replay leaves two complete 16x16 batches of the depth list unused.
     constexpr int count = 777;
     constexpr int cutoff = 258;
-    const zsplat::PinholeCamera camera({9, 9, 16, 16, 4.5F, 4.5F}, {});
+    const zsplat::Camera camera({9, 9, 16, 16, 4.5F, 4.5F}, {});
     CloudSpec spec{};
     std::vector<float> logits(count, 10.F);
     std::fill_n(logits.begin(), cutoff - 1, -4.4F);
@@ -1933,7 +1930,7 @@ TEST(RasterBackward, SkipsWholeBatchesAfterRecordedCutoff) {
 }
 
 TEST(RasterBackward, ReplaysOcclusionAndBackgroundAcrossSkippedInstances) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
     zsplat::RenderOptions options;
     options.tight_tile_culling = false;
@@ -1966,7 +1963,7 @@ TEST(RasterBackward, ReplaysOcclusionAndBackgroundAcrossSkippedInstances) {
 }
 
 TEST(RasterBackward, UsesRecordedCutoffAndReferenceGradientAtAlphaCap) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
     CloudSpec spec{};
     append_splat(spec, {0, 0, 1}, 0.125F, {1, 0, 0});
@@ -1994,7 +1991,7 @@ TEST(RasterBackward, UsesRecordedCutoffAndReferenceGradientAtAlphaCap) {
 TEST(RasterBackward, ReturnsScreenCenterDerivativeInPixelUnits) {
     constexpr int64_t width = 17;
     constexpr int64_t height = 19;
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{width, height, 16.0F, 16.0F, 7.5F, 7.5F}, {});
     CloudSpec spec{};
     append_splat(spec, {0, 0, 2}, 0.125F, {1, 0, 0});
@@ -2029,8 +2026,8 @@ TEST(RasterRender, MipKeepsThinLinesStableAcrossResolutions) {
     const auto cloud = make_cloud(spec, std::vector<float>(32, std::log(4.F)));
     const auto brightness = [&](int width, float variance) {
         const float focal = static_cast<float>(width) / 16;
-        const zsplat::PinholeCamera camera(
-            {width, 1, focal, focal, 8 * focal, 0.5F}, {});
+        const zsplat::Camera camera({width, 1, focal, focal, 8 * focal, 0.5F},
+                                    {});
         zsplat::RenderOptions options;
         options.mip_variance = variance;
         zsplat::RenderContext context;
@@ -2057,8 +2054,7 @@ TEST(RasterRender, MipCompensatesSubpixelOpacityAcrossZoomLevels) {
     zsplat::RenderContext context;
     zt::Tensor image;
     for (float focal : {10.F, 100.F}) {
-        const zsplat::PinholeCamera camera({1, 1, focal, focal, 0.5F, 0.5F},
-                                           {});
+        const zsplat::Camera camera({1, 1, focal, focal, 0.5F, 0.5F}, {});
         const float sigma = focal * 0.04F / 2;
         zsplat::RenderOptions options;
         for (float variance : {0.F, 0.1F, 0.3F}) {
@@ -2077,7 +2073,7 @@ TEST(RasterRender, MipCompensatesSubpixelOpacityAcrossZoomLevels) {
 void check_parameter_gradients(float variance) {
     constexpr int64_t width = 16;
     constexpr int64_t height = 16;
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{width, height, 11.0F, 12.0F, 7.4F, 8.6F},
         zsplat::CameraPose{{0.99F, 0.06F, -0.09F, 0.03F},
                            {0.13F, -0.17F, 0.22F}});
@@ -2198,7 +2194,7 @@ TEST(RasterBackward, MipMatchesFiniteDifferences) {
 TEST(RasterBackward, DifferentiatesDepthWithClampedEwaCoordinates) {
     // X/Z and Y/Z exceed the covariance FOV limits. The off-center
     // projection still reaches the pixel and keeps its lateral derivatives.
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{1, 1, 2.0F, 3.0F, -0.7F, 2.1F}, {});
     const auto cloud = make_cloud(single_gaussian(
         {1.4F, -1.2F, 2.0F}, {0.0F, -0.4F, 0.3F}, {1, 0.2F, 0.3F, 0}, 0));
@@ -2232,7 +2228,7 @@ TEST(RasterBackward, BorrowedRowsMatchPackedSnapshots) {
             0.001F * static_cast<float>(i - 45);
     }
     // All pixels are in one warp, so no inter-warp atomic reordering.
-    const zsplat::PinholeCamera camera({4, 3, 9, 10, 2, 1.5F}, {});
+    const zsplat::Camera camera({4, 3, 9, 10, 2, 1.5F}, {});
     zsplat::RenderOptions options;
     options.mip_variance = 0.2F;
     const auto upstream = to_cuda(std::vector<float>(36, 0.25F), {3, 3, 4});
@@ -2327,7 +2323,7 @@ TEST(RasterBackward, HoldsForwardParametersAfterCloudIsUpdated) {
         {0.0F, 0.0F, 2.0F}, {-2.1F, -1.7F, -1.9F}, {1, 0, 1, 0}, 1);
     spec.sh_rest[1] = 0.4F;
     const auto cloud = make_cloud(spec);
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{2, 2, 8.0F, 10.0F, 0.8F, 0.9F}, {});
     zsplat::RenderContext context;
     zt::Tensor image;
@@ -2361,7 +2357,7 @@ TEST(RasterBackward, HoldsForwardParametersAfterCloudIsUpdated) {
 }
 
 TEST(RasterBackward, HandlesEmptyAndCulledCloudsAndValidatesUpstream) {
-    const zsplat::PinholeCamera camera(
+    const zsplat::Camera camera(
         zsplat::PinholeIntrinsics{1, 1, 16.0F, 16.0F, 0.5F, 0.5F}, {});
     CloudSpec spec{};
     zsplat::RenderContext context;

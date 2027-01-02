@@ -34,7 +34,7 @@ public:
     float mip_variance() const { return render_options_.mip_variance; }
     void set_mip_variance(float value);
     void set_model(GaussianCloud cloud);
-    void set_cameras(std::vector<PinholeCamera> cameras);
+    void set_cameras(std::vector<Camera> cameras);
     void jump_to(size_t index);
     void frame_model();
     const DisplaySettings& display() const { return display_; }
@@ -72,7 +72,7 @@ public:
         return display_.axes || display_.frustums || display_.grid;
     }
     bool has_model() const;
-    PinholeCamera current_camera() const;
+    Camera current_camera() const;
     uint64_t frame_id() const { return frame_id_; }
     using Capture = std::function<void(QImage, QString)>;
     void capture(Capture reply);
@@ -83,7 +83,7 @@ public:
     ModelExchange& begin_training(int cuda_ordinal);
     void poll_training();
     void set_training_scene(const zt::Tensor& points,
-                            std::vector<PinholeCamera> cameras,
+                            std::vector<Camera> cameras,
                             const RenderOptions& options);
     std::optional<uint64_t> displayed_iteration() const {
         return displayed_iteration_;
@@ -111,7 +111,7 @@ private:
     void update_guides();
     void free_camera();
     void update_centering();
-    PinholeCamera camera(uint32_t width, uint32_t height) const;
+    Camera camera(uint32_t width, uint32_t height) const;
 
     std::unique_ptr<FramePresenter> presenter_;
 #ifdef ZSPLAT_VIEWER_TRAINING
@@ -125,7 +125,7 @@ private:
 #endif
     std::optional<GaussianCloud> model_;
     RenderOptions render_options_{1.0F, {0.06F, 0.07F, 0.08F}};
-    std::vector<PinholeCamera> cameras_;
+    std::vector<Camera> cameras_;
     std::optional<PinholeIntrinsics> dataset_intrinsics_;
     std::optional<CameraPose> dataset_pose_;
     std::optional<size_t> selected_;

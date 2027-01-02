@@ -133,7 +133,7 @@ TEST_F(TrainingTest, IgsRecoveryProtectsOnlyFirstRefineAfterReset) {
 
 TEST_F(TrainingTest, IgsResumesBudgetAndMomentsAcrossResets) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5, .5}, {});
     auto target = zt::full({3, 1, 1}, .7F, zt::TensorOptions().device(cuda));
     auto o = training_preset(Preset::Igs, 1, 30, 9);
     o.densify_from = 2;

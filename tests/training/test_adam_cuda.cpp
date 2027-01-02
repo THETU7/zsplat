@@ -23,7 +23,7 @@ void expect_same(const zt::Tensor& actual, const zt::Tensor& expected) {
 
 TEST_F(TrainingTest, MrnfRecoversOnlyClampedChannelsThatNeedBrightening) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5F, .5F}, {});
     auto target = zt::zeros({3, 1, 1}, zt::TensorOptions().device(cuda));
     target[0].fill_(1.F);
     for (int degree : {0, 3}) {
@@ -168,7 +168,7 @@ void check_adam_views(const std::array<zt::Tensor, 4>& inputs,
 
 TEST_F(TrainingTest, CompactColorReplacesDcClampFlagsAndMatchesImageOnly) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     const auto cloud = test_cloud(cuda, 3);
     // Invert both clamp decisions from the preceding DC-only pass.
     cloud.sh_dc().slice(1, 1, 2).fill_(-4.F);
@@ -374,7 +374,7 @@ TEST_F(TrainingTest, FactoredSHAdamMatchesPublicRasterBackward) {
     for (bool hidden : {false, true}) {
         zsplat::CameraPose pose;
         pose.translation = {.07F, .12F, hidden ? -4.F : 0.F};
-        const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, pose);
+        const zsplat::Camera camera({4, 3, 6, 6, 2, 1.5F}, pose);
         for (int degree : {1, 2, 3}) {
             SCOPED_TRACE(::testing::Message() << hidden << " " << degree);
             const auto active = static_cast<int>(zsplat::sh_rest_count(degree));
@@ -496,7 +496,7 @@ TEST_F(TrainingTest, SHUpdatesMatchDenseBackwardThroughVisibilityChanges) {
         if (step == 4) {
             pose.translation = {.5F, 0.F, -2.25F};
         }
-        const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, pose);
+        const zsplat::Camera camera({4, 3, 6, 6, 2, 1.5F}, pose);
         zsplat::RenderContext context;
         zt::Tensor prediction;
         zt::Tensor image_gradient;
@@ -538,7 +538,7 @@ TEST_F(TrainingTest, SHUpdatesMatchDenseBackwardThroughVisibilityChanges) {
 
 TEST_F(TrainingTest, MaskedAdamPreservesHiddenRowsAndRespectsDCLoss) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, {});
+    const zsplat::Camera camera({4, 3, 6, 6, 2, 1.5F}, {});
     const auto target = zt::zeros({3, 3, 4}, zt::TensorOptions().device(cuda));
     for (float weight : {0.F, .25F}) {
         SCOPED_TRACE(weight);
@@ -581,7 +581,7 @@ TEST_F(TrainingTest, SHRegularizationUsesDenseGradientOnHiddenRows) {
     zsplat::Trainer trainer(initial, options);
     zsplat::CameraPose pose;
     pose.translation[2] = -4.F;
-    const zsplat::PinholeCamera camera({4, 3, 6, 6, 2, 1.5F}, pose);
+    const zsplat::Camera camera({4, 3, 6, 6, 2, 1.5F}, pose);
     const auto target = zt::zeros({3, 3, 4}, zt::TensorOptions().device(cuda));
     const auto held = trainer.cloud();
     const auto step = trainer.step(camera, target);
@@ -599,7 +599,7 @@ TEST_F(TrainingTest, SHRegularizationUsesDenseGradientOnHiddenRows) {
 
 TEST_F(TrainingTest, AdamReusesStorageUntilSnapshotOrTrainerCopy) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     const auto target =
         zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
     zsplat::TrainingOptions options;
@@ -637,11 +637,11 @@ TEST_F(TrainingTest, AdamReusesStorageUntilSnapshotOrTrainerCopy) {
 TEST_F(TrainingTest, FusedGeometryMatchesStagedAdamThroughCulling) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::PinholeIntrinsics intrinsics{1, 1, 2, 2, .5F, .5F};
-    const zsplat::PinholeCamera visible(intrinsics, {});
+    const zsplat::Camera visible(intrinsics, {});
     zsplat::CameraPose shifted;
     shifted.translation[0] = -.5F;
     shifted.translation[2] = -1.8F;
-    const zsplat::PinholeCamera partial(intrinsics, shifted);
+    const zsplat::Camera partial(intrinsics, shifted);
     const auto initial = test_cloud(cuda, 3);
     initial.means()[0].slice(0, 2, 3).fill_(1.7F);
     const auto target = zt::full({3, 1, 1}, .7F, initial.means().options());
@@ -682,7 +682,7 @@ TEST_F(TrainingTest, MrnfInPlaceRefineMatchesDetachedAdamState) {
     // A single pixel makes the gradient reduction deterministic. A held
     // snapshot forces the reference to stage all three Adam outputs.
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5F, .5F}, {});
     const auto target =
         zt::full({3, 1, 1}, .7F, zt::TensorOptions().device(cuda));
     auto checkpoint = [&](const zsplat::Trainer& trainer) {
@@ -736,7 +736,7 @@ TEST_F(TrainingTest, MrnfInPlaceRefineMatchesDetachedAdamState) {
 TEST_F(TrainingTest, AdamSnapshotsAndResumedStateAgreeThroughRefine) {
     const zt::Device cuda(zt::kCUDA);
     // A single pixel avoids any variation in atomic gradient accumulation.
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5F, .5F}, {});
     auto target = zt::full({3, 1, 1}, .4F, zt::TensorOptions().device(cuda));
     zsplat::TrainingOptions options;
     options.sh_interval = 2;

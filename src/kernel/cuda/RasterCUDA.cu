@@ -2012,7 +2012,7 @@ __global__ void sampling_kernel(int64_t count,
 }  // namespace
 
 zt::Tensor smoothing_variance(const zt::Tensor& means,
-                              const std::vector<PinholeCamera>& views) {
+                              const std::vector<Camera>& views) {
     const zt::CUDAScopedDevice guard(means.device());
     ZT_CHECK(means.size(0) <= std::numeric_limits<int>::max(),
              "smoothing cloud too large");
@@ -2021,7 +2021,7 @@ zt::Tensor smoothing_variance(const zt::Tensor& means,
     for (const auto& camera : views) {
         const auto r = pose_rotation_matrix(camera.pose());
         const auto& t = camera.pose().translation;
-        const auto& k = camera.intrinsics();
+        const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
         packed.push_back(
             {{{r[0], r[1], r[2]}, {r[3], r[4], r[5]}, {r[6], r[7], r[8]}},
              {t[0], t[1], t[2]},

@@ -19,7 +19,7 @@ Vulkan。静态浏览使用 Vulkan。实时训练接入还需要 zsplat 的 CUDA
 - Vulkan 计算管线按当前视口相机完成投影、裁剪、分桶、深度排序和透明合成。
   最后的图形阶段呈现高斯结果并绘制坐标轴和相机视锥。
 - 沿用 [GaussianCloud](../include/zsplat/GaussianCloud.h) 的原始参数布局和
-  [PinholeCamera](../include/zsplat/PinholeCamera.h) 的 COLMAP 坐标约定。
+  [Camera](../include/zsplat/Camera.h) 的 COLMAP 坐标约定。
   按有效渲染尺寸缩放数据集相机的 `fx/fy/cx/cy`，保持原始主点。使用同一模型、
   相机和背景与 [CUDA 前向](RASTER.md) 做容差对比，覆盖偏心主点、球谐颜色、
   等深排序和透明合成。

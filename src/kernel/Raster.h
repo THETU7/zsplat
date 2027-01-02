@@ -24,7 +24,7 @@ void launch_preprocess(const zt::Tensor& means,
                        zt::Tensor* optical_z);
 
 zt::Tensor smoothing_variance(const zt::Tensor& means,
-                              const std::vector<PinholeCamera>& views);
+                              const std::vector<Camera>& views);
 
 void flush_sh(CompactSH& compact);
 void compact_color(CompactSH& compact,

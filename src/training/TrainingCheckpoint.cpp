@@ -292,7 +292,7 @@ void Trainer::save_checkpoint(const std::string& path) const {
         write_value(stream,
                     static_cast<uint64_t>(options_.smoothing_views.size()));
         for (const auto& view : options_.smoothing_views) {
-            const auto& k = view.intrinsics();
+            const auto& k = view.intrinsics_as<PinholeIntrinsics>();
             write_value(stream, k.width);
             write_value(stream, k.height);
             write_value(stream, std::array<float, 4>{k.fx, k.fy, k.cx, k.cy});

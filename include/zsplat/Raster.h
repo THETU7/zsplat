@@ -5,8 +5,8 @@
 
 #include "ztensor/zt/Tensor.h"
 
+#include "zsplat/Camera.h"
 #include "zsplat/GaussianCloud.h"
-#include "zsplat/PinholeCamera.h"
 
 namespace zsplat {
 
@@ -68,12 +68,12 @@ struct RenderOutputs {
     zt::Tensor depth_normal;       // [3,H,W] as in normals_from_depth.
 };
 
-// Forward only. Requested maps own fresh contiguous float32 storage on the
-// cloud's CUDA device. Other fields are undefined. Uses the caller's current
-// ztensor stream with the same bin-count synchronization as render(), but
-// retains no inputs or intermediates for backward.
+// Forward only. Requires a pinhole camera. Requested maps own fresh contiguous
+// float32 storage on the cloud's CUDA device. Other fields are undefined. Uses
+// the caller's current ztensor stream with the same bin-count synchronization
+// as render(), but retains no inputs or intermediates for backward.
 RenderOutputs render_outputs(const GaussianCloud& cloud,
-                             const PinholeCamera& camera,
+                             const Camera& camera,
                              const RenderOptions& options,
                              const RenderRequest& request);
 
@@ -158,7 +158,7 @@ struct RenderContext {
     int64_t tile_grid_y = 0;
 
     // [N, 2] projected centers in continuous pixel coordinates (pixel
-    // centers at (i + 0.5, j + 0.5)), matching PinholeCamera::project.
+    // centers at (i + 0.5, j + 0.5)), matching Camera::project.
     zt::Tensor means2D;
     zt::Tensor depths;  // [N] camera-space forward depth of the centers
     zt::Tensor
@@ -202,11 +202,11 @@ private:
 };
 
 // Runs the per-Gaussian preprocessing stage of the rasterizer on the cloud's
-// device: world-to-camera transform with near-plane culling, full-intrinsics
-// projection of the centers, the world covariance built from the raw
-// scale/rotation activations, the EWA screen covariance with the chosen
-// low-pass filter and its inverse (conic), the 3-sigma screen radius with
-// optional tight tile culling, and the spherical-harmonics color for the
+// device using a pinhole camera. World-to-camera transform with near-plane
+// culling, full-intrinsics projection of the centers, the world covariance
+// built from the raw scale/rotation activations, the EWA screen covariance with
+// the chosen low-pass filter and its inverse (conic), the 3-sigma screen radius
+// with optional tight tile culling, and the spherical-harmonics color for the
 // view direction (clamped at 0, with flags recorded for the backward).
 //
 // Inputs stay untouched. SH rows may have gaps between packed coefficients
@@ -215,19 +215,19 @@ private:
 // device. Requires a CUDA device (the first backend); CPU tensors throw.
 // Launches on the caller's current zt CUDA stream.
 void raster_preprocess(const GaussianCloud& cloud,
-                       const PinholeCamera& camera,
+                       const Camera& camera,
                        const RenderOptions& options,
                        RenderContext& context);
 
-// Renders a CUDA cloud to a fresh contiguous float32 RGB image [3, H, W]
-// on the cloud's device and replaces context with the forward intermediates.
-// The context retains independent snapshots for backward even if the caller
-// updates or releases the source cloud after render returns.
-// Equal depths preserve input order. Empty and fully culled clouds produce
-// the background image. Runs on the caller's current zt CUDA stream, with
-// one host synchronization to read the number of tile instances for binning.
+// Renders a CUDA cloud with a pinhole camera to a fresh contiguous float32 RGB
+// image [3, H, W] on the cloud's device and replaces context with the forward
+// intermediates. The context retains independent snapshots for backward even if
+// the caller updates or releases the source cloud after render returns. Equal
+// depths preserve input order. Empty and fully culled clouds produce the
+// background image. Runs on the caller's current zt CUDA stream, with one host
+// synchronization to read the number of tile instances for binning.
 void render(const GaussianCloud& cloud,
-            const PinholeCamera& camera,
+            const Camera& camera,
             const RenderOptions& options,
             RenderContext& context,
             zt::Tensor& out_image);

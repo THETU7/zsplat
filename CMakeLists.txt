@@ -29,7 +29,7 @@ add_library(zsplat
     src/Colmap.cpp
     src/GaussianCloud.cpp
     src/Init.cpp
-    src/PinholeCamera.cpp
+    src/Camera.cpp
     src/Ply.cpp
     src/kernel/Adam.cpp
     src/kernel/Density.cpp
@@ -167,7 +167,7 @@ if(BUILD_TESTING)
         tests/test_gaussian_cloud.cpp
         tests/test_kernel.cpp
         tests/test_init.cpp
-        tests/test_pinhole_camera.cpp
+        tests/test_camera.cpp
         tests/test_ply.cpp
         tests/density/test_density.cpp
         tests/density/test_igs.cpp

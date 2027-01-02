@@ -12,7 +12,7 @@
 namespace {
 
 zt::Tensor render_view(const zsplat::GaussianCloud& cloud,
-                       const zsplat::PinholeCamera& camera,
+                       const zsplat::Camera& camera,
                        const zsplat::RenderOptions& options = {}) {
     zsplat::RenderContext context;
     zt::Tensor image;
@@ -38,7 +38,7 @@ void train_synthetic(uint64_t steps) {
     const auto scales = zt::full({1, 3}, -1.5F, options);
     const auto opacity = zt::full({1, 1}, 1.0F, options);
     const auto empty = zt::empty({1, 0, 3}, options);
-    const zsplat::PinholeCamera camera({24, 20, 22, 22, 12, 10}, {});
+    const zsplat::Camera camera({24, 20, 22, 22, 12, 10}, {});
     const auto target_dc = zt::full({1, 3}, 0.8F, options);
     const auto target = render_view(
         {means, scales, rotations, opacity, target_dc, empty, 0}, camera);

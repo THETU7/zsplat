@@ -132,7 +132,7 @@ TrainingEvaluation TrainingEvaluation::prepare(const Trainer& t) {
             std::move(compact)};
 }
 
-zt::Tensor TrainingEvaluation::render(const PinholeCamera& camera) {
+zt::Tensor TrainingEvaluation::render(const Camera& camera) {
     RenderContext context;
     zt::Tensor image;
     RasterForward::run(cloud,
@@ -205,7 +205,7 @@ float Trainer::exposure_gain(int64_t id) const {
     auto it = exposures_.find(id);
     return it == exposures_.end() ? 1.F : std::exp(it->second.log_gain);
 }
-TrainingStep Trainer::step(const PinholeCamera& camera,
+TrainingStep Trainer::step(const Camera& camera,
                            const zt::Tensor& target,
                            int64_t image_id,
                            int64_t camera_id) {
@@ -213,7 +213,9 @@ TrainingStep Trainer::step(const PinholeCamera& camera,
              "PPISP requires a camera ID");
     ZT_CHECK((!options_.exposure && !options_.uses_isp()) || image_id >= 0,
              "exposure requires a training image ID");
-    const auto& intrinsics = camera.intrinsics();
+    ZT_CHECK(camera.model() == CameraModel::Pinhole,
+             "Training requires a pinhole camera");
+    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
     const auto device = state_.parameters[kMeans].device();
     ZT_CHECK(kernel::supports_raster(device),
              "training requires raster support on {}",

@@ -869,7 +869,7 @@ TEST(TrainingLoss, RawParameterFiniteDifferencesAndVisibility) {
 #ifdef BUILD_CUDA_MODULE
 TEST_F(TrainingTest, LogScaleIncludesCulledRowsAndRespectsFrozenRate) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5F, .5F}, {});
     auto initial = test_cloud(cuda, 3);
     initial.means()[0][2].fill_(-1.F);
     const float cutoff = std::log(1e-5F);
@@ -936,12 +936,12 @@ TEST_F(TrainingTest, LogScaleIncludesCulledRowsAndRespectsFrozenRate) {
 TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
     const zt::Device cuda(zt::kCUDA);
     const zsplat::PinholeIntrinsics intrinsics{20, 16, 21, 20, 10, 8};
-    const zsplat::PinholeCamera visible(intrinsics, {});
+    const zsplat::Camera visible(intrinsics, {});
     zsplat::CameraPose shifted;
     shifted.translation[0] = -2.F;
-    const zsplat::PinholeCamera partial(intrinsics, shifted);
+    const zsplat::Camera partial(intrinsics, shifted);
     shifted.translation[2] = -5.F;
-    const zsplat::PinholeCamera hidden(intrinsics, shifted);
+    const zsplat::Camera hidden(intrinsics, shifted);
     auto target = zt::full({3, 16, 20}, .9F, zt::TensorOptions().device(cuda));
     auto cloud = test_cloud(cuda, 3);
     zsplat::TrainingOptions o;
@@ -1014,7 +1014,7 @@ TEST_F(TrainingTest, CompactSHReplayMatchesDenseAfterCullingAndResume) {
 
 TEST_F(TrainingTest, CompactSHRegularizationAndFrozenRate) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
     auto cloud = test_cloud(cuda, 2);
     auto rest = cloud.sh_rest();
@@ -1034,7 +1034,7 @@ TEST_F(TrainingTest, CompactSHRegularizationAndFrozenRate) {
 
 TEST_F(TrainingTest, CompactSHBandsSnapshotsAndRefine) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     auto target = zt::full({3, 16, 20}, .9F, zt::TensorOptions().device(cuda));
     zsplat::TrainingOptions o;
     o.compact_sh = o.sparse_sh = true;
@@ -1237,7 +1237,7 @@ TEST(Appearance, DenseFrameAdamAndSkippedGridSteps) {
 
 TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
+    const zsplat::Camera camera({3, 3, 2, 2, 1.5, 1.5}, {});
     const auto cloud = test_cloud(cuda, 0);
     for (auto mode :
          {zsplat::ExposureMode::PPISP, zsplat::ExposureMode::Correction}) {
@@ -1315,7 +1315,7 @@ TEST_F(TrainingTest, AppearanceLearnsAndResumesWithCameraAndFrameIds) {
 
 TEST_F(TrainingTest, CorrectionAcceptsStreamingViewsAndRetainsGridClock) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
+    const zsplat::Camera camera({3, 3, 2, 2, 1.5, 1.5}, {});
     zsplat::TrainingOptions options;
     options.exposure_mode = zsplat::ExposureMode::Correction;
     options.grid_start = 1;
@@ -1351,7 +1351,7 @@ TEST_F(TrainingTest, CorrectionGridEvictionMatchesResidentAndResumedState) {
         ~GridSetting() { set(present ? old.c_str() : nullptr); }
     } setting;
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({3, 3, 2, 2, 1.5, 1.5}, {});
+    const zsplat::Camera camera({3, 3, 2, 2, 1.5, 1.5}, {});
     const auto cloud = test_cloud(cuda, 0);
     zsplat::TrainingOptions options;
     options.exposure_mode = zsplat::ExposureMode::Correction;
@@ -1392,7 +1392,7 @@ TEST_F(TrainingTest, CorrectionGridEvictionMatchesResidentAndResumedState) {
 
 TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5, .5}, {});
     auto cloud = test_cloud(cuda, 0);
     zsplat::TrainingOptions o;
     o.dssim_weight = 0;
@@ -1425,7 +1425,7 @@ TEST_F(TrainingTest, ExposureUsesStableIdsAndResumesAdam) {
 
 TEST(TrainingLoss, DepthFiniteDifferencesIncludeBlendAndCenter) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5, .5}, {});
     auto cloud = test_cloud(cuda, 0);
     auto z = cloud.means()[1][2];
     auto logit = cloud.opacity_logits()[0];
@@ -1458,7 +1458,7 @@ TEST(TrainingLoss, DepthFiniteDifferencesIncludeBlendAndCenter) {
 
 TEST_F(TrainingTest, PlannedResumeAcrossRefineAndReset) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
     target.slice(1, 0, 8).fill_(.9F);
     for (auto preset :
@@ -1514,7 +1514,7 @@ TEST_F(TrainingTest, PlannedResumeAcrossRefineAndReset) {
 
 TEST_F(TrainingTest, OptimizesSingleViewAndFreezesZeroRateParameters) {
     const auto initial = test_cloud(zt::Device(zt::kCUDA), 0);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     zsplat::RenderContext context;
     zt::Tensor target;
     auto target_cloud = zsplat::GaussianCloud(initial.means(),
@@ -1550,7 +1550,7 @@ TEST_F(TrainingTest, OptimizesSingleViewAndFreezesZeroRateParameters) {
 TEST_F(TrainingTest, ResumeMatchesContinuousTrainingAfterDensityChanges) {
     const zt::Device cuda(zt::kCUDA);
     const auto initial = test_cloud(cuda, 2);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     const auto target =
         zt::full({3, 16, 20}, 0.4F, zt::TensorOptions().device(cuda));
 

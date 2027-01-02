@@ -252,8 +252,9 @@ struct Benchmark {
             // The renderer owns a fresh image. Reuse it for metrics and
             // export, and decode the target after raster scratch retires.
             auto image = render_at(i);
-            auto target = decoder.load((c.images / v.name).string(),
-                                       v.camera.intrinsics());
+            auto target =
+                decoder.load((c.images / v.name).string(),
+                             v.camera.intrinsics_as<PinholeIntrinsics>());
             Scores camera{};
             auto result =
                 evaluate_view(t,
@@ -352,10 +353,8 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     std::vector<ColmapTrainingView> views;
     views.reserve(scene.images.size());
     for (const auto& image : scene.images)
-        views.push_back({image.id,
-                         image.name,
-                         pinhole_camera_for(scene, image),
-                         image.camera_id});
+        views.push_back(
+            {image.id, image.name, camera_for(scene, image), image.camera_id});
 
     std::optional<Trainer> restored;
     if (!config.checkpoint.empty())
@@ -450,8 +449,9 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         if (stopped()) return {};
         const auto& view =
             views[held + trainer.sample_view(views.size() - held)];
-        auto target = decoder.load((config.images / view.name).string(),
-                                   view.camera.intrinsics());
+        auto target =
+            decoder.load((config.images / view.name).string(),
+                         view.camera.intrinsics_as<PinholeIntrinsics>());
         // Evaluation uses the same decoder for held-out views. Do not
         // leave a speculative training target pending across that boundary.
         const auto step = trainer.iteration() + 1;
@@ -462,8 +462,9 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
         if (decoder.enabled() && !evaluate && i + 1 < config.steps) {
             const auto next = trainer.sample_view(views.size() - held, 1);
             const auto& upcoming = views[held + next];
-            decoder.prefetch((config.images / upcoming.name).string(),
-                             upcoming.camera.intrinsics());
+            decoder.prefetch(
+                (config.images / upcoming.name).string(),
+                upcoming.camera.intrinsics_as<PinholeIntrinsics>());
         }
         const auto result =
             trainer.step(view.camera, target, view.id, view.camera_id);
@@ -518,8 +519,9 @@ ColmapTrainingResult train_colmap(const ColmapTrainingConfig& config,
     std::optional<FrameBlend> blend;
     if (corrected) blend = nearest_frames(trainer, views, held).front();
     auto image = TrainingEvaluation::prepare(trainer).render(holdout.camera);
-    const auto target = decoder.load((config.images / holdout.name).string(),
-                                     holdout.camera.intrinsics());
+    const auto target =
+        decoder.load((config.images / holdout.name).string(),
+                     holdout.camera.intrinsics_as<PinholeIntrinsics>());
     auto result = evaluate_view(trainer, holdout, blend, image, target);
     if (hooks.evaluated) hooks.evaluated(result.scores);
     if (!evaluate_holdout) return {true, {}, rate};

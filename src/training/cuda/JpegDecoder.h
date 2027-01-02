@@ -13,7 +13,7 @@
 #include "ztensor/zt/TensorFactories.h"
 
 #include "training/JpegCache.h"
-#include "zsplat/PinholeCamera.h"
+#include "zsplat/Camera.h"
 
 namespace zsplat::detail {
 

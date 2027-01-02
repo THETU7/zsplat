@@ -7,14 +7,14 @@
 
 #include "ztensor/zt/Tensor.h"
 
-#include "zsplat/PinholeCamera.h"
+#include "zsplat/Camera.h"
 
 namespace zsplat {
 
 // Intrinsics shared by every image referencing the camera id.
-struct Camera {
+struct SceneCamera {
     int64_t id = 0;
-    PinholeIntrinsics intrinsics;
+    CameraIntrinsics intrinsics;
 };
 
 // One registered image: world-to-camera pose plus 2D keypoints and their
@@ -49,13 +49,13 @@ struct SparsePoints {
 // A sparse reconstruction: cameras, posed images and 3D points. The
 // structure is independent of any file format; loaders populate it.
 struct Scene {
-    std::vector<Camera> cameras;
+    std::vector<SceneCamera> cameras;
     std::vector<Image> images;
     SparsePoints points;
 
     // Lookups by id, or nullptr when the id is absent.
-    const Camera* camera(int64_t id) const {
-        for (const Camera& camera : cameras) {
+    const SceneCamera* camera(int64_t id) const {
+        for (const SceneCamera& camera : cameras) {
             if (camera.id == id) return &camera;
         }
         return nullptr;
@@ -70,14 +70,13 @@ struct Scene {
 
 // The image's camera intrinsics combined with the image pose. Throws when
 // the image references an unknown camera.
-inline PinholeCamera pinhole_camera_for(const Scene& scene,
-                                        const Image& image) {
-    const Camera* camera = scene.camera(image.camera_id);
+inline Camera camera_for(const Scene& scene, const Image& image) {
+    const SceneCamera* camera = scene.camera(image.camera_id);
     ZT_CHECK(camera != nullptr,
              "image {} references unknown camera {}",
              image.id,
              image.camera_id);
-    return PinholeCamera(camera->intrinsics, image.pose);
+    return Camera(camera->intrinsics, image.pose);
 }
 
 }  // namespace zsplat

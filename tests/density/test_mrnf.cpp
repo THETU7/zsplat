@@ -63,7 +63,7 @@ TEST_F(TrainingTest, MortonRefinePreservesCheckpointAcrossResume) {
     o.position_noise = false;
     o.opacity_lr = 0;
     o.means_lr = o.means_lr_end = 1e-9F;
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5F, .5F}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5F, .5F}, {});
     const auto target = zt::full({3, 1, 1}, .8F, opt);
     const auto bytes = [&](const auto& trainer) {
         trainer.save_checkpoint(path_.string());
@@ -107,7 +107,7 @@ TEST_F(TrainingTest, StagedSHSurvivesGrowthAndResumesFromActiveRows) {
                                       base.sh_dc().repeat({100, 1}),
                                       base.sh_rest().repeat({100, 1, 1}),
                                       3);
-    const zsplat::PinholeCamera camera({4, 3, 4, 4, 2, 1.5F}, {});
+    const zsplat::Camera camera({4, 3, 4, 4, 2, 1.5F}, {});
     auto target = zt::full({3, 3, 4}, .8F, opacity.options());
     for (bool compressed : {false, true}) {
         auto o = training_preset(Preset::Mrnf, 1, 100, 700);
@@ -222,7 +222,7 @@ TEST_F(TrainingTest, MrnfEntropyUsesFullVisibilityCounts) {
     auto options = training_preset(Preset::Mrnf);
     options.entropy = .5F;
     zsplat::Trainer trainer(cloud, options);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     const auto target = zt::full({3, 16, 20}, .4F, cloud.means().options());
     const auto result = trainer.step(camera, target);
     // Both contributing logits are 1. The third is below the alpha cutoff.
@@ -343,7 +343,7 @@ TEST_F(TrainingTest, MrnfFusedWindowAndNoisePreserveSourceRowKeys) {
 
 TEST_F(TrainingTest, MrnfWindowIsolatedOnCopyFailureAndResume) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5, .5}, {});
     auto cloud = test_cloud(cuda, 3);
     auto logits = cloud.opacity_logits();
     logits.fill_(-4.F);

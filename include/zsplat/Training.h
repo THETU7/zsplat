@@ -136,9 +136,9 @@ struct TrainingOptions : LossWeights {
     float reset_opacity = 0.01F;
     int64_t max_screen_radius = 0;    // zero disables screen-size pruning
     int64_t max_gaussians = 1000000;  // upper bound for growth
-    // Nonempty training views enable 3D smoothing. Each step estimates
+    // Nonempty pinhole training views enable 3D smoothing. Each step estimates
     // sampling distance at the current means and holds it fixed for backward.
-    std::vector<PinholeCamera> smoothing_views{};
+    std::vector<Camera> smoothing_views{};
 };
 
 // Resolve once for a new run. Zero steps/cap choose preset defaults.
@@ -222,12 +222,13 @@ public:
     std::size_t sample_view(std::size_t view_count,
                             uint64_t lookahead = 0) const;
 
-    // Target is float32 RGB [3,H,W] on the cloud's device. Same trainer
-    // operations must be serialized on the caller's current zt CUDA stream.
-    // Exposure requires a stable nonnegative training image ID.
-    // camera_id identifies a shared physical camera for PPISP. Never pass
-    // held-out targets to step. cloud() and active_cloud() are uncorrected.
-    TrainingStep step(const PinholeCamera& camera,
+    // Requires a pinhole camera. Target is float32 RGB [3,H,W] on the cloud's
+    // device. Same trainer operations must be serialized on the caller's
+    // current zt CUDA stream. Exposure requires a stable nonnegative training
+    // image ID. camera_id identifies a shared physical camera for PPISP. Never
+    // pass held-out targets to step. cloud() and active_cloud() are
+    // uncorrected.
+    TrainingStep step(const Camera& camera,
                       const zt::Tensor& target,
                       int64_t image_id = -1,
                       int64_t camera_id = 0);

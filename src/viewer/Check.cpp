@@ -96,7 +96,7 @@ void compare_pixel(const std::vector<float>& rgb,
 }
 
 void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
-    const PinholeCamera camera(kCamera, {});
+    const Camera camera(kCamera, {});
     DisplaySettings display;
     raster.set_cloud(make_cloud(sample_points()));
     auto render_mode = [&] {
@@ -214,7 +214,7 @@ void check_display_modes(GaussianRaster& raster, const RenderOptions& options) {
 }
 
 void check_normals(GaussianRaster& raster, const RenderOptions& options) {
-    const PinholeCamera camera(kCamera, {});
+    const Camera camera(kCamera, {});
     DisplaySettings display;
     display.mode = RenderMode::Normal;
     // Keep support below a pixel to isolate the central-difference stencil.
@@ -266,7 +266,7 @@ void check_normals(GaussianRaster& raster, const RenderOptions& options) {
 void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
     check_normals(raster, options);
     check_display_modes(raster, options);
-    const PinholeCamera camera(kCamera, {});
+    const Camera camera(kCamera, {});
     raster.set_cloud(make_cloud({}));
     raster.prepare(camera, options);
     compare_pixel(raster.read_rgb(), kCamera, 31, 17, options.background);
@@ -298,7 +298,7 @@ void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
 
     const PinholeIntrinsics resized{190, 126, 142, 114, 63, 35};
     raster.set_cloud(make_cloud({}));
-    raster.prepare(PinholeCamera(resized, {}), options);
+    raster.prepare(Camera(resized, {}), options);
     compare_pixel(raster.read_rgb(), resized, 189, 125, options.background);
     std::cout << "Vulkan pixel checks passed\n";
 }
@@ -306,7 +306,7 @@ void check_vulkan(GaussianRaster& raster, const RenderOptions& options) {
 #ifdef ZSPLAT_VIEWER_CHECK_CUDA
 void compare_cuda(GaussianRaster& raster,
                   const GaussianCloud& cpu,
-                  const PinholeCamera& camera,
+                  const Camera& camera,
                   const RenderOptions& options) {
     const zt::Device device(zt::kCUDA);
     const GaussianCloud cuda(cpu.means().to(device),
@@ -350,15 +350,15 @@ void check_cuda(GaussianRaster& raster,
                 int argc) {
     if (argc == 2) {
         const auto cloud = make_cloud(sample_points());
-        compare_cuda(raster, cloud, PinholeCamera(kCamera, {}), options);
+        compare_cuda(raster, cloud, Camera(kCamera, {}), options);
         auto mip = options;
         mip.mip_variance = 0.1F;
-        compare_cuda(raster, cloud, PinholeCamera(kCamera, {}), mip);
+        compare_cuda(raster, cloud, Camera(kCamera, {}), mip);
         const PinholeIntrinsics resized{
             119, 79, 88.94F, 71.48F, 39.46F, 21.94F};
         const CameraPose pose{{0.99F, 0.07F, 0.02F, 0.06F},
                               {0.1F, -0.1F, 0.2F}};
-        compare_cuda(raster, cloud, PinholeCamera(resized, pose), options);
+        compare_cuda(raster, cloud, Camera(resized, pose), options);
         return;
     }
 
@@ -370,27 +370,18 @@ void check_cuda(GaussianRaster& raster,
     const auto* image = scene.image(id);
     if (parsed != id_text.size() || !image)
         throw std::runtime_error("Unknown COLMAP image ID");
-    const auto camera = pinhole_camera_for(scene, *image);
-    auto k = camera.intrinsics();
+    const auto camera = camera_for(scene, *image);
     constexpr int64_t max_extent = 1024;
-    const int64_t largest = std::max(k.width, k.height);
+    const int64_t largest = std::max(camera.width(), camera.height());
     const int64_t width =
         largest <= max_extent
-            ? k.width
-            : std::max<int64_t>(1, k.width * max_extent / largest);
+            ? camera.width()
+            : std::max<int64_t>(1, camera.width() * max_extent / largest);
     const int64_t height =
         largest <= max_extent
-            ? k.height
-            : std::max<int64_t>(1, k.height * max_extent / largest);
-    const float sx = static_cast<float>(width) / static_cast<float>(k.width);
-    const float sy = static_cast<float>(height) / static_cast<float>(k.height);
-    compare_cuda(
-        raster,
-        cloud,
-        PinholeCamera(
-            {width, height, k.fx * sx, k.fy * sy, k.cx * sx, k.cy * sy},
-            camera.pose()),
-        options);
+            ? camera.height()
+            : std::max<int64_t>(1, camera.height() * max_extent / largest);
+    compare_cuda(raster, cloud, camera.resized(width, height), options);
 }
 #endif
 

@@ -346,7 +346,7 @@ public:
             open_cameras->setEnabled(!busy);
         };
         training_->scene_ready = [this](TrainingScene scene) {
-            std::vector<PinholeCamera> views;
+            std::vector<Camera> views;
             std::vector<CameraEntry> entries;
             views.reserve(scene.views.size());
             for (const auto& view : scene.views) {
@@ -539,11 +539,11 @@ public:
         std::sort(scene.images.begin(),
                   scene.images.end(),
                   [](const Image& a, const Image& b) { return a.id < b.id; });
-        std::vector<PinholeCamera> views;
+        std::vector<Camera> views;
         std::vector<CameraEntry> entries;
         views.reserve(scene.images.size());
         for (const auto& image : scene.images) {
-            views.push_back(pinhole_camera_for(scene, image));
+            views.push_back(camera_for(scene, image));
             entries.push_back({image.id, QString::fromStdString(image.name)});
         }
         viewport_->set_cameras(std::move(views));
@@ -915,7 +915,7 @@ private:
 
 QJsonObject ViewerWindow::state() const {
     const auto camera = viewport_->current_camera();
-    const auto& intrinsics = camera.intrinsics();
+    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
     const auto& pose = camera.pose();
     const QJsonObject camera_state{
         {"camera_id", selected_camera_id()},

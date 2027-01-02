@@ -195,7 +195,7 @@ inline TrainingOptions resolve_training(const ColmapTrainingConfig& c,
 struct ColmapTrainingView {
     int64_t id;
     std::string name;
-    PinholeCamera camera;
+    Camera camera;
     int64_t camera_id = 0;
 };
 

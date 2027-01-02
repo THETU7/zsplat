@@ -157,7 +157,7 @@ TEST_F(TrainingTest, FullExchangesReuseStorageAndPreserveSnapshots) {
     o.dssim_weight = 0;
     o.rotations_lr = 0;
     zsplat::Trainer trainer(cloud, o);
-    const zsplat::PinholeCamera camera({8, 8, 8, 8, 4, 4}, {});
+    const zsplat::Camera camera({8, 8, 8, 8, 4, 4}, {});
     auto target = zt::ones({3, 8, 8}, logits.options());
     auto address = trainer.cloud().means().data_ptr();
     auto sh = trainer.cloud().sh_rest().data_ptr();
@@ -180,7 +180,7 @@ TEST_F(TrainingTest, FullExchangesReuseStorageAndPreserveSnapshots) {
 
 TEST_F(TrainingTest, BudgetAllowsPartialGrowthAndKeepsMcmcRelocation) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({8, 8, 8, 8, 4, 4}, {});
+    const zsplat::Camera camera({8, 8, 8, 8, 4, 4}, {});
     auto target = zt::ones({3, 8, 8}, zt::TensorOptions().device(cuda));
     auto cloud = test_cloud(cuda, 0);
     auto mcmc = training_preset(Preset::Mcmc, 1, 30, 12);
@@ -214,7 +214,7 @@ TEST_F(TrainingTest, BudgetAllowsPartialGrowthAndKeepsMcmcRelocation) {
 
 TEST_F(TrainingTest, LowBudgetRefillsThenResumesWithOnlyActiveRows) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5, .5}, {});
     auto target = zt::full({3, 1, 1}, .7F, zt::TensorOptions().device(cuda));
     auto o = training_preset(Preset::Igs, 1, 30, 12);
     o.densify_from = o.densify_interval = 1;

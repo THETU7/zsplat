@@ -413,7 +413,7 @@ public:
 
     std::optional<Viewport::Pick> pick(QPointF normalized) {
         if (!presented_) return std::nullopt;
-        const auto& k = presented_->intrinsics();
+        const auto& k = presented_->intrinsics_as<PinholeIntrinsics>();
         const auto x = static_cast<uint32_t>(normalized.x() * k.width);
         const auto y = static_cast<uint32_t>(normalized.y() * k.height);
         const float z = raster_.read_depth(x, y);
@@ -426,26 +426,17 @@ public:
             camera_center(pose, rotation) + rotation.rotatedVector(point), z};
     }
 
-    bool draw(const PinholeCamera& camera,
+    bool draw(const Camera& camera,
               const RenderOptions& options,
               const DisplaySettings& display,
               QImage* capture) {
-        auto k = camera.intrinsics();
         const auto width =
-            std::max(1LL, std::llround(k.width * display.render_scale));
+            std::max(1LL, std::llround(camera.width() * display.render_scale));
         const auto height =
-            std::max(1LL, std::llround(k.height * display.render_scale));
-        const float sx = static_cast<float>(width) / k.width;
-        const float sy = static_cast<float>(height) / k.height;
-        k.width = width;
-        k.height = height;
-        k.fx *= sx;
-        k.fy *= sy;
-        k.cx *= sx;
-        k.cy *= sy;
+            std::max(1LL, std::llround(camera.height() * display.render_scale));
         // Preparation can replace the pixel buffer even on failed acquire.
         invalidate_pick();
-        const PinholeCamera render_camera(k, camera.pose());
+        const auto render_camera = camera.resized(width, height);
         raster_.prepare(render_camera, options, display);
         Buffer readback;
         if (capture) {
@@ -535,7 +526,7 @@ private:
     DeviceObject<VkRenderPass, vkDestroyRenderPass> pass_;
     std::vector<SwapImage> images_;
     GaussianRaster raster_;
-    std::optional<PinholeCamera> presented_;
+    std::optional<Camera> presented_;
     Semaphore acquired_;
     QSize size_;
     VkExtent2D extent_{};
@@ -705,7 +696,7 @@ PreviewTiming Viewport::preview_timing() const {
 }
 
 void Viewport::set_training_scene(const zt::Tensor& points,
-                                  std::vector<PinholeCamera> cameras,
+                                  std::vector<Camera> cameras,
                                   const RenderOptions& options) {
     update_bounds(points);
     render_options_ = options;
@@ -713,7 +704,7 @@ void Viewport::set_training_scene(const zt::Tensor& points,
 }
 #endif
 
-void Viewport::set_cameras(std::vector<PinholeCamera> cameras) {
+void Viewport::set_cameras(std::vector<Camera> cameras) {
     cameras_ = std::move(cameras);
     frame_model();
 }
@@ -721,7 +712,7 @@ void Viewport::set_cameras(std::vector<PinholeCamera> cameras) {
 void Viewport::jump_to(size_t index) {
     const auto& target = cameras_.at(index);
     vertical_fov_.reset();
-    dataset_intrinsics_ = target.intrinsics();
+    dataset_intrinsics_ = target.intrinsics_as<PinholeIntrinsics>();
     dataset_pose_ = target.pose();
     selected_ = index;
     orientation_ = camera_orientation(target.pose());
@@ -756,7 +747,7 @@ void Viewport::frame_model() {
 }
 
 double Viewport::fov() const {
-    const auto k = current_camera().intrinsics();
+    const auto k = current_camera().intrinsics_as<PinholeIntrinsics>();
     return 2 * qRadiansToDegrees(std::atan(0.5 * k.height / k.fy));
 }
 
@@ -802,7 +793,7 @@ bool Viewport::has_model() const {
     return model_.has_value();
 }
 
-PinholeCamera Viewport::current_camera() const {
+Camera Viewport::current_camera() const {
     const auto size_px = size() * devicePixelRatio();
     return camera(static_cast<uint32_t>(std::max(1, size_px.width())),
                   static_cast<uint32_t>(std::max(1, size_px.height())));
@@ -849,7 +840,7 @@ void Viewport::update_guides() {
             const auto& view = cameras_[i];
             const auto orientation = camera_orientation(view.pose());
             const auto eye = camera_center(view.pose(), orientation);
-            const auto& k = view.intrinsics();
+            const auto& k = view.intrinsics_as<PinholeIntrinsics>();
             const float left = -k.cx / k.fx,
                         right = (static_cast<float>(k.width) - k.cx) / k.fx;
             const float top = -k.cy / k.fy,
@@ -881,7 +872,7 @@ void Viewport::update_guides() {
     presenter_->raster().set_guides(vertices);
 }
 
-PinholeCamera Viewport::camera(uint32_t width, uint32_t height) const {
+Camera Viewport::camera(uint32_t width, uint32_t height) const {
     const float w = static_cast<float>(width), h = static_cast<float>(height);
     const float focal =
         vertical_fov_
@@ -899,15 +890,15 @@ PinholeCamera Viewport::camera(uint32_t width, uint32_t height) const {
              source.cx * sx,
              source.cy * sy};
     }
-    if (dataset_pose_) return PinholeCamera(k, *dataset_pose_);
+    if (dataset_pose_) return Camera(k, *dataset_pose_);
     const auto world_to_view = orientation_.conjugated();
     const auto translation = world_to_view.rotatedVector(-pivot_) + offset_;
-    return PinholeCamera(k,
-                         {{world_to_view.scalar(),
-                           world_to_view.x(),
-                           world_to_view.y(),
-                           world_to_view.z()},
-                          {translation.x(), translation.y(), translation.z()}});
+    return Camera(k,
+                  {{world_to_view.scalar(),
+                    world_to_view.x(),
+                    world_to_view.y(),
+                    world_to_view.z()},
+                   {translation.x(), translation.y(), translation.z()}});
 }
 
 void Viewport::draw() {
@@ -1129,7 +1120,7 @@ void Viewport::set_pivot(QVector3D position, bool animate) {
     if (!std::isfinite(position.lengthSquared()))
         throw std::invalid_argument("Invalid pivot position");
     const auto view = current_camera();
-    const auto& k = view.intrinsics();
+    const auto& k = view.intrinsics_as<PinholeIntrinsics>();
     const auto start = orientation_.conjugated().rotatedVector(
         position - camera_center(view.pose(), orientation_));
     const QVector3D ray(
@@ -1163,7 +1154,8 @@ void Viewport::update_centering() {
         if (seconds >= 1)
             center_start_.reset();
         else {
-            const auto k = camera(width(), height()).intrinsics();
+            const auto k =
+                camera(width(), height()).intrinsics_as<PinholeIntrinsics>();
             point = {k.cx + k.fx * offset_.x() / offset_.z(),
                      k.cy + k.fy * offset_.y() / offset_.z()};
             opacity = std::min(1.F, (1 - seconds) * 4);
@@ -1192,7 +1184,7 @@ void Viewport::pan(double dx_pixels, double dy_pixels) {
     if (!dx_pixels && !dy_pixels) return;
     const auto k = camera(static_cast<uint32_t>(std::max(1, width())),
                           static_cast<uint32_t>(std::max(1, height())))
-                       .intrinsics();
+                       .intrinsics_as<PinholeIntrinsics>();
     const auto dx = -dx_pixels * offset_.z() / k.fx;
     const auto dy = -dy_pixels * offset_.z() / k.fy;
     if (std::hypot(dx, dy) > std::numeric_limits<float>::max() / 4.0)

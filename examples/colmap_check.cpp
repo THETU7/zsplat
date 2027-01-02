@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "ztensor/zt/TensorFactories.h"
@@ -78,8 +79,7 @@ Reprojection reproject_median(const zsplat::Scene& scene,
                               const zsplat::Image& image,
                               float u_scale,
                               float v_scale) {
-    const zsplat::PinholeCamera camera =
-        zsplat::pinhole_camera_for(scene, image);
+    const zsplat::Camera camera = zsplat::camera_for(scene, image);
     std::unordered_set<int64_t> seen;
     std::vector<int64_t> rows;
     std::vector<float> expected;
@@ -126,12 +126,9 @@ Reprojection reproject_median(const zsplat::Scene& scene,
     return {static_cast<int64_t>(rows.size()), median};
 }
 
-void print_intrinsics(const char* label, const zsplat::Camera& camera) {
-    std::cout << label << camera.intrinsics.width << "x"
-              << camera.intrinsics.height << " fx=" << camera.intrinsics.fx
-              << " fy=" << camera.intrinsics.fy
-              << " cx=" << camera.intrinsics.cx
-              << " cy=" << camera.intrinsics.cy << '\n';
+void print_intrinsics(const char* label, const zsplat::PinholeIntrinsics& k) {
+    std::cout << label << k.width << "x" << k.height << " fx=" << k.fx
+              << " fy=" << k.fy << " cx=" << k.cx << " cy=" << k.cy << '\n';
 }
 
 }  // namespace
@@ -170,42 +167,36 @@ int main(int argc, char** argv) {
 
         const zsplat::Scene scaled = zsplat::load_colmap_sparse(
             {scene_dir + "/sparse/0", scene_dir + "/images_4"});
-        const zsplat::Camera* full_camera = scene.camera(image->camera_id);
-        const zsplat::Camera* scaled_camera = scaled.camera(image->camera_id);
+        const zsplat::SceneCamera* full_camera = scene.camera(image->camera_id);
+        const zsplat::SceneCamera* scaled_camera =
+            scaled.camera(image->camera_id);
         check(full_camera != nullptr && scaled_camera != nullptr,
               "shared camera resolves in both loads");
         if (full_camera == nullptr || scaled_camera == nullptr) {
             return 1;
         }
-        print_intrinsics("original intrinsics: ", *full_camera);
-        print_intrinsics("images_4 intrinsics: ", *scaled_camera);
+        const auto& original_k =
+            std::get<zsplat::PinholeIntrinsics>(full_camera->intrinsics);
+        const auto& scaled_k =
+            std::get<zsplat::PinholeIntrinsics>(scaled_camera->intrinsics);
+        print_intrinsics("original intrinsics: ", original_k);
+        print_intrinsics("images_4 intrinsics: ", scaled_k);
 
-        const float width_ratio =
-            static_cast<float>(scaled_camera->intrinsics.width) /
-            static_cast<float>(full_camera->intrinsics.width);
-        const float height_ratio =
-            static_cast<float>(scaled_camera->intrinsics.height) /
-            static_cast<float>(full_camera->intrinsics.height);
+        const float width_ratio = static_cast<float>(scaled_k.width) /
+                                  static_cast<float>(original_k.width);
+        const float height_ratio = static_cast<float>(scaled_k.height) /
+                                   static_cast<float>(original_k.height);
         const auto close = [](float scaled, float original, float ratio) {
             return std::abs(scaled - original * ratio) <=
                    1e-3F * std::abs(original * ratio);
         };
-        check(close(scaled_camera->intrinsics.fx,
-                    full_camera->intrinsics.fx,
-                    width_ratio) &&
-                  close(scaled_camera->intrinsics.fy,
-                        full_camera->intrinsics.fy,
-                        height_ratio) &&
-                  close(scaled_camera->intrinsics.cx,
-                        full_camera->intrinsics.cx,
-                        width_ratio) &&
-                  close(scaled_camera->intrinsics.cy,
-                        full_camera->intrinsics.cy,
-                        height_ratio),
+        check(close(scaled_k.fx, original_k.fx, width_ratio) &&
+                  close(scaled_k.fy, original_k.fy, height_ratio) &&
+                  close(scaled_k.cx, original_k.cx, width_ratio) &&
+                  close(scaled_k.cy, original_k.cy, height_ratio),
               "intrinsics scale by the actual size ratio");
         if (scene_name == "bicycle") {
-            check(scaled_camera->intrinsics.width == 1237 &&
-                      scaled_camera->intrinsics.height == 822,
+            check(scaled_k.width == 1237 && scaled_k.height == 822,
                   "images_4/_DSC8679.JPG is actually 1237x822");
         }
 

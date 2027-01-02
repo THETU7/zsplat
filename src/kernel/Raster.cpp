@@ -42,7 +42,7 @@ void launch_preprocess(const zt::Tensor& means,
 // Compute the smallest world-space pixel size across training views.
 // The view selection and sampling scale are detached from the loss.
 zt::Tensor smoothing_variance(const zt::Tensor& means,
-                              const std::vector<PinholeCamera>& views) {
+                              const std::vector<Camera>& views) {
 #ifdef BUILD_CUDA_MODULE
     if (means.device().is_cuda()) {
         return cuda::smoothing_variance(means, views);
@@ -52,7 +52,7 @@ zt::Tensor smoothing_variance(const zt::Tensor& means,
                          std::numeric_limits<float>::infinity(),
                          means.options());
     for (const auto& camera : views) {
-        const auto& k = camera.intrinsics();
+        const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
         const auto xyz = camera.world_to_camera(means);
         const auto z = xyz.narrow(1, 2, 1);
         const auto u = xyz.narrow(1, 0, 1) * k.fx + z * k.cx;

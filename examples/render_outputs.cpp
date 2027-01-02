@@ -17,7 +17,7 @@ int main() {
                                 zt::zeros({1, 3}, options),
                                 zt::zeros({1, 0, 3}, options),
                                 0);
-    const zsplat::PinholeCamera camera({65, 49, 50, 50, 32.5F, 24.5F}, {});
+    const zsplat::Camera camera({65, 49, 50, 50, 32.5F, 24.5F}, {});
     zsplat::RenderRequest request;
     request.profile = zsplat::RasterProfile::ViewerGeometry;
     request.near_plane = 0.1F;

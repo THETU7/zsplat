@@ -23,8 +23,10 @@ zt::Tensor sh_rows(const zt::Tensor& rest) {
     return rest.contiguous();
 }
 
-RenderCamera make_render_camera(const PinholeCamera& camera) {
-    const PinholeIntrinsics& intrinsics = camera.intrinsics();
+RenderCamera make_render_camera(const Camera& camera) {
+    ZT_CHECK(camera.model() == CameraModel::Pinhole,
+             "CUDA rasterization requires a pinhole camera");
+    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
     ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0,
              "camera image extent must be positive, got {}x{}",
              intrinsics.width,
@@ -62,7 +64,7 @@ RenderCamera make_render_camera(const PinholeCamera& camera) {
 }  // namespace
 
 static void preprocess(const GaussianCloud& cloud,
-                       const PinholeCamera& camera,
+                       const Camera& camera,
                        const RenderOptions& options,
                        RenderContext& context,
                        bool image_only,
@@ -129,14 +131,14 @@ static void preprocess(const GaussianCloud& cloud,
 }
 
 void raster_preprocess(const GaussianCloud& cloud,
-                       const PinholeCamera& camera,
+                       const Camera& camera,
                        const RenderOptions& options,
                        RenderContext& context) {
     preprocess(cloud, camera, options, context, false);
 }
 
 void render(const GaussianCloud& cloud,
-            const PinholeCamera& camera,
+            const Camera& camera,
             const RenderOptions& options,
             RenderContext& context,
             zt::Tensor& out_image) {
@@ -149,7 +151,7 @@ void render(const GaussianCloud& cloud,
 }
 
 RenderOutputs render_outputs(const GaussianCloud& cloud,
-                             const PinholeCamera& camera,
+                             const Camera& camera,
                              const RenderOptions& options,
                              const RenderRequest& request) {
     const bool depth = request.accumulated_depth || request.expected_depth ||
@@ -212,8 +214,10 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
     }
     kernel::launch_outputs(context, outputs, request.profile);
     if (request.depth_normal) {
-        outputs.depth_normal = normals_from_depth(
-            outputs.expected_depth, outputs.alpha, camera.intrinsics());
+        outputs.depth_normal =
+            normals_from_depth(outputs.expected_depth,
+                               outputs.alpha,
+                               camera.intrinsics_as<PinholeIntrinsics>());
         if (!request.expected_depth) outputs.expected_depth = {};
         if (!request.alpha) outputs.alpha = {};
     }
@@ -221,7 +225,7 @@ RenderOutputs render_outputs(const GaussianCloud& cloud,
 }
 
 void RasterForward::run(const GaussianCloud& cloud,
-                        const PinholeCamera& camera,
+                        const Camera& camera,
                         const RenderOptions& options,
                         RenderContext& context,
                         zt::Tensor& out_image,

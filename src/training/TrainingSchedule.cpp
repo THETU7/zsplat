@@ -59,7 +59,7 @@ void detail::validate_options(const TrainingOptions& options) {
                  options.render.mip_variance >= 0,
              "invalid Mip variance");
     for (const auto& camera : options.smoothing_views) {
-        const auto& k = camera.intrinsics();
+        const auto& k = camera.intrinsics_as<PinholeIntrinsics>();
         ZT_CHECK(k.width > 0 && k.height > 0 && k.fx > 0 && k.fy > 0 &&
                      std::isfinite(k.fx) && std::isfinite(k.fy) &&
                      std::isfinite(k.cx) && std::isfinite(k.cy),

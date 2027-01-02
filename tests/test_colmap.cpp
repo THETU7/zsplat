@@ -198,13 +198,17 @@ TEST_F(ColmapTest, LoadsCamerasImagesAndPoints) {
 
     ASSERT_EQ(scene.cameras.size(), 2);
     EXPECT_EQ(scene.cameras[0].id, 1);
-    EXPECT_EQ(scene.cameras[0].intrinsics.width, 200);
-    EXPECT_EQ(scene.cameras[0].intrinsics.height, 100);
-    EXPECT_FLOAT_EQ(scene.cameras[0].intrinsics.fx, 100.0F);
-    EXPECT_FLOAT_EQ(scene.cameras[0].intrinsics.fy, 90.0F);
-    EXPECT_FLOAT_EQ(scene.cameras[0].intrinsics.cx, 60.0F);
-    EXPECT_FLOAT_EQ(scene.cameras[0].intrinsics.cy, 40.0F);
-    EXPECT_FLOAT_EQ(scene.cameras[1].intrinsics.fx, 50.0F);
+    const auto& first_k =
+        std::get<zsplat::PinholeIntrinsics>(scene.cameras[0].intrinsics);
+    EXPECT_EQ(first_k.width, 200);
+    EXPECT_EQ(first_k.height, 100);
+    EXPECT_FLOAT_EQ(first_k.fx, 100.0F);
+    EXPECT_FLOAT_EQ(first_k.fy, 90.0F);
+    EXPECT_FLOAT_EQ(first_k.cx, 60.0F);
+    EXPECT_FLOAT_EQ(first_k.cy, 40.0F);
+    const auto& second_k =
+        std::get<zsplat::PinholeIntrinsics>(scene.cameras[1].intrinsics);
+    EXPECT_FLOAT_EQ(second_k.fx, 50.0F);
 
     ASSERT_EQ(scene.images.size(), 3);
     const zsplat::Image& first = scene.images[0];
@@ -265,8 +269,7 @@ TEST_F(ColmapTest, ReprojectsSyntheticObservations) {
     const zsplat::Scene scene = zsplat::load_colmap_sparse(options());
     const zsplat::Image* image = scene.image(1);
     ASSERT_NE(image, nullptr);
-    const zsplat::PinholeCamera camera =
-        zsplat::pinhole_camera_for(scene, *image);
+    const zsplat::Camera camera = zsplat::camera_for(scene, *image);
 
     // Gather the world rows and expected pixels of the unique associations.
     std::unordered_set<int64_t> seen;
@@ -307,16 +310,20 @@ TEST_F(ColmapTest, ScalesIntrinsicsToActualImageSize) {
 
     const zsplat::Scene scene =
         zsplat::load_colmap_sparse(options_with_images());
-    const zsplat::Camera* camera = scene.camera(1);
+    const zsplat::SceneCamera* camera = scene.camera(1);
     ASSERT_NE(camera, nullptr);
-    EXPECT_EQ(camera->intrinsics.width, 100);
-    EXPECT_EQ(camera->intrinsics.height, 50);
-    EXPECT_FLOAT_EQ(camera->intrinsics.fx, 50.0F);
-    EXPECT_FLOAT_EQ(camera->intrinsics.fy, 45.0F);
-    EXPECT_FLOAT_EQ(camera->intrinsics.cx, 30.0F);
-    EXPECT_FLOAT_EQ(camera->intrinsics.cy, 20.0F);
-    EXPECT_FLOAT_EQ(scene.camera(2)->intrinsics.fx, 50.0F);
-    EXPECT_EQ(scene.camera(2)->intrinsics.width, 200);
+    const auto& rescaled =
+        std::get<zsplat::PinholeIntrinsics>(camera->intrinsics);
+    EXPECT_EQ(rescaled.width, 100);
+    EXPECT_EQ(rescaled.height, 50);
+    EXPECT_FLOAT_EQ(rescaled.fx, 50.0F);
+    EXPECT_FLOAT_EQ(rescaled.fy, 45.0F);
+    EXPECT_FLOAT_EQ(rescaled.cx, 30.0F);
+    EXPECT_FLOAT_EQ(rescaled.cy, 20.0F);
+    const auto& kept =
+        std::get<zsplat::PinholeIntrinsics>(scene.camera(2)->intrinsics);
+    EXPECT_FLOAT_EQ(kept.fx, 50.0F);
+    EXPECT_EQ(kept.width, 200);
 }
 
 TEST_F(ColmapTest, RejectsInconsistentSizesForSharedCamera) {

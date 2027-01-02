@@ -116,7 +116,7 @@ void structure_loss(const zt::Tensor& residual,
 }
 
 void depth_loss(const GaussianCloud& cloud,
-                const PinholeCamera& camera,
+                const Camera& camera,
                 const RenderContext& ctx,
                 float extent,
                 float weight,

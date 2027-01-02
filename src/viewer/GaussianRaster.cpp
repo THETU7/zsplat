@@ -43,7 +43,7 @@ struct CameraData {
 };
 static_assert(sizeof(CameraData) == 144);
 
-CameraData camera_data(const PinholeCamera& camera,
+CameraData camera_data(const Camera& camera,
                        const RenderOptions& options,
                        VkExtent2D extent,
                        VkExtent2D grid) {
@@ -56,7 +56,7 @@ CameraData camera_data(const PinholeCamera& camera,
         for (size_t axis = 0; axis < 3; ++axis)
             data.eye[axis] -= rotation[3 * row + axis] * t;
     }
-    const auto& intrinsics = camera.intrinsics();
+    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
     data.intrinsics = {
         intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy};
     data.dimensions = {extent.width, extent.height, grid.width, grid.height};
@@ -466,10 +466,10 @@ void GaussianRaster::dispatch_linear(VkCommandBuffer cmd,
     vkCmdDispatch(cmd, x, y, 1);
 }
 
-void GaussianRaster::prepare(const PinholeCamera& camera,
+void GaussianRaster::prepare(const Camera& camera,
                              const RenderOptions& options,
                              const DisplaySettings& display) {
-    const auto& intrinsics = camera.intrinsics();
+    const auto& intrinsics = camera.intrinsics_as<PinholeIntrinsics>();
     ZT_CHECK(intrinsics.width > 0 && intrinsics.height > 0 &&
                  intrinsics.width <= std::numeric_limits<int32_t>::max() &&
                  intrinsics.height <= std::numeric_limits<int32_t>::max() &&

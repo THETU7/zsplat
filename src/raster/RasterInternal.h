@@ -60,7 +60,7 @@ struct RasterForward {
     enum class Storage { Snapshot, Borrow, ImageOnly };
 
     static void run(const GaussianCloud& cloud,
-                    const PinholeCamera& camera,
+                    const Camera& camera,
                     const RenderOptions& options,
                     RenderContext& context,
                     zt::Tensor& image,

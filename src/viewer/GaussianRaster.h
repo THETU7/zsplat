@@ -24,7 +24,7 @@ public:
     // Copies raw CPU tensors into viewer-owned device memory.
     void set_cloud(const GaussianCloud& cloud);
     void set_guides(const std::vector<GuideVertex>& vertices);
-    void prepare(const PinholeCamera& camera,
+    void prepare(const Camera& camera,
                  const RenderOptions& options,
                  const DisplaySettings& display = {});
     void record_composite(VkCommandBuffer cmd) const;

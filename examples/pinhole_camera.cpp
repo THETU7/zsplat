@@ -3,7 +3,7 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
-#include "zsplat/PinholeCamera.h"
+#include "zsplat/Camera.h"
 
 int main() {
     zsplat::PinholeIntrinsics intrinsics;
@@ -15,7 +15,7 @@ int main() {
     intrinsics.cy = 200.0F;
     zsplat::CameraPose pose;  // Identity rotation, t = (-1, 0, 0).
     pose.translation = {-1.0F, 0.0F, 0.0F};
-    const zsplat::PinholeCamera camera(intrinsics, pose);
+    const zsplat::Camera camera(intrinsics, pose);
 
     std::vector<float> world_values = {2.0F, 1.0F, 4.0F};
     const zt::Tensor world = zt::from_blob(world_values.data(), {1, 3}).clone();

@@ -12,7 +12,7 @@
 namespace zsplat::viewer {
 namespace {
 
-PinholeCamera read_camera(const char* path) {
+Camera read_camera(const char* path) {
     std::ifstream input(path);
     PinholeIntrinsics k;
     CameraPose pose;
@@ -22,7 +22,7 @@ PinholeCamera read_camera(const char* path) {
     ZT_CHECK(input && (input >> std::ws).eof(),
              "Expected width height fx fy cx cy qw qx qy qz tx ty tz in {}",
              path);
-    return PinholeCamera(k, pose);
+    return Camera(k, pose);
 }
 
 GaussianCloud to_cuda(const GaussianCloud& cpu) {

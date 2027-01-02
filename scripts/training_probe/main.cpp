@@ -40,7 +40,7 @@ Views load(const fs::path& root, int scale, const TrainingOptions& options) {
         const auto& im = scene.images[i];
         ZT_CHECK(options.benchmark_ids[i] == im.id, "checkpoint split changed");
         (i % 8 ? views.train : views.held)
-            .push_back({im.id, im.name, pinhole_camera_for(scene, im)});
+            .push_back({im.id, im.name, camera_for(scene, im)});
     }
     return views;
 }
@@ -94,7 +94,7 @@ void run(const fs::path& scene,
             eval ? views.held.at(sample % views.held.size())
                  : views.train.at(detail::sample_view(
                        options.seed, initial + sample, views.train.size()));
-        const auto& k = v.camera.intrinsics();
+        const auto& k = v.camera.intrinsics_as<zsplat::PinholeIntrinsics>();
         auto decode = [&] {
             return decoder.load((views.images / v.name).string(), k);
         };

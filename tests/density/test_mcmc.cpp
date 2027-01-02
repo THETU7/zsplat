@@ -11,7 +11,7 @@ namespace zsplat_test {
 #ifdef BUILD_CUDA_MODULE
 TEST_F(TrainingTest, McmcReplaysEntireStateAcrossWindows) {
     const zt::Device cuda(zt::kCUDA);
-    const zsplat::PinholeCamera camera({1, 1, 2, 2, .5, .5}, {});
+    const zsplat::Camera camera({1, 1, 2, 2, .5, .5}, {});
     auto target = zt::full({3, 1, 1}, .7F, zt::TensorOptions().device(cuda));
     auto o = training_preset(Preset::Mcmc, 1, 30, 10);
     o.densify_from = 3;

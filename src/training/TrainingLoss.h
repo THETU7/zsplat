@@ -14,7 +14,7 @@ void structure_loss(const zt::Tensor& residual,
                     zt::Tensor& gradient,
                     TrainingStep&);
 void depth_loss(const GaussianCloud&,
-                const PinholeCamera&,
+                const Camera&,
                 const RenderContext&,
                 float extent,
                 float weight,

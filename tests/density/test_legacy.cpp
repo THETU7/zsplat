@@ -119,7 +119,7 @@ TEST_F(TrainingTest, MapScoresAndExchangeProtectNewAndCoveredRows) {
 TEST_F(TrainingTest, PersistentResidualSelectsOnlyItsOwnSide) {
     const zt::Device cuda(zt::kCUDA);
     auto cloud = test_cloud(cuda, 0);
-    const zsplat::PinholeCamera camera({80, 32, 80, 80, 40, 16}, {});
+    const zsplat::Camera camera({80, 32, 80, 80, 40, 16}, {});
     zsplat::RenderContext ctx;
     zt::Tensor image;
     zsplat::render(cloud, camera, {}, ctx, image);
@@ -164,7 +164,7 @@ TEST_F(TrainingTest, MapWindowCheckpointAndStop) {
     options.dssim_weight = 0;
     options.clone_scale_fraction = 1;
     zsplat::Trainer trainer(test_cloud(cuda, 0), options);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
     // Break vertical symmetry so near-zero signed gradients do not
     // dominate Adam's first update through roundoff in atomic reductions.

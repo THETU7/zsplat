@@ -273,15 +273,14 @@ Scene load_colmap_sparse(const ColmapSparseOptions& options) {
 
     scene.cameras.reserve(raw_cameras.size());
     for (const RawCamera& raw : raw_cameras) {
-        Camera camera;
-        camera.id = raw.id;
-        camera.intrinsics.width = static_cast<int64_t>(raw.width);
-        camera.intrinsics.height = static_cast<int64_t>(raw.height);
-        camera.intrinsics.fx = static_cast<float>(raw.fx);
-        camera.intrinsics.fy = static_cast<float>(raw.fy);
-        camera.intrinsics.cx = static_cast<float>(raw.cx);
-        camera.intrinsics.cy = static_cast<float>(raw.cy);
-        scene.cameras.push_back(camera);
+        PinholeIntrinsics k;
+        k.width = static_cast<int64_t>(raw.width);
+        k.height = static_cast<int64_t>(raw.height);
+        k.fx = static_cast<float>(raw.fx);
+        k.fy = static_cast<float>(raw.fy);
+        k.cx = static_cast<float>(raw.cx);
+        k.cy = static_cast<float>(raw.cy);
+        scene.cameras.push_back({raw.id, k});
     }
 
     scene.images.reserve(raw_images.size());
@@ -301,7 +300,7 @@ Scene load_colmap_sparse(const ColmapSparseOptions& options) {
     // ambiguous, shared intrinsics must exist, and observed points must
     // resolve.
     std::unordered_set<int64_t> camera_ids;
-    for (const Camera& camera : scene.cameras) {
+    for (const SceneCamera& camera : scene.cameras) {
         ZT_CHECK(camera_ids.insert(camera.id).second,
                  "duplicate camera id {}",
                  camera.id);
@@ -342,27 +341,22 @@ Scene load_colmap_sparse(const ColmapSparseOptions& options) {
                      image.id,
                      image.camera_id);
         }
-        for (Camera& camera : scene.cameras) {
+        for (SceneCamera& camera : scene.cameras) {
             const auto it = actual_size.find(camera.id);
             if (it == actual_size.end()) {
                 continue;  // Camera without images keeps cameras.bin values.
             }
-            const double width_ratio =
-                static_cast<double>(it->second.first) /
-                static_cast<double>(camera.intrinsics.width);
-            const double height_ratio =
-                static_cast<double>(it->second.second) /
-                static_cast<double>(camera.intrinsics.height);
-            camera.intrinsics.fx =
-                static_cast<float>(camera.intrinsics.fx * width_ratio);
-            camera.intrinsics.cx =
-                static_cast<float>(camera.intrinsics.cx * width_ratio);
-            camera.intrinsics.fy =
-                static_cast<float>(camera.intrinsics.fy * height_ratio);
-            camera.intrinsics.cy =
-                static_cast<float>(camera.intrinsics.cy * height_ratio);
-            camera.intrinsics.width = it->second.first;
-            camera.intrinsics.height = it->second.second;
+            auto& k = std::get<PinholeIntrinsics>(camera.intrinsics);
+            const double width_ratio = static_cast<double>(it->second.first) /
+                                       static_cast<double>(k.width);
+            const double height_ratio = static_cast<double>(it->second.second) /
+                                        static_cast<double>(k.height);
+            k.fx = static_cast<float>(k.fx * width_ratio);
+            k.cx = static_cast<float>(k.cx * width_ratio);
+            k.fy = static_cast<float>(k.fy * height_ratio);
+            k.cy = static_cast<float>(k.cy * height_ratio);
+            k.width = it->second.first;
+            k.height = it->second.second;
         }
     }
 

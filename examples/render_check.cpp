@@ -88,7 +88,7 @@ void report_gradient_errors(const zsplat::RenderGradients& reference,
 }
 
 void compare_backward(const zsplat::GaussianCloud& cloud,
-                      const zsplat::PinholeCamera& camera) {
+                      const zsplat::Camera& camera) {
     zsplat::RenderContext context;
     zt::Tensor image;
     zsplat::render(cloud, camera, {}, context, image);
@@ -129,7 +129,7 @@ void compare_backward(const zsplat::GaussianCloud& cloud,
 }
 
 void compare_tiles(const zsplat::GaussianCloud& cloud,
-                   const zsplat::PinholeCamera& camera,
+                   const zsplat::Camera& camera,
                    Comparison comparison) {
     constexpr int warmups = 3;
     constexpr int trials = 11;
@@ -192,12 +192,11 @@ void compare_tiles(const zsplat::GaussianCloud& cloud,
         }
         max_error = std::max(max_error, error);
     }
-    const auto& intrinsics = camera.intrinsics();
     const auto reference_tiles = contexts[0].point_list.numel();
     const auto tight_tiles = contexts[1].point_list.numel();
     const auto reference_ms = timings[0][trials / 2];
     const auto tight_ms = timings[1][trials / 2];
-    std::cout << intrinsics.width << 'x' << intrinsics.height << ", "
+    std::cout << camera.width() << 'x' << camera.height() << ", "
               << cloud.size() << " Gaussians, median of " << trials
               << " synchronized forward passes per mode (no RGB readback)\n"
               << std::fixed << std::setprecision(3)
@@ -245,8 +244,7 @@ void render_scene(const std::string& scene_dir,
             throw std::runtime_error("unknown image ID " + arg);
         }
     }
-    const zsplat::PinholeCamera camera =
-        zsplat::pinhole_camera_for(scene, *view);
+    const zsplat::Camera camera = zsplat::camera_for(scene, *view);
     const auto host = ply_path == nullptr
                           ? zsplat::init_from_points(scene.points)
                           : zsplat::load_gaussian_ply(ply_path);

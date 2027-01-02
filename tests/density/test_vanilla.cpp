@@ -114,7 +114,7 @@ TEST_F(TrainingTest, WeightedAbsResumesInsideWindow) {
     options.densify_grad_threshold = 0;
     options.dssim_weight = 0;
     zsplat::Trainer trainer(test_cloud(cuda, 0), options);
-    const zsplat::PinholeCamera camera({20, 16, 21, 20, 10, 8}, {});
+    const zsplat::Camera camera({20, 16, 21, 20, 10, 8}, {});
     auto target = zt::full({3, 16, 20}, .4F, zt::TensorOptions().device(cuda));
     // Avoid a cancelling vertical gradient amplified by Adam near zero.
     target.slice(1, 0, 8).fill_(.9F);

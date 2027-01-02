@@ -91,7 +91,7 @@ void check_exchange(int ordinal) {
     GaussianRaster viewport(context);
     ProducerStream producer;
     const zt::Device cuda(zt::kCUDA, ordinal);
-    const PinholeCamera camera({89, 55, 70, 63, 32.5F, 16.5F}, {});
+    const Camera camera(PinholeIntrinsics{89, 55, 70, 63, 32.5F, 16.5F}, {});
     RenderOptions options;
     options.background = {0.1F, 0.2F, 0.3F};
     const auto a = scene(2, 0, 0.4F);

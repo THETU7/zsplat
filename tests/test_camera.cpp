@@ -5,7 +5,7 @@
 
 #include "ztensor/zt/TensorFactories.h"
 
-#include "zsplat/PinholeCamera.h"
+#include "zsplat/Camera.h"
 
 #include <gtest/gtest.h>
 
@@ -20,7 +20,7 @@ zt::Tensor from_values(std::vector<float> values, std::vector<int64_t> shape) {
 
 // A 640x480 camera with independent focal lengths
 // and an off-center principal point, identity rotation, t = (-1, 0, 0).
-zsplat::PinholeCamera test_camera() {
+zsplat::Camera test_camera() {
     zsplat::PinholeIntrinsics intrinsics;
     intrinsics.width = 640;
     intrinsics.height = 480;
@@ -33,8 +33,8 @@ zsplat::PinholeCamera test_camera() {
     return {intrinsics, pose};
 }
 
-TEST(PinholeCameraTest, ProjectsWithOffCenterPrincipalPoint) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, ProjectsWithOffCenterPrincipalPoint) {
+    const zsplat::Camera camera = test_camera();
     const zt::Tensor pixels =
         camera.project(from_values({2.0F, 1.0F, 4.0F}, {1, 3}));
     ASSERT_EQ(pixels.dim(), 2);
@@ -45,8 +45,8 @@ TEST(PinholeCameraTest, ProjectsWithOffCenterPrincipalPoint) {
     EXPECT_NEAR(uv[1], 280.0F, 1e-4F);
 }
 
-TEST(PinholeCameraTest, WorldToCameraAppliesPose) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, WorldToCameraAppliesPose) {
+    const zsplat::Camera camera = test_camera();
     const zt::Tensor camera_points =
         camera.world_to_camera(from_values({2.0F, 1.0F, 4.0F}, {1, 3}));
     const float* xyz = camera_points.data_ptr<float>();
@@ -55,8 +55,8 @@ TEST(PinholeCameraTest, WorldToCameraAppliesPose) {
     EXPECT_NEAR(xyz[2], 4.0F, 1e-6F);
 }
 
-TEST(PinholeCameraTest, ProjectsBatchOfPoints) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, ProjectsBatchOfPoints) {
+    const zsplat::Camera camera = test_camera();
     const zt::Tensor pixels = camera.project(
         from_values({2.0F, 1.0F, 4.0F, 4.0F, 8.0F, 8.0F}, {2, 3}));
     ASSERT_EQ(pixels.size(0), 2);
@@ -68,7 +68,17 @@ TEST(PinholeCameraTest, ProjectsBatchOfPoints) {
     EXPECT_NEAR(uv[3], 520.0F, 1e-4F);
 }
 
-TEST(PinholeCameraTest, RotatesWithWxyzQuaternion) {
+TEST(CameraTest, QuaternionMagnitudeDoesNotAffectRotation) {
+    zsplat::CameraPose pose;
+    pose.rotation_wxyz = {1, 0, 1, 0};
+    const auto expected = zsplat::pose_rotation_matrix(pose);
+    for (float scale : {1e-30F, 1e30F}) {
+        pose.rotation_wxyz = {scale, 0, scale, 0};
+        EXPECT_EQ(zsplat::pose_rotation_matrix(pose), expected);
+    }
+}
+
+TEST(CameraTest, RotatesWithWxyzQuaternion) {
     // 90 degrees about y: world -x becomes camera +z, so the point lands on
     // the principal point. The quaternion is left unnormalized on purpose.
     zsplat::PinholeIntrinsics intrinsics;
@@ -82,7 +92,7 @@ TEST(PinholeCameraTest, RotatesWithWxyzQuaternion) {
     const float half_root_two = std::sqrt(0.5F);
     pose.rotation_wxyz = {
         2.0F * half_root_two, 0.0F, 2.0F * half_root_two, 0.0F};
-    const zsplat::PinholeCamera camera(intrinsics, pose);
+    const zsplat::Camera camera(intrinsics, pose);
     const zt::Tensor pixels =
         camera.project(from_values({-1.0F, 0.0F, 0.0F}, {1, 3}));
     const float* uv = pixels.data_ptr<float>();
@@ -90,10 +100,10 @@ TEST(PinholeCameraTest, RotatesWithWxyzQuaternion) {
     EXPECT_NEAR(uv[1], 200.0F, 1e-4F);
 }
 
-TEST(PinholeCameraTest, PixelCoordinatesAreContinuous) {
+TEST(CameraTest, PixelCoordinatesAreContinuous) {
     // The world point chosen so its projection is the top-left pixel center
     // (0.5, 0.5), pinning the continuous-coordinate convention.
-    const zsplat::PinholeCamera camera = test_camera();
+    const zsplat::Camera camera = test_camera();
     const float x = 4.0F * (0.5F - 300.0F) / 400.0F;
     const float y = 4.0F * (0.5F - 200.0F) / 320.0F;
     const zt::Tensor pixels =
@@ -103,8 +113,8 @@ TEST(PinholeCameraTest, PixelCoordinatesAreContinuous) {
     EXPECT_NEAR(uv[1], 0.5F, 1e-4F);
 }
 
-TEST(PinholeCameraTest, ProjectAllocatesNewTensor) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, ProjectAllocatesNewTensor) {
+    const zsplat::Camera camera = test_camera();
     const zt::Tensor world = from_values({2.0F, 1.0F, 4.0F}, {1, 3});
     const zt::Tensor pixels = camera.project(world);
     EXPECT_NE(pixels.GetBlob(), world.GetBlob());
@@ -112,32 +122,78 @@ TEST(PinholeCameraTest, ProjectAllocatesNewTensor) {
     EXPECT_EQ(world.data_ptr<float>()[0], 2.0F);
 }
 
-TEST(PinholeCameraTest, ProjectsEmptyPointSet) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, ProjectsEmptyPointSet) {
+    const zsplat::Camera camera = test_camera();
     const zt::Tensor pixels = camera.project(zt::empty({0, 3}));
     EXPECT_EQ(pixels.size(0), 0);
     EXPECT_EQ(pixels.size(1), 2);
 }
 
-TEST(PinholeCameraTest, RejectsUndefinedPoints) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, RejectsUndefinedPoints) {
+    const zsplat::Camera camera = test_camera();
     EXPECT_THROW(camera.project(zt::Tensor{}), std::runtime_error);
 }
 
-TEST(PinholeCameraTest, RejectsWrongWidth) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, RejectsWrongWidth) {
+    const zsplat::Camera camera = test_camera();
     EXPECT_THROW(camera.project(zt::zeros({1, 2})), std::runtime_error);
 }
 
-TEST(PinholeCameraTest, RejectsWrongRank) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, RejectsWrongRank) {
+    const zsplat::Camera camera = test_camera();
     EXPECT_THROW(camera.project(zt::zeros({3})), std::runtime_error);
 }
 
-TEST(PinholeCameraTest, RejectsWrongDtype) {
-    const zsplat::PinholeCamera camera = test_camera();
+TEST(CameraTest, RejectsWrongDtype) {
+    const zsplat::Camera camera = test_camera();
     EXPECT_THROW(camera.project(zt::zeros({1, 3}, zt::dtype(zt::kInt))),
                  std::runtime_error);
+}
+
+TEST(CameraTest, ResizePreservesPoseAndScalesOffCenterIntrinsics) {
+    const auto camera = test_camera();
+    const auto resized = camera.resized(320, 960);
+    EXPECT_EQ(resized.model(), zsplat::CameraModel::Pinhole);
+    EXPECT_EQ(resized.width(), 320);
+    EXPECT_EQ(resized.height(), 960);
+    EXPECT_EQ(resized.pose().translation, camera.pose().translation);
+    const auto& k = resized.intrinsics_as<zsplat::PinholeIntrinsics>();
+    EXPECT_FLOAT_EQ(k.fx, 200);
+    EXPECT_FLOAT_EQ(k.fy, 640);
+    EXPECT_FLOAT_EQ(k.cx, 150);
+    EXPECT_FLOAT_EQ(k.cy, 400);
+    EXPECT_EQ(camera.width(), 640);
+    EXPECT_THROW(camera.resized(0, 1), std::runtime_error);
+}
+
+TEST(CameraTest, UnprojectsRotatedAndTranslatedCamera) {
+    zsplat::CameraPose pose;
+    pose.rotation_wxyz = {1, 0, 1, 0};
+    pose.translation = {1, -2, 3};
+    const zsplat::Camera camera({640, 480, 400, 320, 300, 200}, pose);
+    const auto world = from_values({-1, 2, 3, -5, 1, 4}, {2, 3});
+    const auto pixels = camera.project(world);
+    const auto result = camera.unproject(pixels, from_values({4, 8}, {2}));
+    ASSERT_EQ(result.size(0), 2);
+    ASSERT_EQ(result.size(1), 3);
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_NEAR(
+            result.data_ptr<float>()[i], world.data_ptr<float>()[i], 1e-5F);
+    }
+}
+
+TEST(CameraTest, UnprojectChecksInputContract) {
+    const auto camera = test_camera();
+    const auto uv = zt::zeros({2, 2});
+    EXPECT_THROW(camera.unproject(uv, zt::zeros({1})), std::runtime_error);
+    EXPECT_THROW(camera.unproject(uv, zt::zeros({2, 1})), std::runtime_error);
+    EXPECT_THROW(camera.unproject(uv, zt::zeros({2}, zt::dtype(zt::kInt))),
+                 std::runtime_error);
+    EXPECT_THROW(camera.unproject(zt::empty({2, 3}), zt::zeros({2})),
+                 std::runtime_error);
+    const auto world = camera.unproject(zt::empty({0, 2}), zt::empty({0}));
+    EXPECT_EQ(world.size(0), 0);
+    EXPECT_EQ(world.size(1), 3);
 }
 
 }  // namespace
