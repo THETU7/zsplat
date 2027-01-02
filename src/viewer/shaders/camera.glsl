@@ -43,23 +43,43 @@ vec2 project_point(vec3 p) {
     return camera.intrinsics.xy * p.xy / p.z + camera.intrinsics.zw;
 }
 
+// The clamped pixel may have no inverse, even when the original center
+// is valid. In that case only, search along the original ray in the lens
+// plane. Keep a regular sample inside the guard instead of using the
+// unbounded center or inventing an inverse for picking and normals.
+vec2 opencv_covariance_ray(vec2 q, vec2 center) {
+    vec2 size = vec2(camera.dimensions.xy);
+    vec2 principal = camera.intrinsics.zw;
+    vec2 origin = surface_view() ? 0.5 * size : principal;
+    vec2 margin = 0.65 * size;
+    vec2 edge = clamp(center, origin - margin, origin + margin);
+    if (all(equal(edge, center))) return q;
+
+    vec2 ray = inverse_distortion((edge - principal) / camera.intrinsics.xy);
+    if (!any(isnan(ray)) && !any(isinf(ray))) return ray;
+
+    // For an off-image principal point the whole segment can miss the
+    // surface guard. In that case keep the finite optical-axis derivative.
+    vec2 low = vec2(0), high = q;
+    for (int i = 0; i < 16; ++i) {
+        vec2 mid = 0.5 * (low + high);
+        mat2 j;
+        vec2 pixel = principal + camera.intrinsics.xy * distort(mid, j);
+        if (regular_lens(j) && all(lessThanEqual(abs(pixel - origin), margin)))
+            low = mid;
+        else
+            high = mid;
+    }
+    return low;
+}
+
 // Rows of the screen-space Jacobian. Only the covariance uses the
 // frustum-clamped slopes, never the center.
 void projection_jacobian(vec3 p, vec2 center, out vec3 dx, out vec3 dy) {
     vec2 focal = camera.intrinsics.xy;
     if (lens()) {
         vec2 q = lens_plane(p);
-        if (!fisheye()) {
-            // A near, off-screen center can have arbitrarily large x/z
-            // and distortion derivatives. Evaluate both parts of the
-            // Jacobian on the ray at the padded image boundary instead.
-            vec2 size = vec2(camera.dimensions.xy);
-            // Match pinhole's off-axis convention as distortion tends to zero.
-            vec2 origin = surface_view() ? 0.5 * size : camera.intrinsics.zw;
-            vec2 edge = clamp(center, origin - 0.65 * size, origin + 0.65 * size);
-            if (any(notEqual(edge, center)))
-                q = inverse_distortion((edge - camera.intrinsics.zw) / focal);
-        }
+        if (!fisheye()) q = opencv_covariance_ray(q, center);
         lens_jacobian(p, q, dx, dy);
         return;
     }

@@ -306,6 +306,66 @@ void check_orthographic(GaussianRaster& raster, const RenderOptions& options) {
         throw std::runtime_error("Incorrect orthographic depth ordering");
 }
 
+void check_opencv_boundary(GaussianRaster& raster,
+                           const RenderOptions& options) {
+    // These centers are visible and invertible. Only the auxiliary ray
+    // used to limit the covariance fails to invert at the padded edge.
+    const auto check = [&](const OpenCVIntrinsics& k,
+                           float x,
+                           uint32_t u,
+                           uint32_t v,
+                           bool complete_stencil = true) {
+        const Camera camera(k, {});
+        const Point point{
+            {x, 0, 1}, {0.02F, 0.02F, 0.02F}, {1, 0, 0, 0}, {1, 0, 0}, 4};
+        raster.set_cloud(make_cloud({point}));
+        DisplaySettings display;
+        display.depth_colormap = DepthColormap::Gray;
+        display.depth_min = 0.9F;
+        display.depth_max = 1.1F;
+        for (auto mode : {RenderMode::Rgb,
+                          RenderMode::Alpha,
+                          RenderMode::Depth,
+                          RenderMode::Normal}) {
+            display.mode = mode;
+            raster.prepare(camera, options, display);
+            const auto pixels = raster.read_rgb();
+            const auto index = v * static_cast<size_t>(k.width) + u;
+            if (raster.read_depth(u, v) != 1)
+                throw std::runtime_error(
+                    "OpenCV boundary ray lost visible splat");
+            if (mode == RenderMode::Depth) {
+                compare_pixel(pixels, k, u, v, {0.5F, 0.5F, 0.5F});
+            } else if (mode == RenderMode::Normal) {
+                const std::array<float, 3> normal{0.5F, 0.5F, 1.F};
+                compare_pixel(pixels,
+                              k,
+                              u,
+                              v,
+                              complete_stencil ? normal : options.background);
+            } else if (!(pixels[index] > 0.97F)) {
+                throw std::runtime_error("Missing OpenCV boundary coverage");
+            }
+        }
+    };
+    // Monotone radial polynomial with a nearly stationary point at r=1.
+    const OpenCVIntrinsics radial{
+        95, 63, 61.75F, 61.75F, 5, 31.5F, {-0.6666F, 0.2F}};
+    check(radial, 1.63F, 69, 31);
+    // A tangential lens can have no inverse at the clamped coordinate.
+    // At width 100 the right neighbor is also outside the lens domain:
+    // normals require a full stencil, whereas picking only needs the center.
+    check({100, 100, 40, 200, 50.5F, 5.5F, {}, {0.4F, 0}}, 1, 90, 85, false);
+    check({400, 100, 160, 200, 200.5F, 5.5F, {}, {0.4F, 0}}, 1, 360, 85);
+
+    // Falling back to the unbounded off-screen ray would reintroduce
+    // the near-plane color wash for the same radial calibration.
+    raster.set_cloud(make_cloud(
+        {{{2, 0, 0.25F}, {0.02F, 0.03F, 0.4F}, {1, 0, 0, 0}, {1, 0, 0}, 6}}));
+    raster.prepare(Camera(radial, {}), options);
+    compare_pixel(raster.read_rgb(), radial, 47, 31, options.background);
+}
+
 void check_opencv_closeup(GaussianRaster& raster,
                           const RenderOptions& options) {
     // The red Gaussian lies far outside the frame, just beyond the near
@@ -368,6 +428,7 @@ void check_opencv_closeup(GaussianRaster& raster,
 
 void check_lenses(GaussianRaster& raster, const RenderOptions& options) {
     check_opencv_closeup(raster, options);
+    check_opencv_boundary(raster, options);
     constexpr std::array<float, 4> radial{0.02F, 0.003F, 0, 0};
     constexpr std::array<float, 2> tangent{0.012F, -0.015F};
     const FisheyeIntrinsics fish{95, 63, 18, 17, 31.5F, 17.5F, radial};
