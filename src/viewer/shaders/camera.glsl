@@ -45,10 +45,22 @@ vec2 project_point(vec3 p) {
 
 // Rows of the screen-space Jacobian. Only the covariance uses the
 // frustum-clamped slopes, never the center.
-void projection_jacobian(vec3 p, out vec3 dx, out vec3 dy) {
+void projection_jacobian(vec3 p, vec2 center, out vec3 dx, out vec3 dy) {
     vec2 focal = camera.intrinsics.xy;
     if (lens()) {
-        lens_jacobian(p, dx, dy);
+        vec2 q = lens_plane(p);
+        if (!fisheye()) {
+            // A near, off-screen center can have arbitrarily large x/z
+            // and distortion derivatives. Evaluate both parts of the
+            // Jacobian on the ray at the padded image boundary instead.
+            vec2 size = vec2(camera.dimensions.xy);
+            // Match pinhole's off-axis convention as distortion tends to zero.
+            vec2 origin = surface_view() ? 0.5 * size : camera.intrinsics.zw;
+            vec2 edge = clamp(center, origin - 0.65 * size, origin + 0.65 * size);
+            if (any(notEqual(edge, center)))
+                q = inverse_distortion((edge - camera.intrinsics.zw) / focal);
+        }
+        lens_jacobian(p, q, dx, dy);
         return;
     }
     if (panorama()) {

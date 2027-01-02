@@ -7,7 +7,12 @@ const bool nonlinear = true;
 
 bool panorama() { return nonlinear && camera.model == 3u; }
 bool fisheye() { return nonlinear && (camera.model == 2u || camera.model == 5u); }
-bool lens() { return fisheye() || (nonlinear && camera.model == 4u); }
+bool lens() {
+    // Undistorted OpenCV must follow the same projection and covariance
+    // clamp as pinhole, including for off-center principal points.
+    return fisheye() || (nonlinear && camera.model == 4u &&
+        (any(notEqual(camera.radial, vec4(0))) || any(notEqual(camera.extra, vec4(0)))));
+}
 
 // q lies in the normalized pinhole or equidistant fisheye plane. Compute
 // both distortion and its derivative for projection and Newton inversion.
@@ -42,8 +47,7 @@ vec2 lens_plane(vec3 p) {
     return p.xy * (azimuth(r, p.z) / r);
 }
 
-void lens_jacobian(vec3 p, out vec3 dx, out vec3 dy) {
-    vec2 q = lens_plane(p);
+void lens_jacobian(vec3 p, vec2 q, out vec3 dx, out vec3 dy) {
     vec3 x, y;
     float r = length(p.xy);
     if (fisheye() && r > 0) {

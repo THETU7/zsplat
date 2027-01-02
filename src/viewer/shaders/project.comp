@@ -97,7 +97,7 @@ bool project(uint id, out Splat splat, out Footprint footprint,
     mat3 transform = mat3(rotated[0]*scale.x, rotated[1]*scale.y, rotated[2]*scale.z);
 
     vec3 dx, dy;
-    projection_jacobian(p, dx, dy);
+    projection_jacobian(p, center, dx, dy);
     dx *= transform;
     dy *= transform;
     float mip = camera.eye.w;

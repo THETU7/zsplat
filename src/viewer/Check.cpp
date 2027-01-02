@@ -306,7 +306,68 @@ void check_orthographic(GaussianRaster& raster, const RenderOptions& options) {
         throw std::runtime_error("Incorrect orthographic depth ordering");
 }
 
+void check_opencv_closeup(GaussianRaster& raster,
+                          const RenderOptions& options) {
+    // The red Gaussian lies far outside the frame, just beyond the near
+    // plane. Its depth variance used to expand it over the green target.
+    const Point outside{
+        {2, 0, 0.25F}, {0.02F, 0.03F, 0.4F}, {1, 0, 0, 0}, {1, 0, 0}, 6};
+    const Point target{
+        {0, 0, 2}, {0.05F, 0.05F, 0.05F}, {1, 0, 0, 0}, {0, 1, 0}, 2};
+    const OpenCVIntrinsics distorted{
+        95, 63, 76, 76, 47.5F, 31.5F, {-0.1F, 0.02F}};
+    auto plain = distorted;
+    plain.radial = {};
+    const float alpha = 1 / (1 + std::exp(-2.F));
+    for (const auto& k : {distorted, plain}) {
+        const Camera camera(k, {});
+        raster.set_cloud(make_cloud({outside, target}));
+        raster.prepare(camera, options);
+        const auto rgb = raster.read_rgb();
+        auto center = options.background;
+        for (auto& value : center) value *= 1 - alpha;
+        center[1] += alpha;
+        compare_pixel(rgb, k, 47, 31, center);
+        compare_pixel(rgb, k, 94, 31, options.background);
+        if (raster.read_depth(47, 31) != 2)
+            throw std::runtime_error("OpenCV foreground obscured target");
+        DisplaySettings display;
+        display.mode = RenderMode::Alpha;
+        raster.prepare(camera, options, display);
+        compare_pixel(raster.read_rgb(), k, 47, 31, {alpha, alpha, alpha});
+
+        // A center just outside the right edge must still contribute its
+        // tail, without moving the peak onto the edge of the frame.
+        Point edge = target;
+        edge.mean = camera.unproject_pixel(96.5F, 31.5F, 2);
+        raster.set_cloud(make_cloud({edge}));
+        raster.prepare(camera, options, display);
+        const auto coverage = raster.read_rgb();
+        const auto right = coverage[31 * 95 + 94];
+        if (!(right > 0.2F && right < 0.8F))
+            throw std::runtime_error("Incorrect OpenCV edge coverage");
+    }
+
+    // An off-axis lens should approach the pinhole result continuously as
+    // the radial coefficient tends to zero, even in the clamped region.
+    const PinholeIntrinsics pinhole{95, 63, 76, 76, 5, 31.5F};
+    const OpenCVIntrinsics almost{95, 63, 76, 76, 5, 31.5F, {1e-8F}};
+    Point elongated = target;
+    elongated.mean = {1.1F, 0, 1};
+    elongated.scale = {0.01F, 0.02F, 0.1F};
+    raster.set_cloud(make_cloud({elongated}));
+    raster.prepare(Camera(pinhole, {}), options);
+    const auto reference = raster.read_rgb();
+    raster.prepare(Camera(almost, {}), options);
+    const auto image = raster.read_rgb();
+    for (size_t i = 0; i < image.size(); ++i) {
+        if (!(std::abs(image[i] - reference[i]) < 1e-4F))
+            throw std::runtime_error("Off-axis OpenCV differs from pinhole");
+    }
+}
+
 void check_lenses(GaussianRaster& raster, const RenderOptions& options) {
+    check_opencv_closeup(raster, options);
     constexpr std::array<float, 4> radial{0.02F, 0.003F, 0, 0};
     constexpr std::array<float, 2> tangent{0.012F, -0.015F};
     const FisheyeIntrinsics fish{95, 63, 18, 17, 31.5F, 17.5F, radial};
